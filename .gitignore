@@ -1,0 +1,12 @@
+/target/
+training/*.tsv
+training/*.txt
+training/*.data
+training/*.binpack
+training/*.pgn
+training/checkpoints/
+training/shards/
+nets/*.bin
+!nets/*.provenance.txt
+!nets/*.sha256
+__pycache__/

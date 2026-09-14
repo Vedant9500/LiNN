@@ -1,0 +1,17 @@
+# 06 — Roadmap (gates are truth)
+
+- [x] **Phase 0 — Guarded scaffold.** cozy-chess + legal-list mask +
+  masked-random 100-game smoke, 0% illegal (`cargo test` 6 green,
+  `cargo run --release --bin smoke`: 100 games, illegal=0). Fixed 1968 head
+  deferred to Phase 1 (deliberate: legal-list ops make illegal unrepresentable).
+- [ ] **Phase 1 — G1 800 Elo.** Nano 0.5M supervised on elite2 (policy acc
+  ~35%), 50 sims, beats masked-random 90%. Nets versioned + hashed.
+- [ ] **Phase 2 — G2/G3 1500–1800.** Micro 2–3M, distill from mix50-40,
+  puzzle mix 10%, WAC ≥200/300, mini 9/10, E-suite green.
+- [ ] **Phase 3 — G4 league.** PBT-lite pop-4, 20k-game tournaments, Pareto
+  cull, 60-game paired promotion (+100 Elo, CI above zero).
+- [ ] **Phase 4 — Ship.** int8 quant, <10 ms CPU @200 sims, <15 MB,
+  single static binary, CPU-only gates green.
+
+Each phase ships only when doc checkboxes + gates update in the same change.
+Nets promote on H2H + tactics, never on loss alone.

@@ -30,5 +30,6 @@ test -s "$D/final.txt" || cat "$D/game_aug.txt" "$D/puz.txt" > "$D/final.txt"
 # 7. Encode (expect ~0.8M rows / ~5GB mmap).
 test -s "$D/micro1m.planes.mmap" || python3 training/dataset.py "$D/final.txt" "$D/micro1m" --workers 8
 # 8. Micro 50ep (checkpoints every 5; ~4min/ep @1M rows-micro-1024).
-python3 training/train_nano.py "$D/micro1m" --epochs=50 --batch=1024 --lr=3e-3 --out="$D/micro-g2" --workers=2 --arch=micro --save-every=5
+# workers=0: no forked loaders (no shm/semaphore pressure, OOM-lean).
+python3 training/train_nano.py "$D/micro1m" --epochs=50 --batch=1024 --lr=3e-3 --out="$D/micro-g2" --workers=0 --arch=micro --save-every=5
 echo "SCALE2C DONE"

@@ -47,7 +47,9 @@ LiNN/
 │   ├── 02_TINY_ARCH.md     # laptop architectures (Nano/Micro/Small)
 │   ├── 03_EVOLUTION.md     # PBT-lite league, efficiency/tactics/memory pressure
 │   ├── 04_PIPELINE.md      # supervised → self-play → evolution, concrete cmds
-│   └── 05_RUST_STACK.md    # Rust vs C++ verdict + crates
+│   ├── 05_RUST_STACK.md    # Rust vs C++ verdict + crates
+│   ├── 06_ROADMAP.md       # gates + per-phase proof log
+│   └── 07_BACKLOG.md       # game observations → ordered work items
 ├── src/                    # Phase 0 scaffold (guarded movegen + masking)
 ├── training/               # data + league scripts (code versioned, data ignored)
 └── nets/                   # versioned champions only (+.sha256 + .provenance)

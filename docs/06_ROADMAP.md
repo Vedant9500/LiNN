@@ -27,6 +27,8 @@
     `scale2c.sh` (LTC 481k + elite 186k → bal 516k → aug 1.03M rows, Micro
     50ep loss 4.91→0.12, top1 19.4→91.5%, wdl 49→85%; val INFLATED by
     mirror-pair leakage — true number needs game-disjoint holdout in 2d).
+  - [x] selfplay baseline: `src/bin/selfplay.rs` → PGN (micro-g2 54-move
+    legal draw vs itself, temp-sampled policy, no search yet).
 - [ ] **Phase 3 — G4 league.** PBT-lite pop-4, 20k-game tournaments, Pareto
   cull, 60-game paired promotion (+100 Elo, CI above zero).
 - [ ] **Phase 4 — Ship.** int8 quant, <10 ms CPU @200 sims, <15 MB,

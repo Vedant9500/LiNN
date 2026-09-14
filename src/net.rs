@@ -377,14 +377,33 @@ fn promo_idx(mv: &Move) -> usize {
 
 /// Gather factorized logits over the LEGAL list: logit = F[from] + T[to] + P[promo].
 /// Squares are mapped to stm-oriented coords (mirrored when black is to move),
-/// matching the training labels. Output aligns with `legal` — feed straight to
-/// `policy::softmax_over_legal`.
-pub fn legal_logits(out: &NanoOutput, black_stm: bool, legal: &[Move]) -> Vec<f32> {
+/// matching the training labels. Castle moves arrive king-captures-rook
+/// (`e1h1`) from cozy movegen but were labeled king-destination (`e1g1`) in
+/// training — normalize before gathering or the castle prior mass is lost.
+/// Output aligns with `legal` — feed straight to `policy::softmax_over_legal`.
+pub fn legal_logits(
+    out: &NanoOutput,
+    black_stm: bool,
+    board: &Board,
+    legal: &[Move],
+) -> Vec<f32> {
+    use cozy_chess::Piece;
     legal
         .iter()
         .map(|m| {
-            let (f, t) = (sq_idx(m.from), sq_idx(m.to));
-            let (f, t) = if black_stm { (mirror_idx(f), mirror_idx(t)) } else { (f, t) };
+            let (mut f, mut t) = (sq_idx(m.from), sq_idx(m.to));
+            // Castle normalization first (standard squares), mirror second.
+            if board.piece_on(m.from) == Some(Piece::King) {
+                let (ff, tf) = (f % 8, t % 8);
+                if f / 8 == t / 8 && tf.abs_diff(ff) == 2 {
+                    let dest = if tf > ff { 6 } else { 2 }; // g- / c-file
+                    t = f / 8 * 8 + dest;
+                }
+            }
+            if black_stm {
+                f = mirror_idx(f);
+                t = mirror_idx(t);
+            }
             out.from[f] + out.to[t] + out.promo[promo_idx(m)]
         })
         .collect()
@@ -547,9 +566,40 @@ mod tests {
         };
         out.from[sq("e2")] = 10.0;
         out.to[sq("e4")] = 10.0;
-        let logits = legal_logits(&out, false, &legal);
+        let logits = legal_logits(&out, false, h.board(), &legal);
         let e4: Move = "e2e4".parse().unwrap();
         let i = legal.iter().position(|&m| m == e4).unwrap();
+        assert_eq!(crate::policy::argmax_index(&logits), i);
+    }
+
+    #[test]
+    fn castle_gathers_training_squares() {
+        // Kiwipete-ish: white can castle both sides; cozy encodes e1h1/e1a1
+        // but the net learned e1g1/e1c1. Boost to[g1] must land on O-O.
+        let b: Board = "r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1"
+            .parse()
+            .unwrap();
+        let mut legal = Vec::new();
+        b.generate_moves(|pm| {
+            legal.extend(pm);
+            false
+        });
+        let sq = |s: &str| -> usize {
+            ((s.as_bytes()[0] - b'a') + (s.as_bytes()[1] - b'1') * 8) as usize
+        };
+        let mut out = NanoOutput {
+            from: [0.0; 64],
+            to: [0.0; 64],
+            promo: [0.0; 5],
+            wdl: [0.0; 3],
+            cp: 0.0,
+        };
+        out.from[sq("e1")] = 10.0;
+        out.to[sq("g1")] = 10.0;
+        let logits = legal_logits(&out, false, &b, &legal);
+        // cozy short castle is e1h1; it must win via the g1 mass.
+        let oo: Move = "e1h1".parse().unwrap();
+        let i = legal.iter().position(|&m| m == oo).unwrap();
         assert_eq!(crate::policy::argmax_index(&logits), i);
     }
 }

@@ -43,7 +43,7 @@ fn main() {
         legal.extend(pm);
         false
     });
-    let logits = net::legal_logits(&out, black_stm, &legal);
+    let logits = net::legal_logits(&out, black_stm, &board, &legal);
     let probs = policy::softmax_over_legal(&logits);
     let mut order: Vec<usize> = (0..legal.len()).collect();
     order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap());

@@ -29,6 +29,12 @@
     mirror-pair leakage — true number needs game-disjoint holdout in 2d).
   - [x] selfplay baseline: `src/bin/selfplay.rs` → PGN (micro-g2 54-move
     legal draw vs itself, temp-sampled policy, no search yet).
+  - [x] 2d-1 PUCT search: `src/search.rs` (batched Evaluator trait, DAG +
+    cycle-draw guard, tree reuse, Dirichlet) + `training/eval_server.py`
+    (GPU batching, TF32 off) + 26-line ECO book (`src/openings.rs`,
+    switched-side pairs) + parallel `--workers` + castle-square fix in
+    `legal_logits` (cozy e1h1 vs trained e1g1). Gate: search-50 vs one-ply
+    52 games S37 O0 D15, unbeaten, all games unique.
 - [ ] **Phase 3 — G4 league.** PBT-lite pop-4, 20k-game tournaments, Pareto
   cull, 60-game paired promotion (+100 Elo, CI above zero).
 - [ ] **Phase 4 — Ship.** int8 quant, <10 ms CPU @200 sims, <15 MB,

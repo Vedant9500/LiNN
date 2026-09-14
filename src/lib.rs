@@ -7,7 +7,9 @@
 
 pub mod board;
 pub mod net;
+pub mod openings;
 pub mod policy;
+pub mod search;
 
 pub use board::{HistoryBoard, GameOutcome};
 pub use policy::{softmax_over_legal, argmax_index, sample_index};

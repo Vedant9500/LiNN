@@ -33,7 +33,13 @@ fn hash_board(b: &Board) -> u64 {
 
 impl HistoryBoard {
     pub fn startpos() -> Self {
-        let board = Board::default();
+        Self::from_board(Board::default())
+    }
+
+    /// Start from an arbitrary position (e.g. a book FEN). Repetition history
+    /// begins here — earlier game history is unknown, same bootstrap as the
+    /// net's zeroed history planes.
+    pub fn from_board(board: Board) -> Self {
         let mut seen = HashMap::new();
         seen.insert(hash_board(&board), 1);
         Self { board, seen, plies: 0 }
@@ -107,7 +113,7 @@ impl HistoryBoard {
     }
 }
 
-fn insufficient_material(b: &Board) -> bool {
+pub(crate) fn insufficient_material(b: &Board) -> bool {
     use cozy_chess::{Color, Piece};
     let mut non_kings = 0;
     for c in [Color::White, Color::Black] {

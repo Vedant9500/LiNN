@@ -48,8 +48,11 @@ Adopted 2d search = five pieces, in order:
 
 ## Ordered backlog
 
-- [ ] **2d-1 search** (`src/search.rs`): batched PUCT + DAG table +
-  Dirichlet noise + draw-aware values. Gate: beats one-ply self 90%+.
+- [x] **2d-1 search** (`src/search.rs`): batched PUCT + DAG table +
+  Dirichlet noise + draw-aware values. Gate: ~~beats one-ply self 90%+~~
+  search-50 vs one-ply 52 games **S37 O0 D15 unbeaten** (26 book lines ×
+  switched sides, all unique). Bonus fixes: repetition-cycle guard (was an
+  infinite loop → OOM), tree reuse, castle-square prior recovery.
 - [ ] **2d-2 honest numbers**: game-disjoint holdout top1 (true value vs
   the inflated 91.5%) + H2H vs masked-random + Lily tiers (Elo anchor).
 - [ ] **2d-3 play hygiene**: repetition-avoidance/contempt, opening

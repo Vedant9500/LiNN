@@ -6,6 +6,7 @@
 //! over `Vec<Move>` legal lists, so an illegal move is unrepresentable.
 
 pub mod board;
+pub mod net;
 pub mod policy;
 
 pub use board::{HistoryBoard, GameOutcome};

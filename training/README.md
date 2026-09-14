@@ -66,6 +66,20 @@ every `*.tsv/*.txt/*.data/*.binpack/*.pgn/checkpoints/shards` is gitignored
   loss 6.45→3.08, top1 6.1→22.9%, sign 46.7→65.6%, ~5s/ep, saved 2.0 MB.
 - `cargo test` 6 green (Phase 0 intact). Full curve in commit message.
 
+## Phase 1c — export + Rust inference (loader/forward/encoder)
+
+- `export_nano.py IN.pt OUT.bin`: state_dict → `LINN1` binary (magic +
+  u32LE count, per tensor u8-namelen/name/u8-ndim/dims-u32LE/f32LE, no pickle
+  in Rust). Proof net: 49 tensors, 511,515 params.
+- `src/net.rs`: `Nano::load/forward`, `encode_planes` (stm-oriented, matches
+  `dataset.py` incl. black-stm mirror), `legal_logits` (F[from]+T[to]+P[promo]
+  over the legal list → `policy::softmax_over_legal`). No new deps.
+- `src/bin/infer.rs`: `infer <net.bin> [fen] [--dump]` demo (net proposes,
+  guard disposes). Proof net plays Nf3 from startpos, ~35 ms/forward scalar
+  release (SIMD/batching is Phase 4 work).
+- Parity (torch vs Rust, proof net, 137 outs): startpos max-diff 5.4e-05,
+  post-e4 (mirror path) 4.8e-05 — bit-close, argmax-identical.
+
 ## Transposition caveat (measured, harmless)
 
 Same FEN occurs up to 88× in scored with cp spread ±20 (SMP search noise

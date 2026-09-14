@@ -12,6 +12,9 @@
   - [x] 1b dataset + Nano + train loop: `dataset.py` + `model_nano.py`
     + `train_nano.py` (proof: LTC 500g→54k aug rows, encode 100% kept,
     10ep loss 6.45→3.08, top1 6.1→22.9%, `cargo test` 6 green).
+  - [x] 1c inference loader: `export_nano.py` + `src/net.rs` + `src/bin/infer.rs`
+    (proof: 49 tensors load, torch↔Rust max-diff 5e-05 both stm orientations,
+    startpos→Nf3, `cargo test` 12 green).
 - [ ] **Phase 2 — G2/G3 1500–1800.** Micro 2–3M, distill from mix50-40,
   puzzle mix 10%, WAC ≥200/300, mini 9/10, E-suite green.
 - [ ] **Phase 3 — G4 league.** PBT-lite pop-4, 20k-game tournaments, Pareto

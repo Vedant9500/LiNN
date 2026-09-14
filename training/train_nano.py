@@ -46,7 +46,9 @@ class MM(Dataset):
         # Keep uint8 on the host (4x smaller prefetch buffers); the training
         # loop upcasts to float32 on-GPU. Plane 101 decode (/100) happens
         # after upcast — see main().
-        x = torch.from_numpy(np.asarray(self.x[i]))
+        # Copy off the read-only memmap view (torch rejects non-writable
+        # numpy); 6.6 KB/row memcpy is noise next to the forward pass.
+        x = torch.from_numpy(np.array(self.x[i]))
         has_cp = bool(self.C[i] == self.C[i])
         # gather()/CE need int64 indices — npz stores uint8, so cast via int.
         return (x, int(self.F[i]), int(self.T[i]), int(self.P[i]),
@@ -61,6 +63,7 @@ def args():
     for t in sys.argv[2:]:
         if t.startswith("--"):
             k, v = t[2:].split("=")
+            k = k.replace("-", "_")  # --save-every hits save_every
             a[k] = type(a.get(k, ""))(v) if k in a else v
     return a
 

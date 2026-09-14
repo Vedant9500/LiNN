@@ -23,9 +23,10 @@
   - [x] 2b dataset v2 + puzzles: `puzzle_mix.py` (WAC 300/300) + M/WW labels
     + material head + WW-masked WDL, no-rescore distill locked (proof: mixed
     54.6k encode 100% cp 99.5%, 2ep loss 9.77→5.19, matMAE 1.22→1.12).
-  - [x] 2c scale pipeline: `filter_policy.py` + `balance_policy.py` +
-    `scale2c.sh` + `--save-every` (launched: LTC 9k games + elite 200k →
-    ~0.8M rows → Micro 50ep; final numbers land in 2d).
+  - [x] 2c scale run: `filter_policy.py` + `balance_policy.py` +
+    `scale2c.sh` (LTC 481k + elite 186k → bal 516k → aug 1.03M rows, Micro
+    50ep loss 4.91→0.12, top1 19.4→91.5%, wdl 49→85%; val INFLATED by
+    mirror-pair leakage — true number needs game-disjoint holdout in 2d).
 - [ ] **Phase 3 — G4 league.** PBT-lite pop-4, 20k-game tournaments, Pareto
   cull, 60-game paired promotion (+100 Elo, CI above zero).
 - [ ] **Phase 4 — Ship.** int8 quant, <10 ms CPU @200 sims, <15 MB,

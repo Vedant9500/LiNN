@@ -118,6 +118,21 @@ every `*.tsv/*.txt/*.data/*.binpack/*.pgn/checkpoints/shards` is gitignored
   0.0017), top1 5.7→7.7%, matMAE 1.22→1.12 pawns, wdl 46.0% stable
   (puzzle rows masked from WDL train + val).
 
+## Phase 2c results (2026-09-14/15, PTY `Scale2c relaunch`, ~2h, RTX 4060)
+
+- Data: LTC 9k games → 481,499 quads (drop_illegal=0) + elite 200k
+  (join 100%, quiet 92.9%) → balance 3×171,847 → aug 1,031,082 + 300 WAC
+  → encode 1,031,382/1,031,382, cp 100.0%, 6.4 GB mmap.
+- Micro 50ep (928,244/103,138, batch 1024, cosine 3e-3): loss 4.91→0.12,
+  top1 19.4→91.5%, wdl 49.1→85.0%, sign 72.7→77.8%, ~146s/ep, 9.7 MB.
+- CAVEAT: val is random-split — mirror pairs + transpositions leak across
+  train/val, so 91.5% overstates generalization. Game-disjoint holdout +
+  H2H in 2d is the real gate.
+- Fixes: arg-parser dash bug (`--save-every` never fired — no ep
+  checkpoints this run; verified now), memmap read-only warning (copy).
+- Micro parity (torch↔Rust, 137 outs): 8.8e-05 / 9.3e-05; `infer` loads
+  the 63-tensor Micro .bin (m_mat unused in Rust), 151 ms scalar forward.
+
 ## Transposition caveat (measured, harmless)
 
 Same FEN occurs up to 88× in scored with cp spread ±20 (SMP search noise

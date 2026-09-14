@@ -66,3 +66,40 @@ Adopted 2d search = five pieces, in order:
   league optimizes noise).
 - [ ] **Net size**: Micro 2.5M stands through 1800+. Scale params only on
   a documented plateau with 400 sims + green tactics.
+
+## Speed: measured numbers kill the worry (2026-09-15, RTX 4060)
+
+Micro forward latency (torch, CUDA): batch-1 **1.35 ms**, batch-8
+0.155 ms/pos, batch-32 **0.064 ms/pos**, batch-128 **0.038 ms/pos**.
+The "0.2 s/move" fear assumed scalar CPU (151 ms); batched GPU is ~40×
+cheaper per position before any quant/SIMD work.
+
+Throughput math (batched PUCT + 6 game workers): 100 sims ≈ 10 ms eval +
+tree overhead ≈ 0.02–0.05 s/move → ~80 plies ≈ 2–4 s/game/worker →
+**35–60k games/day**, headroom over the 20k tournament cadence. Early
+league runs 25–50 sims + search-contempt (2–4× more). No millions of games
+needed either: SL warm-start is done, and the 2026 single-GPU blueprint
+(HybridChessNet) converges in 5 RL iterations × tens of games.
+
+Missing piece (part of 2d-1): a **batched inference server** — Python torch
+process serving leaf batches over localhost IPC, Rust search workers as
+clients. Pure-Rust scalar stays the *ship* path (Phase 4); Python+torch is
+the *train* path. No libtorch in Rust, ever.
+
+## Lily integration (someday plan, staged)
+
+Lily (`/mnt/data/lily`, read-only from here): full Rust engine — negamax +
+PVS/LMR/NMP, Lazy SMP, incremental NNUE eval, UCI, selfplay harness
+(`selfplay.rs`/`spcli.rs`), tactics suites. Same stack (cozy-chess 0.3),
+so integration is glue, not surgery. NEVER edit Lily from LiNN sessions;
+integration lands as Lily-side changes later.
+
+- **Stage 1 (no Lily edits):** LiNN gets a UCI binary; H2H vs Lily via
+  cutechess/ported `h2h_match.py`. This is 2d-2 and the Elo anchor.
+- **Stage 2 (Lily reads LiNN):** `src/net.rs` is dependency-free beyond
+  cozy-chess *by design* — vendor it into Lily; use LiNN policy for move
+  ordering (better pruning, free Elo) and LiNN value as eval term /
+  blunder check beside NNUE.
+- **Stage 3 (hybrid):** Lily alpha-beta + LiNN policy ordering + NNUE eval,
+  with LiNN MCTS as a UCI-selectable search mode (Eclipse/Matilda pattern
+  at engine level).

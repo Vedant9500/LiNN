@@ -58,6 +58,14 @@ every `*.tsv/*.txt/*.data/*.binpack/*.pgn/checkpoints/shards` is gitignored
 - aug 3-col: 3,917 → 7,834, bad_in=0, mirror_bad=0.
 - join vs elite2_scored.tsv: **3917/3917 = 100.00%** — anchor identity proven.
 
+## Phase 1b proof (2026-09-14, PTY `Nano proof train`, RTX 4060)
+
+- `dataset.py` on aug proof: 54,330/54,330 kept (100.00%), 0.36 GB mmap.
+- `model_nano.py`: 511,515 params (0.512M), shapes F/T[64] P[5] WDL[3] cp[1].
+- `train_nano.py` 10ep (48,897 train / 5,433 val, batch 1024, cosine 3e-3):
+  loss 6.45→3.08, top1 6.1→22.9%, sign 46.7→65.6%, ~5s/ep, saved 2.0 MB.
+- `cargo test` 6 green (Phase 0 intact). Full curve in commit message.
+
 ## Transposition caveat (measured, harmless)
 
 Same FEN occurs up to 88× in scored with cp spread ±20 (SMP search noise

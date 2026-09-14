@@ -9,6 +9,9 @@
   - [x] 1a policy data: `elite_policy.py` + `ltc_policy.py` + `aug_policy.py`
     + `join_cp.py` (proof: LTC 500g→27k, elite 100g→3.9k, join 100%,
     mirror_bad=0 — see `training/README.md`).
+  - [x] 1b dataset + Nano + train loop: `dataset.py` + `model_nano.py`
+    + `train_nano.py` (proof: LTC 500g→54k aug rows, encode 100% kept,
+    10ep loss 6.45→3.08, top1 6.1→22.9%, `cargo test` 6 green).
 - [ ] **Phase 2 — G2/G3 1500–1800.** Micro 2–3M, distill from mix50-40,
   puzzle mix 10%, WAC ≥200/300, mini 9/10, E-suite green.
 - [ ] **Phase 3 — G4 league.** PBT-lite pop-4, 20k-game tournaments, Pareto

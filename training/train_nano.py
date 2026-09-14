@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Train Nano on preprocessed policy data (see dataset.py).
+
+Loss = policy-CE (factorized CE over full 64 grid + 0.2*promo CE)
+     + 0.5 * WDL-CE (stm result) + 0.15 * MSE(v_cp, tanh(cp_stm/800)).
+Policy denominator runs over ALL 64 squares (not legal-only): same surrogate
+as Lc0's flat-1858 CE, doubles as dense legality signal. Inference always
+gathers over the legal list (guarded), identical train/infer mismatch to Lc0.
+
+Export for Rust (Phase 1C): state_dict tensors are plain f32 NCHW/Linear —
+`python3 -c "torch.save({k: v.cpu() for k,v in sd.items()}, 'nano.pt')"` and
+the Rust loader reads (shape, raw LE f32) per named tensor. No BN/LN means
+exact bit-reproducible port (only op needed: conv2d-biasless + ReLU + SE).
+
+Usage: python3 train_nano.py PREFIX [--epochs 10 --batch 1024 --lr 3e-3 --out nets/nano --workers 2]
+"""
+import sys
+import time
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader, random_split
+from model_nano import Nano
+
+class MM(Dataset):
+    def __init__(self, prefix):
+        self.x = np.memmap(prefix + ".planes.mmap", dtype=np.uint8, mode="r")
+        n = self.x.shape[0] // (104 * 8 * 8)
+        self.x = self.x.reshape(n, 104, 8, 8)
+        self.n = n
+        z = np.load(prefix + ".labels.npz")
+        for k in ("F", "T", "P", "W", "R", "C"):
+            setattr(self, k, z[k])
+        assert len(self.F) == n, (len(self.F), n)
+
+    def __len__(self):
+        return self.n
+
+    def __getitem__(self, i):
+        # Keep uint8 on the host (4x smaller prefetch buffers); the training
+        # loop upcasts to float32 on-GPU. Plane 101 decode (/100) happens
+        # after upcast — see main().
+        x = torch.from_numpy(np.asarray(self.x[i]))
+        has_cp = bool(self.C[i] == self.C[i])
+        # gather()/CE need int64 indices — npz stores uint8, so cast via int.
+        return (x, int(self.F[i]), int(self.T[i]), int(self.P[i]),
+                int(self.W[i]), float(self.R[i]),
+                float(self.C[i] if has_cp else 0.0), has_cp)
+
+
+def args():
+    a = {"epochs": 10, "batch": 1024, "lr": 3e-3, "out": "nets/nano-proof",
+         "workers": 2}
+    for t in sys.argv[2:]:
+        if t.startswith("--"):
+            k, v = t[2:].split("=")
+            a[k] = type(a.get(k, ""))(v) if k in a else v
+    return a
+
+
+def main():
+    prefix = sys.argv[1]
+    a = args()
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    ds = MM(prefix)
+    n_val = max(1024, len(ds) // 10)
+    tr, va = random_split(ds, [len(ds) - n_val, n_val],
+                          torch.Generator().manual_seed(12345))
+    tl = DataLoader(tr, batch_size=a["batch"], shuffle=True,
+                    num_workers=a["workers"], pin_memory=True, drop_last=True)
+    vl = DataLoader(va, batch_size=min(2048, a["batch"] * 2),
+                    num_workers=a["workers"], pin_memory=True)
+    m = Nano().to(dev)
+    opt = torch.optim.AdamW(m.parameters(), lr=a["lr"], weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, len(tl) * a["epochs"])
+    print(f"train {len(tr)} val {n_val} dev={dev} params={sum(p.numel() for p in m.parameters())}", flush=True)
+    for ep in range(a["epochs"]):
+        m.train()
+        t0 = time.time()
+        tot = pol = wdl = dsl = 0.0
+        nb = 0
+        for x, f, t, p, w, r, c, hcp in tl:
+            # Host batches arrive uint8 (see MM); upcast on-GPU after the
+            # plane-101 decode so host prefetch stays 4x smaller.
+            x = x.to(dev, dtype=torch.float32, non_blocking=True)
+            x[:, 101] /= 100.0
+            f, t, p, w = f.to(dev), t.to(dev), p.to(dev), w.to(dev)
+            c, hcp = c.to(dev), hcp.to(dev)
+            F_, T_, P_, W_, V_ = m(x)
+            lp = (torch.logsumexp(F_, 1) - F_.gather(1, f[:, None]).squeeze(1)
+                  + torch.logsumexp(T_, 1) - T_.gather(1, t[:, None]).squeeze(1)
+                  + 0.2 * F.cross_entropy(P_, p, reduction="none"))
+            lw = F.cross_entropy(W_, w, reduction="none")
+            tgt = torch.tanh(c / 800.0)
+            ld = F.mse_loss(V_, tgt, reduction="none") * hcp.float()
+            denom = hcp.float().sum().clamp_min(1.0)
+            loss = lp.mean() + 0.5 * lw.mean() + 0.15 * (ld.sum() / denom)
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
+            opt.step()
+            sched.step()
+            tot += loss.item(); pol += lp.mean().item()
+            wdl += lw.mean().item(); dsl += (ld.sum() / denom).item()
+            nb += 1
+        # val
+        m.eval()
+        acc = wacc = sgn = cpmae = nv = ncp = 0
+        with torch.no_grad():
+            for x, f, t, p, w, r, c, hcp in vl:
+                x = x.to(dev, dtype=torch.float32, non_blocking=True)
+                x[:, 101] /= 100.0
+                F_, T_, P_, W_, V_ = m(x)
+                acc += ((F_.argmax(1).cpu() == f) & (T_.argmax(1).cpu() == t)).sum().item()
+                wacc += (W_.argmax(1).cpu() == w).sum().item()
+                tgt = torch.tanh(c / 800.0)
+                # Distill metrics only over rows that HAVE cp (3-col elite
+                # rows carry NaN->0 placeholder; scoring them would pollute
+                # the metric). ncp guards the zero-cp edge case.
+                msk = hcp.cpu()
+                if msk.any():
+                    d = (V_.cpu() - tgt).abs() * msk.float()
+                    cpmae += d.sum().item()
+                    sgn += ((((V_.cpu() > 0) == (tgt > 0)) * msk).sum().item())
+                    ncp += int(msk.sum().item())
+                nv += len(x)
+        dt = time.time() - t0
+        cpm = cpmae / max(1, ncp) * 800
+        sgnm = sgn / max(1, ncp) * 100
+        print(f"ep{ep+1}/{a['epochs']} loss={tot/nb:.4f} (pol={pol/nb:.3f} wdl={wdl/nb:.3f} dst={dsl/nb:.4f}) "
+              f"val: top1={acc/nv*100:.1f}% wdl={wacc/nv*100:.1f}% cpmAE~{cpm:.0f} sign={sgnm:.1f}% "
+              f"{dt:.0f}s lr={sched.get_last_lr()[0]:.2e}", flush=True)
+    torch.save(m.state_dict(), a["out"] + ".pt")
+    print(f"saved {a['out']}.pt", flush=True)
+
+
+if __name__ == "__main__":
+    main()

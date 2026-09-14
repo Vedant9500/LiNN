@@ -1,0 +1,70 @@
+# LiNN training — code lives here, data lives in `~/lily-data/`
+
+Same rule as the NNUE project: this dir versions `*.py`/`*.rs` + this README;
+every `*.tsv/*.txt/*.data/*.binpack/*.pgn/checkpoints/shards` is gitignored
+(see `../.gitignore`). Bulk layout (authoritative, 2026-09-14, ~27G total):
+
+```
+~/lily-data/
+├── elite2_{fens.tsv,scored.tsv,quiet.txt,train.txt,aug.txt}  # 7.35M champ recipe
+├── elite2_holdout.txt                                        # 20k game-disjoint
+├── fishtest19{.txt,_train.txt,_aug.txt,_holdout.txt}         # depth≥16 evals
+├── nnue25m/fishtest/
+│   ├── ltc1_{raw,bal,aug}.txt          # 24.4M → 17.1M → 34.2M
+│   ├── ltc_26-08-*.pgn.gz              # source PGNs, MOVES SURVIVE here
+│   ├── ltc2_{raw,bal}.txt + ltc2_sub*  # second file (MIX29)
+│   ├── mix50_aug.txt (14.71M, CHAMP) / mix29_aug.txt (29.4M, no crown)
+│   └── *ply25* / cur_*                 # rejected ablations
+├── proof500k/{base,scorpio,fish}.{txt,data} + checkpoints/*-{20,40}/
+├── nnue25m/{shards,holdout,logs}/      # staging + all H2H PGNs
+~/.cache/huggingface/datasets--nuriyev--lichess-elite/        # 26.3M games
+```
+
+## Format contract
+
+- EXISTING files: `FEN | cp | result` — value signal only, NO played move
+  (verified by head on all three families). Consume as-is for the
+  distill-MSE term (join on FEN).
+- LiNN policy files (WRITTEN by the scripts below): `FEN|MOVE|RESULT` (elite)
+  or `FEN|MOVE|CP|RESULT` (LTC, cp free from embedded evals), MOVE in UCI.
+  Sampled every-2nd ply ≥8, same quiet (`|cp|≤1500`, drop mates) + balance
+  (posS 50%) + mirror-aug chain as champ.
+  Never derive policy data from FEN-only files — parse from the PGN/HF stream.
+
+## Scripts (all tested 2026-09-14, see proof log below)
+
+- `elite_policy.py OUT TARGET [MAX_GAMES] [SKIP] [HOLDOUT] [MOD]` — HF stream
+  → `FEN|MOVE|RESULT`. Anchor = elite_parse.py (post-move even ply, white
+  stm); MOVE = next move played from that FEN; anchors with no next move
+  skipped (~1/game). FENs join 1:1 with elite2_scored.tsv (proven 100%).
+- `ltc_policy.py IN.pgn.gz OUT [EVERY] [MAX_GAMES] [HOLDOUT] [MOD]` — fishtest
+  PGNs → `FEN|MOVE|CP|RESULT`, same filters as fishtest_parse.py
+  (depth≥16, |cp|≤1500, no-check) + legality re-check per line
+  (`drop_illegal` must stay 0). FEN = pre-move (stm=mover), MOVE = the move.
+- `aug_policy.py IN OUT` — mirror-augment, 3-col and 4-col. Every mirrored
+  move legality-checked (`mirror_bad` must be 0); input moves checked too
+  (`bad_in` must be 0). Exact 2× lines.
+- `join_cp.py POLICY SCORED OUT` — cp labels by exact FEN dict-join
+  (4M scored ≈ 1G RAM). See transposition caveat below.
+
+## Proof log (2026-09-14, /tmp scratch)
+
+- LTC 500 games: 27,065 quads (~54/game, matches 53/game doc density),
+  drop_illegal=0, drops (check 2337 / depth 4145 / cp 17) mirror fishtest_parse.
+- aug 4-col: 27,065 → 54,130 exact double, bad_in=0, mirror_bad=0,
+  stm 11879W/15186B → 27065/27065 exact; spot-check b1c3→b8c6 correct.
+- Elite 100 games (live HF stream): 3,917 triples (~39/game),
+  drop_bad=0, drop_nonext=52.
+- aug 3-col: 3,917 → 7,834, bad_in=0, mirror_bad=0.
+- join vs elite2_scored.tsv: **3917/3917 = 100.00%** — anchor identity proven.
+
+## Transposition caveat (measured, harmless)
+
+Same FEN occurs up to 88× in scored with cp spread ±20 (SMP search noise
+across 14 workers) and different results (reached in different games).
+join_cp keeps the LAST occurrence — fine for quiet filter + distill-MSE
+(NNUE already trains through this noise; elite2 ships the same duplicates).
+Same-FEN-different-MOVE in policy files is NOT noise: it is the empirical
+move distribution (humans disagree in transpositions) — keep all rows, never
+dedup. For exact champ-parity cp, score policy FENs with NNUE elite_score.py
+instead of joining.

@@ -6,6 +6,9 @@
   deferred to Phase 1 (deliberate: legal-list ops make illegal unrepresentable).
 - [ ] **Phase 1 — G1 800 Elo.** Nano 0.5M supervised on elite2 (policy acc
   ~35%), 50 sims, beats masked-random 90%. Nets versioned + hashed.
+  - [x] 1a policy data: `elite_policy.py` + `ltc_policy.py` + `aug_policy.py`
+    + `join_cp.py` (proof: LTC 500g→27k, elite 100g→3.9k, join 100%,
+    mirror_bad=0 — see `training/README.md`).
 - [ ] **Phase 2 — G2/G3 1500–1800.** Micro 2–3M, distill from mix50-40,
   puzzle mix 10%, WAC ≥200/300, mini 9/10, E-suite green.
 - [ ] **Phase 3 — G4 league.** PBT-lite pop-4, 20k-game tournaments, Pareto

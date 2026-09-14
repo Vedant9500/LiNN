@@ -62,6 +62,13 @@ every `*.tsv/*.txt/*.data/*.binpack/*.pgn/checkpoints/shards` is gitignored
   coverage + tag counts in summary). `model_micro.py` adds the material
   head (`m_mat`, /39); `train_nano.py --arch micro` trains it (0.10·MSE)
   with WW-masked WDL (Nano loss bit-identical, head absent).
+- `filter_policy.py IN OUT` — quiet filter (|cp|≤1500, no-check, legal
+  re-check, TAG kept). `balance_policy.py IN OUT` — game rows to result
+  thirds (seeded; puzzles pass through; empty-class guard keeps all).
+- `scale2c.sh` — full-scale driver (LTC 9k games + elite 200k → join/filter/
+  balance/aug → ~0.8M-row encode → Micro 50ep, ckpts every 5). Idempotent
+  steps, all bulk in `~/lily-data/linn/`, log `scale2c.log`.
+- `--save-every=N` in `train_nano.py` — `{out}-ep{N}.pt` checkpoints.
 
 ## Proof log (2026-09-14, /tmp scratch)
 

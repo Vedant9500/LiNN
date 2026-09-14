@@ -57,7 +57,7 @@ class MM(Dataset):
 
 def args():
     a = {"epochs": 10, "batch": 1024, "lr": 3e-3, "out": "nets/nano-proof",
-         "workers": 2, "arch": "nano"}
+         "workers": 2, "arch": "nano", "save_every": 0}
     for t in sys.argv[2:]:
         if t.startswith("--"):
             k, v = t[2:].split("=")
@@ -160,6 +160,10 @@ def main():
         print(f"ep{ep+1}/{a['epochs']} loss={tot/nb:.4f} (pol={pol/nb:.3f} wdl={wdl/nb:.3f} dst={dsl/nb:.4f} mat={mtl/nb:.4f}) "
               f"val: top1={acc/nv*100:.1f}% wdl={waccm:.1f}% cpmAE~{cpm:.0f} sign={sgnm:.1f}%{matm} "
               f"{dt:.0f}s lr={sched.get_last_lr()[0]:.2e}", flush=True)
+        se = int(a["save_every"])
+        if se > 0 and (ep + 1) % se == 0:
+            torch.save(m.state_dict(), a["out"] + f"-ep{ep+1}.pt")
+            print(f"checkpoint {a['out']}-ep{ep+1}.pt", flush=True)
     torch.save(m.state_dict(), a["out"] + ".pt")
     print(f"saved {a['out']}.pt", flush=True)
 

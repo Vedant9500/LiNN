@@ -27,9 +27,18 @@ every `*.tsv/*.txt/*.data/*.binpack/*.pgn/checkpoints/shards` is gitignored
   distill-MSE term (join on FEN).
 - LiNN policy files (WRITTEN by the scripts below): `FEN|MOVE|RESULT` (elite)
   or `FEN|MOVE|CP|RESULT` (LTC, cp free from embedded evals), MOVE in UCI.
+  Each may carry `|TAG` (`puzzle` = tactics row: policy-only, wdl-weight 0).
+  4-col lines disambiguate by 4th-field numerics (numeric = CP, else TAG).
   Sampled every-2nd ply ≥8, same quiet (`|cp|≤1500`, drop mates) + balance
   (posS 50%) + mirror-aug chain as champ.
   Never derive policy data from FEN-only files — parse from the PGN/HF stream.
+- Labels (`dataset.py` → memmap + `.labels.npz`): from/to/promo/wdl/res/cp
+  (cp NaN if absent) + `M` stm-rel material diff in pawns (always) + `WW`
+  wdl weight (0 for puzzle rows, else 1). Old npz without M/WW load with
+  M=0/MW-off/WW=1 defaults.
+- Distill decision (locked): NO rescore — cp comes from joined/embedded
+  labels (SF-scored elite2_scored, depth≥16 LTC evals). Teacher `mix50-40`
+  defines the distribution, not a per-FEN query (matches docs/04).
 
 ## Scripts (all tested 2026-09-14, see proof log below)
 
@@ -46,6 +55,13 @@ every `*.tsv/*.txt/*.data/*.binpack/*.pgn/checkpoints/shards` is gitignored
   (`bad_in` must be 0). Exact 2× lines.
 - `join_cp.py POLICY SCORED OUT` — cp labels by exact FEN dict-join
   (4M scored ≈ 1G RAM). See transposition caveat below.
+- `puzzle_mix.py IN OUT [--fmt csv|epd]` — Lichess puzzle CSV (FEN,Moves;
+  solver plies replayed, 1–3 rows/puzzle) or EPD `bm` (one row/position)
+  → `FEN|MOVE|1.0|puzzle`. Proof: WAC 300/300, drop_illegal=0.
+- `dataset.py IN PREFIX` — rows → planes.mmap + labels.npz (+M/WW, cp
+  coverage + tag counts in summary). `model_micro.py` adds the material
+  head (`m_mat`, /39); `train_nano.py --arch micro` trains it (0.10·MSE)
+  with WW-masked WDL (Nano loss bit-identical, head absent).
 
 ## Proof log (2026-09-14, /tmp scratch)
 
@@ -79,6 +95,21 @@ every `*.tsv/*.txt/*.data/*.binpack/*.pgn/checkpoints/shards` is gitignored
   release (SIMD/batching is Phase 4 work).
 - Parity (torch vs Rust, proof net, 137 outs): startpos max-diff 5.4e-05,
   post-e4 (mirror path) 4.8e-05 — bit-close, argmax-identical.
+
+## Phase 2a proof (2026-09-14, PTY `Micro proof train`, RTX 4060)
+
+- `model_micro.py`: 8xSE-ResNet128 (SEBlock shared with Nano), 2,518,187
+  params (2.52M, in the 2–3M band), same heads/loss via `--arch micro`.
+- 2ep on the 54k proof split: loss 8.23→5.30, top1 5.4→7.9%, ~11s/ep.
+- Aux heads (material/moves-left) deferred to dataset v2 (Phase 2b).
+
+## Phase 2b proof (2026-09-14, PTY `Micro 2b proof train`, RTX 4060)
+
+- Mixed 54,630 rows (54,330 game + 300 WAC puzzle): encode 100%, cp 99.5%
+  (only puzzles lack cp, by design), puzzles=300 tagged.
+- Micro 2ep (49,167/5,463): loss 9.77→5.19 (pol 9.23→4.65, mat 0.0026→
+  0.0017), top1 5.7→7.7%, matMAE 1.22→1.12 pawns, wdl 46.0% stable
+  (puzzle rows masked from WDL train + val).
 
 ## Transposition caveat (measured, harmless)
 

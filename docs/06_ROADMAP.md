@@ -17,6 +17,12 @@
     startpos→Nf3, `cargo test` 12 green).
 - [ ] **Phase 2 — G2/G3 1500–1800.** Micro 2–3M, distill from mix50-40,
   puzzle mix 10%, WAC ≥200/300, mini 9/10, E-suite green.
+  - [x] 2a Micro model: `model_micro.py` (8xSE-ResNet128, 2,518,187 params)
+    + `--arch nano|micro` in `train_nano.py` (proof: 2ep loss 8.23→5.30,
+    top1 5.4→7.9%, ~11s/ep on 4060).
+  - [x] 2b dataset v2 + puzzles: `puzzle_mix.py` (WAC 300/300) + M/WW labels
+    + material head + WW-masked WDL, no-rescore distill locked (proof: mixed
+    54.6k encode 100% cp 99.5%, 2ep loss 9.77→5.19, matMAE 1.22→1.12).
 - [ ] **Phase 3 — G4 league.** PBT-lite pop-4, 20k-game tournaments, Pareto
   cull, 60-game paired promotion (+100 Elo, CI above zero).
 - [ ] **Phase 4 — Ship.** int8 quant, <10 ms CPU @200 sims, <15 MB,

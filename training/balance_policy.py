@@ -37,7 +37,7 @@ def main():
             if row is None:
                 bad += 1
                 continue
-            _, _, _, res_s, tag = row
+            _, _, _, res_s, tag, _game = row
             try:
                 c = cls_of(res_s)
             except Exception:

@@ -12,7 +12,9 @@ ltc1_raw.txt / ltc2_raw.txt for cross-checks. Mirror-augment later
 (aug_policy.py) fixes the stm-color skew exactly like the value chain.
 
 Usage:
-  python3 ltc_policy.py IN.pgn.gz OUT.txt [EVERY=2] [MAX_GAMES=0(all)] [HOLDOUT_OUT] [HOLDOUT_MOD=1000]
+  python3 ltc_policy.py IN.pgn.gz OUT.txt [EVERY=2] [MAX_GAMES=0(all)] [HOLDOUT_OUT] [HOLDOUT_MOD=1000] [--tag-game]
+  --tag-game appends `|G=ltc<game-index>` so downstream splits stay
+  game-disjoint (R10). Default off (legacy chain byte-identical).
 """
 import sys
 import re
@@ -53,7 +55,7 @@ def result_to_wdl(res):
     return "0.5"
 
 
-def process_stream(fh, out, hout, every, max_games, hmod, stats):
+def process_stream(fh, out, hout, every, max_games, hmod, tag_game, stats):
     while True:
         if max_games > 0 and stats["games"] >= max_games:
             break
@@ -108,7 +110,8 @@ def process_stream(fh, out, hout, every, max_games, hmod, stats):
             if node.move not in b.legal_moves:
                 stats["drop_illegal"] += 1
                 continue
-            dest.write(f"{fen_before} | {mv_uci} | {cp_white} | {res}\n")
+            gtag = f" | G=ltc{stats['games']}" if tag_game else ""
+            dest.write(f"{fen_before} | {mv_uci} | {cp_white} | {res}{gtag}\n")
             stats["kept"] += 1
             if dest is not out:
                 stats["holdout_kept"] += 1
@@ -119,23 +122,25 @@ def process_stream(fh, out, hout, every, max_games, hmod, stats):
 def main():
     inp = sys.argv[1]
     outp = sys.argv[2]
-    every = int(sys.argv[3]) if len(sys.argv) > 3 else 2
-    max_games = int(sys.argv[4]) if len(sys.argv) > 4 else 0
-    holdout_path = sys.argv[5] if len(sys.argv) > 5 else ""
-    hmod = int(sys.argv[6]) if len(sys.argv) > 6 else 1000
+    tag_game = "--tag-game" in sys.argv
+    pos = [a for a in sys.argv[3:] if not a.startswith("--")]
+    every = int(pos[0]) if len(pos) > 0 else 2
+    max_games = int(pos[1]) if len(pos) > 1 else 0
+    holdout_path = pos[2] if len(pos) > 2 else ""
+    hmod = int(pos[3]) if len(pos) > 3 else 1000
     stats = {"games": 0, "kept": 0, "drop_cp": 0, "drop_check": 0,
-             "drop_noeval": 0, "drop_depth": 0, "drop_push": 0,
-             "drop_illegal": 0, "holdout_games": 0, "holdout_kept": 0}
-    print(f"ltc_policy: {inp} every={every} max_games={max_games}", flush=True)
+              "drop_noeval": 0, "drop_depth": 0, "drop_push": 0,
+              "drop_illegal": 0, "holdout_games": 0, "holdout_kept": 0}
+    print(f"ltc_policy: {inp} every={every} max_games={max_games} tag_game={tag_game}", flush=True)
     hout = open(holdout_path, "w") if holdout_path else None
     try:
         with open(outp, "w") as out:
             if inp.endswith(".gz"):
                 with gzip.open(inp, "rt", errors="ignore") as fh:
-                    process_stream(fh, out, hout, every, max_games, hmod, stats)
+                    process_stream(fh, out, hout, every, max_games, hmod, tag_game, stats)
             else:
                 with open(inp, errors="ignore") as fh:
-                    process_stream(fh, out, hout, every, max_games, hmod, stats)
+                    process_stream(fh, out, hout, every, max_games, hmod, tag_game, stats)
     finally:
         if hout is not None:
             hout.close()

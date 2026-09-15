@@ -1,16 +1,41 @@
 //! Self-play and gates: the net plays itself or a mode-matched opponent.
 //!
 //! Usage: `selfplay <net.bin> [games=1] [out.pgn] [--temp=0.5] [--seed=1]`
-//!   `[--sims=0] [--server=127.0.0.1:9876] [--wmode=search|oneply]`
-//!   `[--bmode=...] [--workers=8] [--greedy-after=20] [--book=on|off]`
+//!   `[--sims=50] [--w-sims=50] [--b-sims=50] [--server=127.0.0.1:9876]`
+//!   `[--wmode=search|oneply] [--bmode=...] [--workers=8] [--greedy-after=20]`
+//!   `[--book=on|off] [--book-frac=1.0] [--book-only=3,12] [--gen=G0-dry]`
+//!   `[--log=out.jsonl] [--dir-alpha=0.0] [--dir-eps=0.0] [--c-puct=1.5]`
+//!   `[--n-min=20] [--entropy-thresh=1.5]`
 //! Modes default from --sims (0 → one-ply, N → search). Mixed modes run a
 //! gate with switched sides: games pair up (2k, 2k+1) on the SAME book
 //! opening with colors reversed (CCRL/TCEC practice — never grind startpos).
+//! `--w-sims/--b-sims` override the per-side cap for R9.3 handicap games
+//! (candidate@50 vs champ@200); the sim count travels WITH the player on
+//! the swap, so each side gets both colors at each budget.
+//! `--opp-net=<bin> [--opp-server=..]` plays cross-net games (R7/R9:
+//! H2H tournaments, PFSP archive games, exploiter-vs-main): white uses the
+//! opp net on odd (swapped) games, main net on even ones — nets always
+//! opposed, colors always alternate. Each net needs its eval server
+//! (one server per weight file; share a GPU, separate ports).
 //! Book = 26 ECO lines played verbatim from move 1 (full PGN, true history).
+//! `--book-frac` plays only that fraction of pairs from the book (R6: 0.3 in
+//! the league; default 1.0 preserves the old gate behavior).
+//! `--book-only=3,12` restricts book pairs to those line indices (R7
+//! exploiters: 3=Sicilian Dragon, 12=Scotch Game — NNUE E-suite lines).
 //! AZ-style temperature: sample while plies < greedy-after, argmax after.
 //! Games run on a scoped thread pool (--workers); the GPU server batches
 //! across workers. Every move comes from the legal list: PGN legal by
 //! construction.
+//!
+//! League accounting (08_SELFPLAY R1/R3/R5/R8/R10):
+//! - Every search move logs one JSONL row (`--log`): sims_used/entropy/
+//!   top1%/stop_reason/uncertain flag. `sims_used <= sims_max` always.
+//! - PGN headers carry Gen/SimsUsedAvg/TeacherQuotaUsed/Seed/BookLine.
+//!   `TeacherQuotaUsed` is 0.00 until the R5 rescore step exists.
+//! - Won adjudication by deep teacher (|cp|>800 x4, R8) is NOT in this
+//!   binary yet: games end by mate/stalemate/fifty/threefold/material
+//!   (HistoryBoard) or a 600-ply adjudicated draw. Shallow eval never
+//!   adjudicates — same rule, narrower implementation.
 
 use cozy_chess::{Color, Move};
 use linn::{net, openings, policy, search, GameOutcome, HistoryBoard};
@@ -22,9 +47,27 @@ struct Spec {
     seed: u64,
     wsearch: bool,
     bsearch: bool,
+    w_sims: usize,
+    b_sims: usize,
+    /// Cross-net game: white plays the opp net (odd/swap games), black main.
+    /// False always in self-play (single net, both sides).
+    w_opp: bool,
     opening: Option<usize>, // None = startpos
     white_name: String,
     black_name: String,
+}
+
+struct Cfg {
+    temp: f32,
+    greedy_after: u32,
+    max_plies: u32,
+    gen: String,
+    c_puct: f32,
+    dir_alpha: f32,
+    dir_eps: f32,
+    top_k: usize,
+    n_min: usize,
+    entropy_thresh: f32,
 }
 
 struct Done {
@@ -33,9 +76,15 @@ struct Done {
     res: String,
     wsearch: bool,
     bsearch: bool,
+    logs: Vec<String>,
+    sims_total: u64,
+    search_moves: u64,
+    uncertain: u64,
+    early_stops: u64,
 }
 
 /// One move for the side to move: search (visits) or one-ply (policy).
+/// Returns the move plus R3/R5 stats when search was used.
 #[allow(clippy::too_many_arguments)]
 fn choose_move(
     board: &cozy_chess::Board,
@@ -47,7 +96,7 @@ fn choose_move(
     greedy_after: u32,
     plies: u32,
     sims: usize,
-) -> Move {
+) -> (Move, Option<search::SearchStats>) {
     let mut legal = Vec::with_capacity(32);
     board.generate_moves(|pm| {
         legal.extend(pm);
@@ -56,7 +105,7 @@ fn choose_move(
     // Sample early (variety), greedy after (strength).
     let t = if plies < greedy_after { temp } else { 0.0 };
     if use_search {
-        let dist = searcher.expect("search side needs server").run(board, sims);
+        let (dist, stats) = searcher.expect("search side needs server").run_with_stats(board, sims);
         let i = if t <= 0.0 {
             dist.iter().enumerate().max_by_key(|&(_, &(_, n))| n).map(|(i, _)| i).unwrap()
         } else {
@@ -66,7 +115,7 @@ fn choose_move(
             let norm: Vec<f32> = weights.iter().map(|&w| w / sum).collect();
             policy::sample_index(&norm, rng)
         };
-        return dist[i].0;
+        return (dist[i].0, Some(stats));
     }
     let black_stm = board.side_to_move() == Color::Black;
     let out = nn.forward(&net::encode_planes(board));
@@ -79,7 +128,7 @@ fn choose_move(
         }
         policy::sample_index(&policy::softmax_over_legal(&logits), rng)
     };
-    legal[i]
+    (legal[i], None)
 }
 
 fn result_str(o: &GameOutcome) -> String {
@@ -91,14 +140,31 @@ fn result_str(o: &GameOutcome) -> String {
     }
 }
 
-fn to_pgn(game_no: u64, white: &str, black: &str, opening: &str, sans: &[String], result: &str) -> String {
+#[allow(clippy::too_many_arguments)]
+fn to_pgn(
+    game_no: u64,
+    white: &str,
+    black: &str,
+    opening: &str,
+    sans: &[String],
+    result: &str,
+    gen: &str,
+    sims_avg: f32,
+    seed: u64,
+) -> String {
     let mut s = String::new();
     s.push_str(&format!("[Event \"LiNN {opening} {game_no}\"]\n"));
     s.push_str("[Site \"Local\"]\n");
     s.push_str("[Date \"2026.09.15\"]\n");
     s.push_str(&format!("[White \"{white}\"]\n"));
     s.push_str(&format!("[Black \"{black}\"]\n"));
-    s.push_str(&format!("[Result \"{result}\"]\n\n"));
+    s.push_str(&format!("[Result \"{result}\"]\n"));
+    // R8/R10 headers: no header → row excluded from training.
+    s.push_str(&format!("[Gen \"{gen}\"]\n"));
+    s.push_str(&format!("[SimsUsedAvg \"{sims_avg:.1}\"]\n"));
+    s.push_str("[TeacherQuotaUsed \"0.00\"]\n");
+    s.push_str(&format!("[Seed \"{seed}\"]\n"));
+    s.push_str(&format!("[BookLine \"{opening}\"]\n\n"));
     for (i, san) in sans.iter().enumerate() {
         if i % 2 == 0 {
             s.push_str(&format!("{}. ", i / 2 + 1));
@@ -111,14 +177,23 @@ fn to_pgn(game_no: u64, white: &str, black: &str, opening: &str, sans: &[String]
     s
 }
 
+fn move_uci(mv: Move) -> String {
+    format!("{}{}{}", mv.from, mv.to, mv.promotion.map(|p| match p {
+        cozy_chess::Piece::Knight => "n",
+        cozy_chess::Piece::Bishop => "b",
+        cozy_chess::Piece::Rook => "r",
+        cozy_chess::Piece::Queen => "q",
+        _ => "",
+    }).unwrap_or(""))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn play_one(
     nn: &net::Nano,
     server: &str,
+    opp: Option<(&net::Nano, &str)>,
     spec: &Spec,
-    temp: f32,
-    greedy_after: u32,
-    sims: usize,
+    cfg: &Cfg,
     max_plies: u32,
 ) -> Done {
     let mut h = HistoryBoard::startpos();
@@ -137,27 +212,42 @@ fn play_one(
         }
         None => "startpos".to_string(),
     };
-    // One searcher per game (fresh tree per game bounds the arena); it
+    // One searcher per NET per game (fresh trees bound the arena); each
     // advances along every played move (tree reuse within the game).
-    // NOTE: constructed lazily below only when a search side exists, so
+    // Constructed lazily only when that net has a search side, so
     // one-ply-only games never touch the server.
-    let mut searcher = (spec.wsearch || spec.bsearch).then(|| {
-        let eval = search::ServerEval::connect(server).expect("eval server");
+    let mk_searcher = |srv: &str| {
+        let eval = search::ServerEval::connect(srv).expect("eval server");
         search::Searcher::new(
             eval,
             search::SearchOptions {
-                sims,
-                c_puct: 1.5,
-                dirichlet_alpha: 0.0, // strength mode; datagen enables noise
-                dirichlet_eps: 0.0,
+                sims: spec.w_sims.max(spec.b_sims),
+                c_puct: cfg.c_puct,
+                dirichlet_alpha: cfg.dir_alpha,
+                dirichlet_eps: cfg.dir_eps,
                 seed: spec.seed,
+                top_k: cfg.top_k,
+                n_min: cfg.n_min,
+                entropy_thresh: cfg.entropy_thresh,
             },
         )
-    });
+    };
+    // White's net: opp on swap games, else main. Black gets the other one
+    // when an opp net is set, else main too (self-play).
+    let white_opp = spec.w_opp && opp.is_some();
+    let black_opp = !spec.w_opp && opp.is_some();
+    let mut searcher_main = ((spec.wsearch && !white_opp) || (spec.bsearch && !black_opp))
+        .then(|| mk_searcher(server));
+    let mut searcher_opp = opp
+        .filter(|_| (spec.wsearch && white_opp) || (spec.bsearch && black_opp))
+        .map(|(_, osrv)| mk_searcher(osrv));
+    let mut logs: Vec<String> = Vec::new();
+    let (mut sims_total, mut search_moves, mut uncertain, mut early_stops) = (0u64, 0u64, 0u64, 0u64);
     for _ in sans.len() as u32..max_plies {
         match h.outcome() {
             GameOutcome::Ongoing => {}
             o => {
+                let avg = if search_moves > 0 { sims_total as f32 / search_moves as f32 } else { 0.0 };
                 return Done {
                     no: spec.no,
                     pgn: to_pgn(
@@ -167,61 +257,130 @@ fn play_one(
                         &opening_name,
                         &sans,
                         &result_str(&o),
+                        &cfg.gen,
+                        avg,
+                        spec.seed,
                     ),
                     res: result_str(&o),
                     wsearch: spec.wsearch,
                     bsearch: spec.bsearch,
+                    logs,
+                    sims_total,
+                    search_moves,
+                    uncertain,
+                    early_stops,
                 };
             }
         }
-        let use_search = if h.board().side_to_move() == Color::White {
-            spec.wsearch
+        let white_stm = h.board().side_to_move() == Color::White;
+        let (use_search, sims) = if white_stm {
+            (spec.wsearch, spec.w_sims)
         } else {
-            spec.bsearch
+            (spec.bsearch, spec.b_sims)
         };
+        // Side's net: opp net plays white on swap games (black otherwise).
+        let side_opp = if white_stm { white_opp } else { black_opp };
+        let side_nn = if side_opp { opp.map(|(n, _)| n).unwrap_or(nn) } else { nn };
+        // Borrowck: pick the side's searcher mutably for this move only.
+        let use_main_searcher = !side_opp;
         let plies = sans.len() as u32;
-        let mv = choose_move(
-            h.board(),
-            nn,
-            searcher.as_mut(),
-            use_search,
-            &mut rng,
-            temp,
-            greedy_after,
-            plies,
-            sims,
-        );
+        let side = if white_stm { "w" } else { "b" };
+        // Resolve the searcher first so the borrow ends before tree advance.
+        let t_move = std::time::Instant::now();
+        let (mv, stats) = {
+            let s_ref: Option<&mut search::Searcher<search::ServerEval>> =
+                if use_main_searcher { searcher_main.as_mut() } else { searcher_opp.as_mut() };
+            choose_move(
+                h.board(),
+                side_nn,
+                s_ref,
+                use_search,
+                &mut rng,
+                cfg.temp,
+                cfg.greedy_after,
+                plies,
+                sims,
+            )
+        };
+        let ms = t_move.elapsed().as_secs_f32() * 1000.0;
+        if let Some(st) = stats {
+            sims_total += st.sims_used as u64;
+            search_moves += 1;
+            uncertain += st.uncertain as u64;
+            early_stops += (st.stop_reason == "early-stop") as u64;
+            logs.push(format!(
+                "{{\"game\":{},\"ply\":{},\"side\":\"{side}\",\"uci\":\"{}\",\"sims_used\":{},\"sims_max\":{},\"entropy\":{:.3},\"top1_pct\":{:.3},\"top2_pct\":{:.3},\"stop\":\"{}\",\"uncertain\":{},\"seed\":{},\"book\":\"{}\",\"gen\":\"{}\",\"ms\":{:.1}}}",
+                spec.no,
+                sans.len(),
+                move_uci(mv),
+                st.sims_used,
+                st.sims_max,
+                st.entropy,
+                st.top1_pct,
+                st.top2_pct,
+                st.stop_reason,
+                st.uncertain,
+                spec.seed,
+                opening_name,
+                cfg.gen,
+                ms,
+            ));
+        }
         sans.push(cozy_chess::util::display_san_move(h.board(), mv).to_string());
         h.play(mv);
-        if let Some(s) = searcher.as_mut() {
-            s.play_move(mv); // advance the shared tree along the real game
+        // Advance BOTH trees along the real game (each net reuses its own).
+        if let Some(s) = searcher_main.as_mut() {
+            s.play_move(mv);
+        }
+        if let Some(s) = searcher_opp.as_mut() {
+            s.play_move(mv);
         }
     }
+    let avg = if search_moves > 0 { sims_total as f32 / search_moves as f32 } else { 0.0 };
     Done {
         no: spec.no,
-        pgn: to_pgn(spec.no, &spec.white_name, &spec.black_name, &opening_name, &sans, "1/2-1/2"),
+        pgn: to_pgn(spec.no, &spec.white_name, &spec.black_name, &opening_name, &sans, "1/2-1/2", &cfg.gen, avg, spec.seed),
         res: "1/2-1/2".to_string(),
         wsearch: spec.wsearch,
         bsearch: spec.bsearch,
+        logs,
+        sims_total,
+        search_moves,
+        uncertain,
+        early_stops,
     }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: selfplay <net.bin> [games] [out.pgn] [--temp=0.5] [--seed=1] [--sims=0] [--server=..] [--wmode=..] [--bmode=..] [--workers=8] [--greedy-after=20] [--book=on|off]");
+        eprintln!("usage: selfplay <net.bin> [games] [out.pgn] [--temp=0.5] [--seed=1] [--sims=50] [--w-sims=N] [--b-sims=N] [--server=..] [--opp-net=opp.bin] [--opp-server=..] [--wmode=..] [--bmode=..] [--workers=8] [--greedy-after=20] [--book=on|off] [--book-frac=1.0] [--book-only=3,12] [--gen=G0-dry] [--log=out.jsonl] [--dir-alpha=0.0] [--dir-eps=0.0] [--c-puct=1.5] [--top-k=16] [--n-min=20] [--entropy-thresh=1.5]");
         std::process::exit(2);
     }
     let path = args[1].clone();
     let mut temp = 0.5f32;
     let mut seed0 = 1u64;
-    let mut sims = 0usize;
+    let mut sims = 50usize;
+    let mut w_sims: Option<usize> = None;
+    let mut b_sims: Option<usize> = None;
     let mut server = "127.0.0.1:9876".to_string();
+    let mut opp_net: Option<String> = None;
+    let mut opp_server: Option<String> = None;
     let mut wmode = String::new();
     let mut bmode = String::new();
     let mut workers = 0usize;
-    let mut greedy_after = u32::MAX;
+    let mut greedy_after = 20u32;
     let mut book = true;
+    let mut book_frac = 1.0f64;
+    let mut book_only: Option<Vec<usize>> = None;
+    let mut gen = "G0-dry".to_string();
+    let mut log_path: Option<String> = None;
+    let mut dir_alpha = 0.0f32;
+    let mut dir_eps = 0.0f32;
+    let mut c_puct = 1.5f32;
+    let mut top_k = 16usize;
+    let mut n_min = 20usize;
+    let mut entropy_thresh = 1.5f32;
     let mut pos: Vec<String> = Vec::new();
     for a in &args[2..] {
         if let Some(v) = a.strip_prefix("--temp=") {
@@ -230,8 +389,16 @@ fn main() {
             seed0 = v.parse().expect("bad seed");
         } else if let Some(v) = a.strip_prefix("--sims=") {
             sims = v.parse().expect("bad sims");
+        } else if let Some(v) = a.strip_prefix("--w-sims=") {
+            w_sims = Some(v.parse().expect("bad w-sims"));
+        } else if let Some(v) = a.strip_prefix("--b-sims=") {
+            b_sims = Some(v.parse().expect("bad b-sims"));
         } else if let Some(v) = a.strip_prefix("--server=") {
             server = v.to_string();
+        } else if let Some(v) = a.strip_prefix("--opp-net=") {
+            opp_net = Some(v.to_string());
+        } else if let Some(v) = a.strip_prefix("--opp-server=") {
+            opp_server = Some(v.to_string());
         } else if let Some(v) = a.strip_prefix("--wmode=") {
             wmode = v.to_string();
         } else if let Some(v) = a.strip_prefix("--bmode=") {
@@ -242,66 +409,136 @@ fn main() {
             greedy_after = v.parse().expect("bad greedy-after");
         } else if let Some(v) = a.strip_prefix("--book=") {
             book = v != "off";
+        } else if let Some(v) = a.strip_prefix("--book-frac=") {
+            book_frac = v.parse().expect("bad book-frac");
+        } else if let Some(v) = a.strip_prefix("--book-only=") {
+            book_only = Some(v.split(',').map(|s| s.trim().parse().expect("bad book-only")).collect());
+        } else if let Some(v) = a.strip_prefix("--gen=") {
+            gen = v.to_string();
+        } else if let Some(v) = a.strip_prefix("--log=") {
+            log_path = Some(v.to_string());
+        } else if let Some(v) = a.strip_prefix("--dir-alpha=") {
+            dir_alpha = v.parse().expect("bad dir-alpha");
+        } else if let Some(v) = a.strip_prefix("--dir-eps=") {
+            dir_eps = v.parse().expect("bad dir-eps");
+        } else if let Some(v) = a.strip_prefix("--c-puct=") {
+            c_puct = v.parse().expect("bad c-puct");
+        } else if let Some(v) = a.strip_prefix("--top-k=") {
+            top_k = v.parse().expect("bad top-k");
+        } else if let Some(v) = a.strip_prefix("--n-min=") {
+            n_min = v.parse().expect("bad n-min");
+        } else if let Some(v) = a.strip_prefix("--entropy-thresh=") {
+            entropy_thresh = v.parse().expect("bad entropy-thresh");
         } else {
             pos.push(a.clone());
         }
     }
-    let strong = sims > 0;
+    let wsims = w_sims.unwrap_or(sims);
+    let bsims = b_sims.unwrap_or(sims);
+    let strong = wsims > 0 || bsims > 0;
     if wmode.is_empty() {
-        wmode = if strong { "search".to_string() } else { "oneply".to_string() };
+        wmode = if wsims > 0 { "search".to_string() } else { "oneply".to_string() };
     }
     if bmode.is_empty() {
-        bmode = if strong { "search".to_string() } else { "oneply".to_string() };
+        bmode = if bsims > 0 { "search".to_string() } else { "oneply".to_string() };
     }
     for m in [&wmode, &bmode] {
         assert!(m == "search" || m == "oneply", "mode must be search|oneply");
     }
+    let _ = strong;
     if workers == 0 {
         workers = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
     }
     let games: u64 = pos.first().and_then(|s| s.parse().ok()).unwrap_or(1);
     let outp = pos.get(1).cloned().unwrap_or_else(|| "selfplay.pgn".to_string());
+    let logp = log_path.unwrap_or_else(|| outp.replace(".pgn", ".jsonl"));
     let net_name = std::path::Path::new(&path)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("linn")
         .to_string();
-    let tag = |search_side: bool| {
+    let opp_name = opp_net.as_ref().map(|p| {
+        std::path::Path::new(p)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("opp")
+            .to_string()
+    });
+    let tag = |search_side: bool, side_sims: usize, name: &str| {
         if search_side {
-            format!("{net_name}+s{sims}")
+            format!("{name}+s{side_sims}")
         } else {
-            net_name.clone()
+            name.to_string()
         }
     };
     // Specs: pairs share an opening, colors alternate (switched sides).
-    let n_open = if book { openings::OPENINGS.len() as u64 } else { 0 };
+    // Sims travel WITH the player: on swap games the budgets swap sides too.
+    // Book fraction: only book_frac of pairs use the book (R6 30% in league).
+    // --book-only restricts WHICH lines (R7 exploiters force E-suite lines).
+    let book_pool: Vec<usize> = match &book_only {
+        Some(idxs) => {
+            assert!(!idxs.is_empty(), "--book-only needs at least one index");
+            for &i in idxs {
+                assert!(i < openings::OPENINGS.len(), "book index {i} out of range");
+            }
+            idxs.clone()
+        }
+        None => (0..openings::OPENINGS.len()).collect(),
+    };
+    let n_open = if book { book_pool.len() as u64 } else { 0 };
+    let frac_n = (book_frac.clamp(0.0, 1.0) * 10.0).round() as u64;
     let specs: Vec<Spec> = (0..games)
         .map(|g| {
             let swap = g % 2 == 1;
             let (wm, bm) = if swap { (&bmode, &wmode) } else { (&wmode, &bmode) };
+            let (ws, bs) = if swap { (bsims, wsims) } else { (wsims, bsims) };
             let (wsearch, bsearch) = (wm == "search", bm == "search");
+            // Cross-net: nets opposed AND alternating — white plays opp on
+            // swap games (same swap that exchanges modes/sims).
+            let w_opp = swap && opp_name.is_some();
+            let wname = if w_opp { opp_name.as_deref().unwrap_or(&net_name) } else { &net_name };
+            let bname = if w_opp { &net_name } else { opp_name.as_deref().unwrap_or(&net_name) };
+            let use_book = n_open > 0 && ((g / 2) % 10) < frac_n;
             Spec {
                 no: g + 1,
                 seed: seed0 + g * 0x9E3779B9,
                 wsearch,
                 bsearch,
-                opening: if n_open > 0 { Some(((g / 2) % n_open) as usize) } else { None },
-                white_name: tag(wsearch),
-                black_name: tag(bsearch),
+                w_sims: ws,
+                b_sims: bs,
+                w_opp,
+                opening: if use_book { Some(book_pool[((g / 2) % n_open) as usize]) } else { None },
+                white_name: tag(wsearch, ws, wname),
+                black_name: tag(bsearch, bs, bname),
             }
         })
         .collect();
+    let cfg = Cfg {
+        temp,
+        greedy_after,
+        max_plies: 600,
+        gen: gen.clone(),
+        c_puct,
+        dir_alpha,
+        dir_eps,
+        top_k,
+        n_min,
+        entropy_thresh,
+    };
     let nn = net::Nano::load(&path).expect("load net");
+    let opp_nn = opp_net.as_ref().map(|p| net::Nano::load(p).expect("load opp net"));
+    let opp_srv = opp_server.unwrap_or_else(|| server.clone());
     let (tx, rx) = mpsc::channel::<Done>();
     let t0 = std::time::Instant::now();
     std::thread::scope(|scope| {
         let chunk = (games.max(1) as usize / workers.max(1) + 1).max(1);
         for chunk_specs in specs.chunks(chunk) {
             let tx = tx.clone();
-            let (nn, server) = (&nn, server.clone());
+            let (nn, opp_nn, server, opp_srv, cfg) = (&nn, &opp_nn, server.clone(), opp_srv.clone(), &cfg);
             scope.spawn(move || {
                 for spec in chunk_specs {
-                    let done = play_one(nn, &server, spec, temp, greedy_after, sims, 600);
+                    let opp = opp_nn.as_ref().map(|n| (n, opp_srv.as_str()));
+                    let done = play_one(nn, &server, opp, spec, cfg, cfg.max_plies);
                     tx.send(done).unwrap();
                 }
             });
@@ -314,8 +551,18 @@ fn main() {
     }
     let (mut sw, mut sl, mut dr) = (0u64, 0u64, 0u64);
     let (mut w, mut b, mut dd) = (0u64, 0u64, 0u64);
+    let (mut tot_sims, mut tot_moves, mut tot_unc, mut tot_early) = (0u64, 0u64, 0u64, 0u64);
     let mut pgn = String::new();
+    let mut jsonl = String::new();
     for (_, done) in &ordered {
+        tot_sims += done.sims_total;
+        tot_moves += done.search_moves;
+        tot_unc += done.uncertain;
+        tot_early += done.early_stops;
+        for line in &done.logs {
+            jsonl.push_str(line);
+            jsonl.push('\n');
+        }
         if done.wsearch != done.bsearch {
             let search_white = done.wsearch;
             match done.res.as_str() {
@@ -336,5 +583,9 @@ fn main() {
         pgn.push_str(&done.pgn);
     }
     std::fs::write(&outp, &pgn).expect("write pgn");
-    println!("wrote {outp} ({games} games, {:?})", t0.elapsed());
+    std::fs::write(&logp, &jsonl).expect("write jsonl");
+    let avg = if tot_moves > 0 { tot_sims as f64 / tot_moves as f64 } else { 0.0 };
+    let unc_rate = if tot_moves > 0 { 100.0 * tot_unc as f64 / tot_moves as f64 } else { 0.0 };
+    println!("wrote {outp} ({games} games, {:?}) + {logp}", t0.elapsed());
+    println!("sims: avg {avg:.1}/move over {tot_moves} search moves (cap {sims}, w {wsims} b {bsims}); uncertain {tot_unc} ({unc_rate:.1}% for R5 rescore); early-stops {tot_early}");
 }

@@ -37,6 +37,39 @@
     52 games S37 O0 D15, unbeaten, all games unique.
 - [ ] **Phase 3 — G4 league.** PBT-lite pop-4, 20k-game tournaments, Pareto
   cull, 60-game paired promotion (+100 Elo, CI above zero).
+  - [x] 3a league spec frozen: `docs/08_SELFPLAY.md` R1–R10 + G0 params
+    (pop=4, SIMS_MAX=50, top-k=16, N_min=20, rescore 8%, puzzle 10% easy).
+  - [x] 3b harness: per-move sim logging + avg-sims (`search::SearchStats`,
+    JSONL sidecar), uncertain-flag hook (`flag_uncertain_teacher`), handicap
+    `--w-sims/--b-sims`, PGN Gen/SimsUsedAvg/Seed/BookLine headers,
+    eval-server forwards counter, `training/g0_dryrun.sh` + provenance.
+  - [x] 3c G0 dry run green (2026-09-15): 4 clones × 8 paired @50 sims +
+    50-vs-200 handicap proof, 36 games / 3369 logged moves, exit 0.
+    Clones-only mean 48.59 → G0 budget anchored 48.59 (`g0dry/budget.json`;
+    G1 must average ≤43.73). Uncertain 4.5% (in 8% quota), cap_ok=True,
+    headers 36/36, ~23k games/day pace → 20k tournament ≈ 1 day.
+  - [ ] 3d full league (in progress): R5 deep-rescore teacher, archive/PFSP
+    + exploiters, Pareto cull, game-disjoint train/val fix (2c leakage),
+    60-game promotion + tactics@low-sims gates. R1 ratchet enforced via
+    `budget.py advance/check` (γ=0.9, shrink-on-pass / HOLD-on-fail).
+    - [x] 3d-1 game-disjoint: `|G=id|` rows (`pgn_to_rows.py` always tags,
+      parsers opt-in), TAG+G survive filter/balance/aug (mirrors keep source
+      id), `split_games.py` (group-enforced, overlap reported, --strict-fen),
+      `train_nano.py --val-prefix` (legacy random path warns). Proven on
+      g0dry PGNs: 0 shared game ids across splits at npz level.
+    - [x] 3d-2 tactics gates: `src/bin/tactics.rs` (bm solve + am avoid,
+      --misses-out feeds R5) + selfplay `--book-only` (exploiter E-suite
+      lines). Baselines micro-g2@50: WAC 233/300, mini 3/10, blind 8/9.
+    - [x] 3d-3 R5 rescore: `training/rescore.py` (SF d12, (G,ply) join on raw
+      rows, RESULT untouched, TAG=sf12, 8% quota, node accounting). Proven:
+      70/134 rescored, bad_teacher=0, tags survive to encoded train text.
+    - [x] 3d-4 league driver: `training/league.py` (init/datagen/tournament/
+      tactics/promote/select/retrain) + selfplay `--opp-net` cross-net games
+      + per-move ms. Smoked on /tmp/league0 (2×micro-g2): 4-game H2H +
+      handicap plumbing correct, Elo exact (±95.4 for 2W2D), gates correctly
+      FAIL a degenerate candidate, select copies champ + mutates hyperparams
+      only, provenance records parent+mutation). NOTE: WAC@5=264/300 > WAC@50=233/300 — priors
+      sharp, search adds noise at this level; gates compare AT SAME sims.
 - [ ] **Phase 4 — Ship.** int8 quant, <10 ms CPU @200 sims, <15 MB,
   single static binary, CPU-only gates green.
 

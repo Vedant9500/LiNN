@@ -17,7 +17,8 @@ Chain after this (mirrors champ recipe):
   (|cp|<=1500, drop mates/checks) -> balance.py -> aug_policy.py (mirror)
 
 Usage:
-  python3 elite_policy.py OUT TARGET_LINES [MAX_GAMES] [SKIP_GAMES] [HOLDOUT_OUT] [HOLDOUT_MOD=1000]
+  python3 elite_policy.py OUT TARGET_LINES [MAX_GAMES] [SKIP_GAMES] [HOLDOUT_OUT] [HOLDOUT_MOD=1000] [--tag-game]
+  --tag-game appends `|G=e<game-index>` (R10 disjoint splits). Default off.
 """
 import sys
 import chess
@@ -48,12 +49,14 @@ def tokenize(moves_str):
 
 
 def main():
-    out_path = sys.argv[1] if len(sys.argv) > 1 else "policy_raw.txt"
-    target = int(sys.argv[2]) if len(sys.argv) > 2 else 5_000_000
-    max_games = int(sys.argv[3]) if len(sys.argv) > 3 else 10**9
-    skip_games = int(sys.argv[4]) if len(sys.argv) > 4 else 0
-    holdout_path = sys.argv[5] if len(sys.argv) > 5 else ""
-    holdout_mod = int(sys.argv[6]) if len(sys.argv) > 6 else 1000
+    tag_game = "--tag-game" in sys.argv
+    pos = [a for a in sys.argv[1:] if not a.startswith("--")]
+    out_path = pos[0] if len(pos) > 0 else "policy_raw.txt"
+    target = int(pos[1]) if len(pos) > 1 else 5_000_000
+    max_games = int(pos[2]) if len(pos) > 2 else 10**9
+    skip_games = int(pos[3]) if len(pos) > 3 else 0
+    holdout_path = pos[4] if len(pos) > 4 else ""
+    holdout_mod = int(pos[5]) if len(pos) > 5 else 1000
     from datasets import load_dataset
     ds = load_dataset("nuriyev/lichess-elite", split="train", streaming=True)
     n_lines = 0
@@ -103,7 +106,8 @@ def main():
                         # Guard: emitted move MUST be legal in emitted FEN.
                         # parse_san already guarantees this; re-verify cheaply
                         # in debug via is_legal on demand (not per-line: slow).
-                        dest.write(f"{board.fen()} | {nxt} | {wdl}\n")
+                        gtag = f" | G=e{n_games}" if tag_game else ""
+                        dest.write(f"{board.fen()} | {nxt} | {wdl}{gtag}\n")
                         if is_hold:
                             n_holdout_lines += 1
                         else:

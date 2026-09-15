@@ -44,6 +44,9 @@ def main():
             if not line.strip():
                 continue
             parts = [p.strip() for p in line.split("|")]
+            game = ""
+            if parts and parts[-1].startswith("G=") and len(parts) > 3:
+                game = parts.pop()[2:].strip()
             if len(parts) != 3:
                 continue
             fen_s, move_s, res = parts
@@ -51,7 +54,8 @@ def main():
             n += 1
             if cp is None:
                 continue
-            fout.write(f"{fen_s} | {move_s} | {cp} | {res}\n")
+            tail = f" | G={game}" if game else ""
+            fout.write(f"{fen_s} | {move_s} | {cp} | {res}{tail}\n")
             matched += 1
     print(f"join_cp {pol_path} x {scored_path} -> {out_path}: "
           f"matched {matched}/{n} ({100.0*matched/max(1,n):.2f}%)")

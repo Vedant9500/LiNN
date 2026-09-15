@@ -13,7 +13,9 @@ Export for Rust (Phase 1C): state_dict tensors are plain f32 NCHW/Linear —
 the Rust loader reads (shape, raw LE f32) per named tensor. No BN/LN means
 exact bit-reproducible port (only op needed: conv2d-biasless + ReLU + SE).
 
-Usage: python3 train_nano.py PREFIX [--epochs 10 --batch 1024 --lr 3e-3 --out nets/nano --workers 2 --arch nano|micro]
+Usage: python3 train_nano.py PREFIX [--epochs 10 --batch 1024 --lr 3e-3 --out nets/nano --workers 2 --arch nano|micro --val-prefix VAL]
+  --val-prefix VAL: separate game-disjoint val encode (split_games.py output,
+  the R10 league path). Without it: legacy random split (inflated val).
 """
 import sys
 import time
@@ -36,6 +38,9 @@ class MM(Dataset):
         # Additive v2 keys (old npz predate them): M=0 placeholder, WW=1.
         self.M = z["M"] if "M" in z else np.zeros(len(self.F), np.float32)
         self.WW = z["WW"] if "WW" in z else np.ones(len(self.F), np.float32)
+        # Game ids for provenance only (disjointness is enforced at the text
+        # stage by split_games.py; see --val-prefix). 0 = untagged legacy.
+        self.G = z["G"] if "G" in z else np.zeros(len(self.F), np.uint64)
         self.has_M = "M" in z
         assert len(self.F) == n, (len(self.F), n)
 
@@ -59,7 +64,7 @@ class MM(Dataset):
 
 def args():
     a = {"epochs": 10, "batch": 1024, "lr": 3e-3, "out": "nets/nano-proof",
-         "workers": 2, "arch": "nano", "save_every": 0}
+         "workers": 2, "arch": "nano", "save_every": 0, "val_prefix": ""}
     for t in sys.argv[2:]:
         if t.startswith("--"):
             k, v = t[2:].split("=")
@@ -73,9 +78,22 @@ def main():
     a = args()
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ds = MM(prefix)
-    n_val = max(1024, len(ds) // 10)
-    tr, va = random_split(ds, [len(ds) - n_val, n_val],
-                          torch.Generator().manual_seed(12345))
+    if a["val_prefix"]:
+        # R10 league path: val comes from a SEPARATE encode of game-disjoint
+        # text (split_games.py). No random split, no mirror leakage.
+        va = MM(a["val_prefix"])
+        tr = ds
+        n_val = len(va)
+        print(f"val-prefix {a['val_prefix']}: {n_val} rows, "
+              f"games={len(set(va.G.tolist()))} (disjoint by construction)", flush=True)
+    else:
+        # Legacy path (supervised proofs): random split INFLATES val when
+        # mirror pairs straddle it (2c 91.5% lesson) — never promote on it.
+        n_val = max(1024, len(ds) // 10)
+        print("WARNING: random val split (no --val-prefix) — val INFLATED by "
+              "mirror/transposition leakage; H2H+tactics gate, never loss", flush=True)
+        tr, va = random_split(ds, [len(ds) - n_val, n_val],
+                              torch.Generator().manual_seed(12345))
     tl = DataLoader(tr, batch_size=a["batch"], shuffle=True,
                     num_workers=a["workers"], pin_memory=True, drop_last=True)
     vl = DataLoader(va, batch_size=min(2048, a["batch"] * 2),

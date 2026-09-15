@@ -1,0 +1,606 @@
+#!/usr/bin/env python3
+"""League driver: PBT-lite outer loop (08_SELFPLAY.md Stages B/C select side).
+
+Gradients inside (retrain), evolution outside (this file): exploit (copy
+top weights) + explore (mutate hyperparams/R3 knobs only — NEVER weight
+noise), Pareto cull, archive/PFSP, Elo tournaments, R9 promotion gates,
+R1 budget-ratchet wiring. Game results are the only strength signal;
+loss/MAE never promotes (no loss gate exists anywhere in this file).
+
+State: DIR/league.json (pop, archive-15, results matrix, tournaments,
+tactics, champ, budget). Bulk (PGNs, rows, encodes, checkpoints) under DIR/.
+
+  league.py init DIR --pt A.pt --names m1 --arch micro --baseline-avg 48.59
+  league.py datagen DIR --games 2000 --sims 50 --ports 9876
+  league.py tournament DIR --games-per-pair 50 --sims 50 --handicap-games 10 --ports 9876
+  league.py tactics DIR --member NAME --sims 50
+  league.py promote DIR --candidate NAME
+  league.py select DIR --seed 7
+  league.py retrain DIR --member NAME --epochs 10 --puzzles PUZ.txt --ports 9876
+"""
+import copy
+import glob
+import json
+import math
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+ROOT = "/mnt/data/LiNN"
+SELFPLAY = f"{ROOT}/target/release/selfplay"
+TACTICS = f"{ROOT}/target/release/tactics"
+LAM, MU = 50.0, 2.0  # fitness = Elo - LAM*ln(params) - MU*ms/move (03_EVOLUTION)
+EVAL_PORTS = {}
+SUITES = {"wac": "/mnt/data/lily/tactics/wac.epd",
+          "mini": "/mnt/data/lily/tactics/lily-mini.epd",
+          "blind": "/mnt/data/lily/tactics/blindspots.epd"}
+
+
+def run(cmd, **kw):
+    print("+ " + " ".join(cmd), flush=True)
+    subprocess.run(cmd, check=True, **kw)
+
+
+def load(d):
+    with open(os.path.join(d, "league.json")) as f:
+        return json.load(f)
+
+
+def save(d, st):
+    with open(os.path.join(d, "league.json"), "w") as f:
+        json.dump(st, f, indent=1)
+
+
+# ---------- servers (one eval_server per distinct .pt, shared GPU) ----------
+
+def start_servers(pts, base_port):
+    procs = {}
+    for i, pt in enumerate(dict.fromkeys(pts)):
+        port = base_port + i
+        log = f"/tmp/league-srv-{port}.log"
+        p = subprocess.Popen(
+            [sys.executable, f"{ROOT}/training/eval_server.py", pt,
+             f"--port={port}", "--arch=micro", "--log-every=200000"],
+            stdout=open(log, "w"), stderr=subprocess.STDOUT)
+        procs[pt] = (port, p)
+        EVAL_PORTS[pt] = port
+    for pt, (port, _) in procs.items():
+        for _ in range(60):
+            try:
+                with open(f"/tmp/league-srv-{port}.log") as f:
+                    if "serving" in f.read():
+                        break
+            except FileNotFoundError:
+                pass
+            time.sleep(1)
+    return procs
+
+
+def stop_servers(procs):
+    for _, (_, p) in procs.items():
+        p.terminate()
+    for _, (_, p) in procs.items():
+        try:
+            p.wait(timeout=10)
+        except Exception:
+            p.kill()
+
+
+# ---------- PGN + Elo ----------
+
+def base_name(tagged):
+    """PGN names carry budget tags (`m1+s50`) — Elo identity is the stem."""
+    return re.sub(r"\+s\d+$", "", tagged)
+
+
+def parse_pgn(path):
+    """Our PGNs -> [(white, black, result, gen, book)] (result 1.0/0.5/0.0 white-rel)."""
+    games, cur = [], {}
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            m = re.match(r'\[(\w+) "(.*)"\]', line)
+            if m:
+                if m.group(1) == "Event" and cur.get("white"):
+                    games.append(cur)
+                    cur = {}
+                cur[m.group(1).lower()] = m.group(2)
+            elif line and not line.startswith("[") and cur.get("white"):
+                games.append(cur)
+                cur = {}
+    if cur.get("white"):
+        games.append(cur)
+    out = []
+    for g in games:
+        r = g.get("result", "*")
+        out.append((g.get("white", "?"), g.get("black", "?"),
+                    {"1-0": 1.0, "0-1": 0.0, "1/2-1/2": 0.5}.get(r),
+                    g.get("gen", ""), g.get("bookline", "")))
+    return [g for g in out if g[2] is not None]
+
+
+def elo_table(names, pairs):
+    """Iterative logistic ratings (EloStat-style) from {(a,b): [w,d,l]} a-perspective."""
+    r = {n: 0.0 for n in names}
+    for _ in range(3000):
+        for (a, b), (w, d, l) in pairs.items():
+            n = w + d + l
+            if n == 0:
+                continue
+            ea = 1.0 / (1.0 + 10 ** ((r[b] - r[a]) / 400.0))
+            sa = (w + 0.5 * d) / n
+            step = (sa - ea) * min(n, 20)
+            r[a] += step
+            r[b] -= step
+    m = sum(r.values()) / max(1, len(r))
+    return {k: round(v - m, 1) for k, v in r.items()}
+
+
+def h2h_ci(pairs, a, b):
+    """Candidate-a vs champ-b: (dElo, lo95, games). None when no games/edge."""
+    w, d, l = 0, 0, 0
+    for (x, y), (ww, dd, ll) in pairs.items():
+        if x == a and y == b:
+            w, d, l = w + ww, d + dd, l + ll
+        elif x == b and y == a:
+            w, d, l = w + ll, d + dd, l + ww
+    n = w + d + l
+    if n == 0:
+        return None
+    s = (w + 0.5 * d) / n
+    if s <= 0.0 or s >= 1.0:
+        return None
+    se = math.sqrt(s * (1 - s) / n)
+    f = lambda q: -400 * math.log10(1.0 / q - 1.0)
+    return (round(f(s), 1), round(f(max(1e-6, s - 1.96 * se)), 1), n)
+
+
+# ---------- archive / PFSP ----------
+
+def pfsp_pick(st, main_name, rng):
+    """PFSP-hard: sample archive opp proportional to ITS win-rate vs main."""
+    arch = st["archive"]
+    if not arch:
+        return None
+    scored = []
+    for m in arch:
+        w = d = l = 0
+        for (x, y), (ww, dd, ll) in st["results"].items():
+            if x == m["name"] and y == main_name:
+                w, d, l = w + ww, d + dd, l + ll
+            elif x == main_name and y == m["name"]:
+                w, d, l = w + ll, d + dd, l + ww
+        n = w + d + l
+        scored.append((m, (w + 0.5 * d) / n if n else 0.5, n))
+    tot = sum(s for _, s, _ in scored)
+    r = rng.random() * tot
+    for m, s, _ in scored:
+        r -= s
+        if r <= 0:
+            return m
+    return scored[-1][0]
+
+
+# ---------- commands ----------
+
+def cmd_init(d, pts, names, arch, baseline_avg):
+    os.makedirs(os.path.join(d, "nets"), exist_ok=True)
+    pop = []
+    for pt, name in zip(pts, names):
+        pt = os.path.expanduser(pt)
+        dst_pt = os.path.join(d, "nets", f"{name}.pt")
+        dst_bin = os.path.join(d, "nets", f"{name}.bin")
+        shutil.copy(pt, dst_pt)
+        run([sys.executable, f"{ROOT}/training/export_nano.py", dst_pt, dst_bin],
+            capture_output=True)
+        h = subprocess.run(["sha256sum", dst_bin], capture_output=True, text=True).stdout.split()[0]
+        open(dst_bin + ".sha256", "w").write(h + "\n")
+        open(os.path.join(d, "nets", f"{name}.provenance.txt"), "w").write(
+            f"net={name}\nparent=supervised-base\nsha256={h}\ngen=0\n")
+        pop.append({"name": name, "pt": dst_pt, "bin": dst_bin, "arch": arch,
+                    "hyper": {"c_puct": 1.5, "temp": 0.5, "lr": 3e-3,
+                              "top_k": 16, "n_min": 20},
+                    "role": "main", "elo": 0.0, "ms_move": 0.0,
+                    "avg_sims": 0.0, "games": 0})
+    st = {"gen": 0, "sims_max": 50, "pop": pop, "archive": [], "results": {},
+          "tournaments": [], "tactics": {},
+          "tactics_baseline": {"wac": 233, "mini": 3, "blind": 8, "sims": 50},
+          "champ": names[0]}
+    save(d, st)
+    run([sys.executable, f"{ROOT}/training/budget.py", "init",
+         os.path.join(d, "budget.json"), "--sims-max=50",
+         f"--baseline-avg={baseline_avg}", "--wall-hours=24", "--games=20000"])
+    print(f"init {d}: pop={names} champ={names[0]}")
+
+
+def selfplay_cmd(bin_path, games, outp, sims, server, hyper, book_frac, seed, gen,
+                 opp=None, w_sims=None, b_sims=None, book_only=None, workers=6):
+    cmd = [SELFPLAY, bin_path, str(games), outp, f"--sims={sims}",
+           f"--server={server}", f"--workers={workers}",
+           "--greedy-after=20", f"--book-frac={book_frac}",
+           f"--c-puct={hyper['c_puct']}", f"--temp={hyper['temp']}",
+           f"--top-k={hyper['top_k']}", f"--n-min={hyper['n_min']}",
+           "--dir-alpha=0.3", "--dir-eps=0.25",
+           f"--seed={seed}", f"--gen={gen}", f"--log={outp.replace('.pgn', '.jsonl')}"]
+    if opp:
+        cmd += [f"--opp-net={opp[0]}", f"--opp-server={opp[1]}"]
+    if w_sims is not None:
+        cmd += [f"--w-sims={w_sims}", f"--b-sims={b_sims}"]
+    if book_only:
+        cmd += [f"--book-only={book_only}"]
+    run(cmd)
+
+
+def record_results(st, games):
+    for w, b, s, _gen, _book in games:
+        w, b = base_name(w), base_name(b)
+        for key, val in (((w, b), s), ((b, w), 1 - s)):
+            k = f"{key[0]}|{key[1]}"
+            rec = st["results"].get(k, [0, 0, 0])
+            if val == 1.0:
+                rec[0] += 1
+            elif val == 0.0:
+                rec[2] += 1
+            else:
+                rec[1] += 1
+            st["results"][k] = rec
+
+
+def eff_from_dir(pgn_path, jsonl_path, members):
+    """Attribute tournament JSONL rows to members via PGN side names.
+
+    Returns {member: [sims_total, moves, ms_total]}. JSONL game numbers are
+    per-file (spec.no), so the join is (file, game, side) -> PGN names.
+    """
+    import json as J
+    games = parse_pgn(pgn_path)
+    white_of = {}
+    for i, (w, b, _s, _g, _bk) in enumerate(games):
+        white_of[i + 1] = (base_name(w), base_name(b))
+    acc = {m: [0, 0, 0.0] for m in members}
+    try:
+        fh = open(jsonl_path)
+    except FileNotFoundError:
+        return acc
+    with fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            r = J.loads(line)
+            side = white_of.get(r.get("game", 0))
+            if not side:
+                continue
+            who = side[0] if r.get("side") == "w" else side[1]
+            if who in acc:
+                acc[who][0] += r.get("sims_used", 0)
+                acc[who][1] += 1
+                acc[who][2] += r.get("ms", 0.0)
+    return acc
+
+
+def cmd_datagen(d, games, sims, book_frac, base_port, seed0=5000):
+    st = load(d)
+    gdir = os.path.join(d, f"g{st['gen']}")
+    os.makedirs(gdir, exist_ok=True)
+    pts = [m["pt"] for m in st["pop"]] + [a["pt"] for a in st["archive"]]
+    procs = start_servers(pts, base_port)
+    rng = random.Random(1000 + st["gen"])
+    try:
+        for m in st["pop"]:
+            srv = f"127.0.0.1:{EVAL_PORTS[m['pt']]}"
+            if m["role"] == "exploiter":
+                # Trains ONLY vs current main on E-suite lines (dragon 3, scotch 12).
+                main = next(x for x in st["pop"] if x["name"] == st["champ"])
+                osrv = f"127.0.0.1:{EVAL_PORTS[main['pt']]}"
+                outp = os.path.join(gdir, f"{m['name']}-vs-main.pgn")
+                selfplay_cmd(m["bin"], games, outp, sims, srv, m["hyper"], 1.0,
+                             seed0, f"G{st['gen']}", opp=(main["bin"], osrv),
+                             book_only="3,12")
+                record_results(st, parse_pgn(outp))
+            else:
+                nself = int(games * 0.8) if st["archive"] else games
+                outp = os.path.join(gdir, f"{m['name']}-self.pgn")
+                selfplay_cmd(m["bin"], nself, outp, sims, srv, m["hyper"],
+                             book_frac, seed0, f"G{st['gen']}")
+                if st["archive"]:
+                    no = pfsp_pick(st, m["name"], rng)
+                    a = next(x for x in st["archive"] if x["name"] == no["name"])
+                    asrv = f"127.0.0.1:{EVAL_PORTS[a['pt']]}"
+                    outp2 = os.path.join(gdir, f"{m['name']}-vs-{a['name']}.pgn")
+                    selfplay_cmd(m["bin"], games - nself, outp2, sims, srv,
+                                 m["hyper"], book_frac, seed0 + 999, f"G{st['gen']}",
+                                 opp=(a["bin"], asrv))
+                    record_results(st, parse_pgn(outp2))
+            seed0 += 100
+    finally:
+        stop_servers(procs)
+    save(d, st)
+    print(f"datagen G{st['gen']} done: {games} games/member")
+
+
+def cmd_tournament(d, per_pair, sims, handicap_games, base_port, seed0=9000):
+    st = load(d)
+    gdir = os.path.join(d, f"g{st['gen']}")
+    os.makedirs(gdir, exist_ok=True)
+    tdir = os.path.join(gdir, "tournament")
+    os.makedirs(tdir, exist_ok=True)
+    pts = [m["pt"] for m in st["pop"]]
+    procs = start_servers(pts, base_port)
+    names = [m["name"] for m in st["pop"]]
+    pairs = {}
+    try:
+        for i in range(len(names)):
+            for j in range(i + 1, len(names)):
+                a = next(x for x in st["pop"] if x["name"] == names[i])
+                b = next(x for x in st["pop"] if x["name"] == names[j])
+                outp = os.path.join(tdir, f"{a['name']}-vs-{b['name']}.pgn")
+                selfplay_cmd(a["bin"], per_pair, outp, sims,
+                             f"127.0.0.1:{EVAL_PORTS[a['pt']]}", a["hyper"],
+                             1.0, seed0, f"G{st['gen']}T",
+                             opp=(b["bin"], f"127.0.0.1:{EVAL_PORTS[b['pt']]}"),
+                             workers=4)
+                seed0 += 100
+                record_results(st, parse_pgn(outp))
+        # R9.3 handicap: each non-champ @sims vs champ @200.
+        handicap = {}
+        for m in st["pop"]:
+            if m["name"] == st["champ"]:
+                continue
+            c = next(x for x in st["pop"] if x["name"] == st["champ"])
+            outp = os.path.join(tdir, f"{m['name']}-hc-vs-{c['name']}.pgn")
+            selfplay_cmd(m["bin"], handicap_games, outp, sims,
+                         f"127.0.0.1:{EVAL_PORTS[m['pt']]}", m["hyper"],
+                         1.0, seed0, f"G{st['gen']}H",
+                         opp=(c["bin"], f"127.0.0.1:{EVAL_PORTS[c['pt']]}"),
+                         w_sims=sims, b_sims=200, workers=4)
+            seed0 += 100
+            gs = parse_pgn(outp)
+            wins = sum(1.0 if (base_name(g[0]) == m["name"] and g[2] == 1.0) or
+                       (base_name(g[1]) == m["name"] and g[2] == 0.0) else
+                       0.5 if g[2] == 0.5 else 0.0 for g in gs) / max(1, len(gs))
+            handicap[m["name"]] = round(wins, 3)
+            record_results(st, gs)
+        # Efficiency audit from tournament JSONL (standard conditions @sims).
+        eff = {m["name"]: [0, 0, 0.0] for m in st["pop"]}
+        for f in glob.glob(os.path.join(tdir, "*.pgn")):
+            jl = f.replace(".pgn", ".jsonl")
+            for who, (s, n, ms) in eff_from_dir(f, jl, list(eff)).items():
+                eff[who][0] += s
+                eff[who][1] += n
+                eff[who][2] += ms
+        for m in st["pop"]:
+            s, n, ms = eff[m["name"]]
+            if n > 0:
+                m["avg_sims"] = round(s / n, 2)
+                m["ms_move"] = round(ms / n, 2)
+                m["games"] = n
+        table = elo_table(names, {(tuple(k.split("|"))): v for k, v in st["results"].items()
+                                  if k.split("|")[0] in names and k.split("|")[1] in names})
+        for m in st["pop"]:
+            if m["name"] in table:
+                m["elo"] = table[m["name"]]
+        st["tournaments"].append({"gen": st["gen"], "elo": table, "handicap": handicap})
+    finally:
+        stop_servers(procs)
+    save(d, st)
+    print(f"tournament G{st['gen']}: elo={table} handicap={handicap}")
+
+
+def cmd_tactics(d, member, sims):
+    st = load(d)
+    m = next(x for x in st["pop"] if x["name"] == member)
+    procs = start_servers([m["pt"]], 9890)
+    scores = {}
+    try:
+        for suite, epd in SUITES.items():
+            out = subprocess.run(
+                [TACTICS, m["bin"], epd, f"--sims={sims}",
+                 "--server=127.0.0.1:9890", f"--top-k={m['hyper']['top_k']}",
+                 f"--n-min={m['hyper']['n_min']}", f"--c-puct={m['hyper']['c_puct']}"],
+                capture_output=True, text=True, check=True).stdout.strip()
+            mm = re.search(r"solved=(\d+)/(\d+)", out)
+            scores[suite] = [int(mm.group(1)), int(mm.group(2))]
+            print(out)
+    finally:
+        stop_servers(procs)
+    st["tactics"][member] = {"sims": sims, "scores": scores}
+    save(d, st)
+
+
+def pareto_dominated(table):
+    """table: name -> (elo, params, ms, avg_sims). Returns dominated set."""
+    dom = set()
+    items = list(table.items())
+    for a, (ea, pa, ma, sa) in items:
+        for b, (eb, pb, mb, sb) in items:
+            if a == b:
+                continue
+            if eb >= ea and pb <= pa and mb <= ma and sb <= sa and \
+               (eb > ea or pb < pa or mb < ma or sb < sa):
+                dom.add(a)
+                break
+    return dom
+
+
+def cmd_promote(d, candidate):
+    st = load(d)
+    champ = st["champ"]
+    base = st["tactics_baseline"]
+    gates = {}
+    ci = h2h_ci({tuple(k.split("|")): v for k, v in st["results"].items()},
+                candidate, champ)
+    gates["strength(+100,CI>0)"] = ci is not None and ci[0] >= 100 and ci[1] > 0
+    t = st["tactics"].get(candidate, {})
+    gates["tactics-no-regress"] = (
+        t.get("sims") == base["sims"] and
+        all(t.get("scores", {}).get(k, [0, 0])[0] >= base[k] for k in ("wac", "mini", "blind")))
+    hc = st["tournaments"][-1]["handicap"].get(candidate, 0) if st["tournaments"] else 0
+    gates["handicap(>=40%)"] = hc >= 0.40
+    table = {m["name"]: (m["elo"], 0, m["ms_move"], m["avg_sims"]) for m in st["pop"]}
+    gates["pareto"] = candidate not in pareto_dominated(table)
+    import json as J
+    bj = J.load(open(os.path.join(d, "budget.json")))
+    cand = next(x for x in st["pop"] if x["name"] == candidate)
+    gates["budget"] = cand["avg_sims"] <= bj["avg_sims_budget"]
+    ok = all(gates.values())
+    print(f"promote {candidate} vs {champ}: H2H={ci} handicap={hc} -> {gates} => {'PASS' if ok else 'FAIL'}")
+    if ok:
+        st["champ"] = candidate
+        arch = os.path.join(d, "archive")
+        os.makedirs(arch, exist_ok=True)
+        shutil.copy(cand["pt"], os.path.join(arch, f"{candidate}-g{st['gen']}.pt"))
+        shutil.copy(cand["bin"], os.path.join(arch, f"{candidate}-g{st['gen']}.bin"))
+        st["archive"].append({"name": candidate, "gen": st["gen"],
+                              "bin": os.path.join(arch, f"{candidate}-g{st['gen']}.bin"),
+                              "pt": os.path.join(arch, f"{candidate}-g{st['gen']}.pt")})
+        st["archive"] = st["archive"][-15:]
+        save(d, st)
+        run([sys.executable, f"{ROOT}/training/budget.py", "advance",
+             os.path.join(d, "budget.json"), "--passed", f"--note=promote-{candidate}"])
+    return ok
+
+
+def fitness(m, params):
+    per1k = m["elo"] / max(1.0, m["avg_sims"]) * 1000.0
+    return m["elo"] - LAM * math.log(params) - MU * m["ms_move"], round(per1k, 1)
+
+
+def cmd_select(d, seed):
+    st = load(d)
+    rng = random.Random(seed)
+    import torch
+    table, fit = {}, {}
+    for m in st["pop"]:
+        sd = torch.load(m["pt"], map_location="cpu", weights_only=True)
+        n = sum(p.numel() for p in sd.values())
+        table[m["name"]] = (m["elo"], n, m["ms_move"], m["avg_sims"])
+        fit[m["name"]], per1k = fitness(m, n)
+        print(f"  {m['name']}: elo={m['elo']} params={n} ms={m['ms_move']} avg={m['avg_sims']} fit={fit[m['name']]:.1f} elo/1k={per1k}")
+    dom = pareto_dominated(table)
+    cands = [m for m in st["pop"] if m["name"] != st["champ"]]
+    bottom = min(cands, key=lambda m: fit[m["name"]])
+    top = next(m for m in st["pop"] if m["name"] == st["champ"])
+    h = dict(top["hyper"])
+    mut, why = {}, rng.choice(["lr", "c_puct", "temp", "top_k", "n_min"])
+    if why == "lr":
+        h["lr"] = round(h["lr"] * rng.choice([0.8, 1.2]), 6)
+    elif why == "c_puct":
+        h["c_puct"] = round(min(3.5, max(1.5, h["c_puct"] + rng.choice([-0.5, 0.5]))), 2)
+    elif why == "temp":
+        h["temp"] = round(max(0.1, h["temp"] + rng.choice([-0.1, 0.1])), 2)
+    elif why == "top_k":
+        h["top_k"] = min(24, max(8, h["top_k"] + rng.choice([-4, 4])))
+    else:
+        h["n_min"] = max(5, h["n_min"] + rng.choice([-5, 5]))
+    mut = {why: h[why]}
+    for ext in (".pt", ".bin"):
+        shutil.copy(top["pt" if ext == ".pt" else "bin"],
+                    bottom["pt" if ext == ".pt" else "bin"])
+    hb = subprocess.run(["sha256sum", bottom["bin"]], capture_output=True, text=True).stdout.split()[0]
+    open(bottom["bin"] + ".sha256", "w").write(hb + "\n")
+    open(os.path.join(os.path.dirname(bottom["bin"]), f"{bottom['name']}.provenance.txt"), "w").write(
+        f"net={bottom['name']}\nparent={top['name']}-g{st['gen']}\nsha256={hb}\n"
+        f"gen={st['gen']}\nmutate={mut} (hyperparams only, no weight noise)\n")
+    bottom["hyper"] = h
+    bottom["elo"], bottom["games"] = 0.0, 0
+    st["gen"] += 1
+    save(d, st)
+    print(f"select: bottom={bottom['name']} (dominated={bottom['name'] in dom}) "
+          f"copies champ {top['name']} + {mut}; gen -> {st['gen']}")
+
+
+def cmd_retrain(d, member, epochs, puzzles, base_port):
+    st = load(d)
+    m = next(x for x in st["pop"] if x["name"] == member)
+    gdir = os.path.join(d, f"g{st['gen']}")
+    wdir = os.path.join(gdir, f"retrain-{member}")
+    os.makedirs(wdir, exist_ok=True)
+    pgns = sorted(glob.glob(os.path.join(gdir, f"{member}-*.pgn")))
+    rows = os.path.join(wdir, "rows.txt")
+    for i, p in enumerate(pgns):
+        out = f"{rows}.{i}" if len(pgns) > 1 else rows
+        run([sys.executable, f"{ROOT}/training/pgn_to_rows.py", p, out])
+    if len(pgns) > 1:
+        with open(rows, "w") as f:
+            for i in range(len(pgns)):
+                f.write(open(f"{rows}.{i}").read())
+    jsonls = sorted(glob.glob(os.path.join(gdir, f"{member}-*.jsonl")))
+    resc = os.path.join(wdir, "rescored.txt")
+    rc = [sys.executable, f"{ROOT}/training/rescore.py", rows] + jsonls + [resc]
+    if os.path.exists("/tmp/wac_miss.txt"):
+        rc.append("--misses=/tmp/wac_miss.txt")
+    run(rc)
+    run([sys.executable, f"{ROOT}/training/filter_policy.py", resc,
+         f"{wdir}/quiet.txt", "--allow-no-cp", "--workers=2"])
+    run([sys.executable, f"{ROOT}/training/balance_policy.py", f"{wdir}/quiet.txt",
+         f"{wdir}/bal.txt"])
+    if puzzles:  # top up to 10% puzzle mix (R2 G0 easy)
+        nq = sum(1 for _ in open(f"{wdir}/bal.txt"))
+        pz = [l for l in open(puzzles) if l.strip()]
+        need = min(len(pz), int(nq * 0.10 / 0.90))
+        with open(f"{wdir}/bal.txt", "a") as f:
+            f.writelines(pz[:need])
+        print(f"puzzle top-up: +{need} rows")
+    run([sys.executable, f"{ROOT}/training/aug_policy.py", f"{wdir}/bal.txt", f"{wdir}/aug.txt"])
+    run([sys.executable, f"{ROOT}/training/split_games.py", f"{wdir}/aug.txt",
+         f"{wdir}/train.txt", f"{wdir}/val.txt", "--val-frac=0.1", "--seed=7"])
+    run([sys.executable, f"{ROOT}/training/dataset.py", f"{wdir}/train.txt",
+         f"{wdir}/tr", "--workers=2"])
+    run([sys.executable, f"{ROOT}/training/dataset.py", f"{wdir}/val.txt",
+         f"{wdir}/va", "--workers=2"])
+    run([sys.executable, f"{ROOT}/training/train_nano.py", f"{wdir}/tr",
+         f"--epochs={epochs}", "--batch=1024", f"--lr={m['hyper']['lr']}",
+         f"--out={wdir}/new", "--workers=0", f"--arch={m.get('arch', 'micro')}",
+         f"--val-prefix={wdir}/va"])
+    run([sys.executable, f"{ROOT}/training/export_nano.py", f"{wdir}/new.pt", m["bin"]])
+    shutil.copy(f"{wdir}/new.pt", m["pt"])
+    h = subprocess.run(["sha256sum", m["bin"]], capture_output=True, text=True).stdout.split()[0]
+    open(m["bin"] + ".sha256", "w").write(h + "\n")
+    open(os.path.join(os.path.dirname(m["bin"]), f"{m['name']}.provenance.txt"), "w").write(
+        f"net={m['name']}\nparent=self-g{st['gen']}-expert-iteration\nsha256={h}\n"
+        f"gen={st['gen']}\nepochs={epochs}\n")
+    save(d, st)
+    print(f"retrain {member} done ({epochs}ep, lr={m['hyper']['lr']})")
+
+
+CMDS = {"init": cmd_init, "datagen": cmd_datagen, "tournament": cmd_tournament,
+        "tactics": cmd_tactics, "promote": cmd_promote, "select": cmd_select,
+        "retrain": cmd_retrain}
+
+
+def main():
+    cmd, d = sys.argv[1], sys.argv[2]
+    rest = sys.argv[3:]
+    opt = lambda k, v=None: next((t.split("=", 1)[1] for t in rest if t.startswith(k + "=")), v)
+    if cmd == "init":
+        pts = opt("--pt").split(",")
+        names = opt("--names").split(",")
+        assert len(pts) == len(names) and len(pts) >= 2, "need >=2 nets"
+        cmd_init(d, pts, names, opt("--arch", "micro"), float(opt("--baseline-avg", "48.59")))
+    elif cmd == "datagen":
+        cmd_datagen(d, int(opt("--games", "2000")), int(opt("--sims", "50")),
+                    float(opt("--book-frac", "0.3")), int(opt("--ports", "9876")))
+    elif cmd == "tournament":
+        cmd_tournament(d, int(opt("--games-per-pair", "50")), int(opt("--sims", "50")),
+                       int(opt("--handicap-games", "10")), int(opt("--ports", "9876")))
+    elif cmd == "tactics":
+        cmd_tactics(d, opt("--member"), int(opt("--sims", "50")))
+    elif cmd == "promote":
+        ok = cmd_promote(d, opt("--candidate"))
+        sys.exit(0 if ok else 1)
+    elif cmd == "select":
+        cmd_select(d, int(opt("--seed", "7")))
+    elif cmd == "retrain":
+        cmd_retrain(d, opt("--member"), int(opt("--epochs", "10")),
+                    opt("--puzzles", ""), int(opt("--ports", "9876")))
+    else:
+        sys.exit(f"unknown cmd {cmd}: {sorted(CMDS)}")
+
+
+if __name__ == "__main__":
+    main()

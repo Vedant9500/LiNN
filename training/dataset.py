@@ -5,11 +5,17 @@ Input:  `FEN|MOVE|RESULT`, `FEN|MOVE|CP|RESULT`, each optionally `|TAG`
 (TAG==puzzle marks tactics rows: wdl-weight 0, policy-only — game results
 stay pure per docs/03). 4-col lines disambiguate by numerics: numeric 3rd
 field is CP, non-numeric 3rd field is RESULT with 4th TAG.
+Any row may carry a trailing `|G=<game-id>` (emitted by pgn_to_rows.py and
+the parsers' --tag-game): rows sharing a game id are NEVER split across
+train/val (R10 — the 2c 91.5% mirror-leakage lesson). Mirror-aug rows keep
+their source game id, so mirrors stay together. Rows without G fall back
+to per-row groups (legacy supervised files predate IDs).
 Output: planes.mmap uint8 [N,104,8,8] + labels.npz
   (from,to,promo uint8; wdl uint8 0=win/1=draw/2=loss STM-relative;
    res float32 stm-rel 1/0.5/0; cp float32 stm-rel, NaN if absent;
    mat float32 stm-rel material diff in pawns (P1 N3 B3 R5 Q9, always);
-   ww float32 wdl weight 0 for puzzle rows else 1).
+   ww float32 wdl weight 0 for puzzle rows else 1;
+   G int64 fnv1a hash of the game id, 0 when absent).
 
 Orientation: black-stm positions are mirrored (python-chess Board.mirror),
 result/cp flipped to stm-relative — same convention as aug (which already
@@ -32,25 +38,42 @@ PROMO = {"n": 1, "b": 2, "r": 3, "q": 4}
 MATVAL = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5, chess.QUEEN: 9}
 
 
+def fnv1a(s):
+    """Stable 64-bit hash for game ids (no python-hash randomization)."""
+    h = 0xCBF29CE484222325
+    for ch in s.encode():
+        h ^= ch
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
 def split_row(line):
-    """-> (fen, move, cp|None, result, tag) or None. Numeric-3rd-field rule."""
+    """-> (fen, move, cp|None, result, tag, game) or None.
+
+    Trailing `|G=<id>` is stripped first (game id for R10 disjoint splits);
+    the remainder follows the numeric-3rd-field rule."""
     parts = [p.strip() for p in line.split("|")]
+    game = ""
+    if parts and parts[-1].startswith("G=") and len(parts) > 3:
+        game = parts.pop()[2:].strip()
+        if not game:
+            return None
     if len(parts) == 3:
         fen_s, move_s, res_s = parts
-        return fen_s, move_s, None, res_s, ""
+        return fen_s, move_s, None, res_s, "", game
     if len(parts) == 4:
         # Ambiguous shape: numeric 4th field -> (fen,move,cp,res),
         # else (fen,move,res,tag). (`0.5` as cp never pairs with a tag.)
         try:
             float(parts[3])
             fen_s, move_s, cp_s, res_s = parts
-            return fen_s, move_s, float(cp_s), res_s, ""
+            return fen_s, move_s, float(cp_s), res_s, "", game
         except ValueError:
             fen_s, move_s, res_s, tag = parts
-            return fen_s, move_s, None, res_s, tag
+            return fen_s, move_s, None, res_s, tag, game
     if len(parts) == 5:
         fen_s, move_s, cp_s, res_s, tag = parts
-        return fen_s, move_s, float(cp_s), res_s, tag
+        return fen_s, move_s, float(cp_s), res_s, tag, game
     return None
 
 
@@ -59,7 +82,7 @@ def encode_line(line):
         row = split_row(line)
         if row is None:
             return None
-        fen_s, move_s, cp, res_s, tag = row
+        fen_s, move_s, cp, res_s, tag, game = row
         cp = np.nan if cp is None else float(cp)
         res_w = float(res_s)
         b = chess.Board(fen_s)
@@ -96,7 +119,7 @@ def encode_line(line):
         promo = PROMO.get(move_s[4:], 0) if len(move_s) > 4 else 0
         ww = 0.0 if tag == "puzzle" else 1.0
         return (planes, f, t, promo, wdl, res, (cpv if cpv == cpv else np.nan),
-                float(mat), ww, tag if tag else "game")
+                float(mat), ww, tag if tag else "game", fnv1a(game) if game else 0)
     except Exception:
         return None
 
@@ -119,7 +142,7 @@ def main():
     total = len(lines)
     print(f"encode {total} rows x{workers} chunk={CHUNK} ...", flush=True)
     F_all, T_all, P_all, W_all, R_all, C_all = [], [], [], [], [], []
-    M_all, WW_all = [], []
+    M_all, WW_all, G_all = [], [], []
     kept = dropped = 0
     n_cp = n_puz = 0
     with Pool(workers) as pool, open(prefix + ".planes.mmap", "wb") as fout:
@@ -134,21 +157,23 @@ def main():
                 for r in recs:
                     F_all.append(r[1]); T_all.append(r[2]); P_all.append(r[3])
                     W_all.append(r[4]); R_all.append(r[5]); C_all.append(r[6])
-                    M_all.append(r[7]); WW_all.append(r[8])
+                    M_all.append(r[7]); WW_all.append(r[8]); G_all.append(r[10])
                     n_cp += (r[6] == r[6])
                     n_puz += (r[9] == "puzzle")
                 kept += len(recs)
             print(f"  [{min(off + CHUNK, total)}/{total}] kept={kept} dropped={dropped}",
                   flush=True)
     n = kept
+    n_games = len(set(G_all))
     print(f"kept {n}/{total} ({100*n/max(1,total):.2f}%) "
-          f"cp={n_cp} ({100*n_cp/max(1,n):.1f}%) puzzles={n_puz}", flush=True)
+          f"cp={n_cp} ({100*n_cp/max(1,n):.1f}%) puzzles={n_puz} games={n_games}", flush=True)
     F = np.array(F_all, np.uint8); T = np.array(T_all, np.uint8)
     P = np.array(P_all, np.uint8); W = np.array(W_all, np.uint8)
     R = np.array(R_all, np.float32); C = np.array(C_all, np.float32)
     M = np.array(M_all, np.float32); WW = np.array(WW_all, np.float32)
+    G = np.array(G_all, np.uint64)
     np.savez_compressed(prefix + ".labels.npz", F=F, T=T, P=P, W=W, R=R, C=C,
-                        M=M, WW=WW)
+                        M=M, WW=WW, G=G)
     import os
     gb = os.path.getsize(prefix + ".planes.mmap") / 1e9
     print(f"wrote {prefix}.planes.mmap ({gb:.2f} GB) + labels.npz", flush=True)

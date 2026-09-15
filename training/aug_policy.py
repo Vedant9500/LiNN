@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
 """Mirror-augment POLICY files (not value files — see NNUE aug.py for those).
 
-Input:  `FEN | MOVE_UCI | RESULT` (elite) or `FEN | MOVE_UCI | CP | RESULT` (LTC).
+Input:  policy rows of any width (`FEN|MOVE|[CP|]RESULT[|TAG][|G=id]`).
 Mirror = board.mirror() (flip ranks + swap colours + swap stm); the mirrored
 move = rank-flipped from/to squares (file `chess.square_mirror`), same
 promotion; result 1-x; cp negated. Output original + mirrored (doubles data,
 fixes stm-color skew — same role as value aug: elite 100% w / LTC 100% b).
+
+TAG and G survive on BOTH rows; the mirror keeps the SOURCE game id, so
+mirror pairs can never split across train/val (R10 2c-leakage lesson).
 
 Every mirrored move is legality-checked against the mirrored board; failures
 are counted (must be 0) and the pair is dropped, never written unchecked.
 
 Usage: python3 aug_policy.py IN.txt OUT_AUG.txt
 """
+import os
 import sys
 import chess
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from dataset import split_row
 
 
 def mirror_result(res):
@@ -45,17 +52,12 @@ def main():
             line = line.rstrip("\n")
             if not line.strip():
                 continue
-            parts = [p.strip() for p in line.split("|")]
+            row = split_row(line)
+            if row is None:
+                bad += 1
+                continue
+            fen_s, move_s, cp, res, tag, game = row
             try:
-                if len(parts) == 4:
-                    fen_s, move_s, cp_s, res = parts
-                    cp = int(cp_s)
-                    has_cp = True
-                elif len(parts) == 3:
-                    fen_s, move_s, res = parts
-                    has_cp = False
-                else:
-                    raise ValueError
                 b = chess.Board(fen_s)
                 mv = chess.Move.from_uci(move_s)
                 assert mv in b.legal_moves, f"input move illegal: {line[:120]}"
@@ -70,10 +72,15 @@ def main():
                 mparsed = chess.Move.from_uci(mm)
                 assert mparsed in mb.legal_moves, f"mirrored move illegal: {mm}"
                 mres = mirror_result(res)
-                if has_cp:
-                    fout.write(f"{mb.fen()} | {mm} | {-cp} | {mres}\n")
-                else:
-                    fout.write(f"{mb.fen()} | {mm} | {mres}\n")
+                mfields = [mb.fen(), mm]
+                if cp is not None:
+                    mfields.append(str(-int(cp)))  # trunc-toward-zero, legacy format
+                mfields.append(mres)
+                if tag:
+                    mfields.append(tag)
+                if game:
+                    mfields.append(f"G={game}")
+                fout.write(" | ".join(mfields) + "\n")
                 n += 1
             except Exception:
                 mirror_bad += 1

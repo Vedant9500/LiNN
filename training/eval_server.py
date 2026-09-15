@@ -9,8 +9,21 @@ the batcher runs one torch forward per (max_batch or max_wait_ms) window
 and routes outputs back. Sequential single-search callers still win: the
 GPU stays fed by concurrent game workers, not by intra-search waves.
 
-Usage: python3 eval_server.py PT --port 9876 [--arch micro --batch 128 --wait-ms 1.0]
+Usage: python3 eval_server.py PT --port 9876 [--arch micro --batch 128 --wait-ms 1.0 --log-every 50000]
+
+R1 accounting: every net forward counts against the generation budget.
+The batcher keeps a global forwards counter and logs it regularly;
+deep-rescore forwards run through the same server (same counter), so the
+rescore quota deducts automatically. Per-game/per-worker splits come from
+the Rust JSONL sidecar (sims_used per move); this counter is the server-side
+cross-check (detects hidden extra net calls gaming the counter).
 """
+import socket
+import struct
+import sys
+import threading
+import queue
+import time
 import socket
 import struct
 import sys
@@ -59,9 +72,11 @@ def handle(conn, inbox, args):
             pass
 
 
-def batcher(model, inbox, max_batch, wait_ms):
+def batcher(model, inbox, max_batch, wait_ms, log_every):
     import time
     model.eval()
+    forwards = 0
+    t0 = time.time()
     while True:
         xs0, rep0, conn0 = inbox.get()
         batch = [(xs0, rep0, conn0)]
@@ -86,10 +101,16 @@ def batcher(model, inbox, max_batch, wait_ms):
         for xs, rep, _ in batch:
             rep.put(y[off:off + xs.shape[0]])
             off += xs.shape[0]
+        # R1 forwards accounting (deducts rescore too: same counter).
+        forwards += total
+        if forwards // log_every != (forwards - total) // log_every:
+            dt = time.time() - t0
+            print(f"eval_server forwards={forwards} ({forwards/max(dt,1e-3):.0f}/s, batch<={max_batch})",
+                  flush=True)
 
 
 def main():
-    pt, port, arch, max_batch, wait_ms = sys.argv[1], 9876, "micro", 128, 1.0
+    pt, port, arch, max_batch, wait_ms, log_every = sys.argv[1], 9876, "micro", 128, 1.0, 50000
     for t in sys.argv[2:]:
         if t.startswith("--port="):
             port = int(t.split("=", 1)[1])
@@ -99,6 +120,8 @@ def main():
             max_batch = int(t.split("=", 1)[1])
         elif t.startswith("--wait-ms="):
             wait_ms = float(t.split("=", 1)[1])
+        elif t.startswith("--log-every="):
+            log_every = int(t.split("=", 1)[1])
     sd = torch.load(pt, map_location="cuda", weights_only=True)
     if arch == "micro":
         from model_micro import Micro
@@ -112,7 +135,7 @@ def main():
     print(f"eval_server {arch} {n} params on :{port} "
           f"(batch<={max_batch}, wait<={wait_ms}ms)", flush=True)
     inbox = queue.Queue()
-    threading.Thread(target=batcher, args=(model, inbox, max_batch, wait_ms),
+    threading.Thread(target=batcher, args=(model, inbox, max_batch, wait_ms, log_every),
                      daemon=True).start()
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

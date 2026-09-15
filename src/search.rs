@@ -98,12 +98,98 @@ pub struct SearchOptions {
     /// Dirichlet mix weight (AlphaZero uses 0.25).
     pub dirichlet_eps: f32,
     pub seed: u64,
+    /// R3 policy narrowing: search top-k quiet priors + ALL tactical
+    /// (checks/captures/promotions). Evolvable 8–24, G0 default 16.
+    /// `0` (or >= legal count) disables narrowing (all tests use this path
+    /// unless they opt in).
+    pub top_k: usize,
+    /// R3 confidence early-stop: minimum sims before the stop check.
+    /// G0 default 20. `0` disables early-stop (fixed sims).
+    pub n_min: usize,
+    /// R3 stop gate: policy entropy must be below this AND top1 >= 70%
+    /// AND |Q_root − V_root| < 0.1. Evolvable, G0 default 1.5.
+    pub entropy_thresh: f32,
 }
 
 impl Default for SearchOptions {
     fn default() -> Self {
-        Self { sims: 100, c_puct: 1.5, dirichlet_alpha: 0.3, dirichlet_eps: 0.25, seed: 1 }
+        Self { sims: 100, c_puct: 1.5, dirichlet_alpha: 0.3, dirichlet_eps: 0.25, seed: 1, top_k: 16, n_min: 20, entropy_thresh: 1.5 }
     }
+}
+
+/// R3 per-move accounting, logged by selfplay to JSONL (see R1/R3/R5).
+/// `sims_used <= sims_max` always; banked sims count toward efficiency
+/// (`Elo-per-1k-evals`, avg-sims in PGN headers).
+#[derive(Debug, Clone)]
+pub struct SearchStats {
+    /// Actual sims executed (early-stop may bank the rest).
+    pub sims_used: usize,
+    /// Requested cap for this move.
+    pub sims_max: usize,
+    /// Policy entropy at root (−Σ p·ln p over the candidate priors).
+    pub entropy: f32,
+    /// Root visit concentration (top move visits / total visits).
+    pub top1_pct: f32,
+    /// Second-best visit share (for the R5 uncertain flag).
+    pub top2_pct: f32,
+    /// Why the search stopped: "sims-max" | "early-stop" | "no-moves".
+    pub stop_reason: &'static str,
+    /// R5 uncertain hook (teacher-free part): top-2 visits within 15%.
+    /// The `|V_shallow − V_teacher| > 0.3` half needs a teacher eval and
+    /// is set by the rescore step, never here — see `flag_uncertain_teacher`.
+    pub uncertain: bool,
+    /// Shallow root value (net prior at expand) vs backed-up Q, for the
+    /// early-stop `|Q − V| < 0.1` gate. Both side-to-move perspective.
+    pub v_root: f32,
+    pub q_root: f32,
+}
+
+/// R5 teacher half of the uncertain flag. Pure function so the rescore
+/// step (SF d12 / mix50-40 / search400) can upgrade a row without touching
+/// search internals: shallow stats say "close race", teacher says "blind".
+pub fn flag_uncertain_teacher(top1_pct: f32, top2_pct: f32, v_shallow: f32, v_teacher: Option<f32>) -> bool {
+    if top1_pct > 0.0 && (top1_pct - top2_pct) / top1_pct < 0.15 {
+        return true;
+    }
+    if let Some(vt) = v_teacher {
+        if (v_shallow - vt).abs() > 0.3 {
+            return true;
+        }
+    }
+    false
+}
+
+fn policy_entropy(priors: &[f32]) -> f32 {
+    let mut h = 0.0f32;
+    for &p in priors {
+        if p > 0.0 {
+            h -= p * p.ln();
+        }
+    }
+    h
+}
+
+/// R3 guardrail classifier: tactical moves are NEVER pruned by top-k.
+/// Captures (incl. en passant), promotions, and checking moves stay in the
+/// candidate set even when their prior ranks below the quiet cutoff.
+fn is_tactical(board: &Board, mv: Move) -> bool {
+    if mv.promotion.is_some() {
+        return true;
+    }
+    // Capture (normal) or en-passant (pawn diagonal to the ep file, empty target).
+    if board.piece_on(mv.to).is_some() {
+        return true;
+    }
+    if board.piece_on(mv.from) == Some(cozy_chess::Piece::Pawn)
+        && board.en_passant() == Some(mv.to.file())
+        && mv.from.file() != mv.to.file()
+    {
+        return true;
+    }
+    // Gives check: opponent to move is in check afterwards.
+    let mut nb = board.clone();
+    nb.play_unchecked(mv);
+    !nb.checkers().is_empty()
 }
 
 struct Child {
@@ -120,6 +206,8 @@ struct Node {
     hash: u64,
     visits: u32,
     value: f32, // total value, side-to-move-at-node perspective
+    /// Net prior value at expand time (for the R3 |Q − V| stop gate).
+    net_v: f32,
     children: Vec<Child>,
 }
 
@@ -194,13 +282,31 @@ impl<E: Evaluator> Searcher<E> {
         let out = self.eval.evaluate(&[planes]).pop().unwrap();
         let priors = policy::softmax_over_legal(&net::legal_logits(&out, flip, &board, &legal));
         let value = wdl_value(&out.wdl);
+        // R3 policy narrowing (quiet-only): keep all tactical moves plus the
+        // top-k quiet moves by prior. k==0 disables narrowing (tests, ablations).
+        let keep: Vec<bool> = if self.opts.top_k > 0 && legal.len() > self.opts.top_k {
+            let mut quiet_idx: Vec<usize> = (0..legal.len())
+                .filter(|&i| !is_tactical(&board, legal[i]))
+                .collect();
+            quiet_idx.sort_by(|&a, &b| priors[b].partial_cmp(&priors[a]).unwrap());
+            let keep_quiet: std::collections::HashSet<usize> =
+                quiet_idx.into_iter().take(self.opts.top_k).collect();
+            (0..legal.len())
+                .map(|i| !is_tactical(&board, legal[i]) && keep_quiet.contains(&i) || is_tactical(&board, legal[i]))
+                .collect()
+        } else {
+            vec![true; legal.len()]
+        };
         let node = &mut self.arena[idx];
         node.value += value;
         node.visits += 1;
+        node.net_v = value;
         node.children = legal
             .into_iter()
             .zip(priors)
-            .map(|(mv, prior)| {
+            .enumerate()
+            .filter(|(i, _)| keep[*i])
+            .map(|(_, (mv, prior))| {
                 let mut nb = board.clone();
                 nb.play_unchecked(mv);
                 let term = terminal_value(&nb);
@@ -277,6 +383,7 @@ impl<E: Evaluator> Searcher<E> {
                         hash: h,
                         visits: 0,
                         value: 0.0,
+                        net_v: 0.0,
                         children: Vec::new(),
                     });
                     self.dag.insert(h, fresh);
@@ -384,24 +491,107 @@ impl<E: Evaluator> Searcher<E> {
 
     /// Search from `board` (adopts the existing tree when the position is
     /// the current root, else starts fresh). Returns (move, visits).
+    /// Wrapper kept for gates/tests; production datagen uses
+    /// [`run_with_stats`](Self::run_with_stats) for R1/R3/R5 logging.
     pub fn run(&mut self, board: &Board, sims: usize) -> Vec<(Move, u32)> {
+        self.run_with_stats(board, sims).0
+    }
+
+    /// Same as [`run`](Self::run) plus R3/R5 per-move stats.
+    /// Early-stop (R3.2) may return with `sims_used < sims` — the cap is
+    /// never exceeded. Minimum coverage is enforced: no early-stop until
+    /// every candidate has ≥1 visit and `n_min` sims ran.
+    pub fn run_with_stats(&mut self, board: &Board, sims: usize) -> (Vec<(Move, u32)>, SearchStats) {
         let h = hash_board(board);
         if self.arena.is_empty() || self.arena[self.root].hash != h {
             self.arena.clear();
             self.dag.clear();
             self.root = 0;
-            self.arena.push(Node { board: board.clone(), hash: h, visits: 0, value: 0.0, children: Vec::new() });
+            self.arena.push(Node { board: board.clone(), hash: h, visits: 0, value: 0.0, net_v: 0.0, children: Vec::new() });
             self.dag.insert(h, 0);
             self.expand(0);
         }
         // Noise every run (training mode); no-op when eps == 0.
         let r = self.root;
         self.add_dirichlet(r);
-        for _ in 0..sims {
-            self.sim();
+        let mut sims_used = 0usize;
+        let mut stop_reason: &'static str = "sims-max";
+        if self.arena[self.root].children.is_empty() {
+            stop_reason = "no-moves";
+        } else {
+            for i in 0..sims {
+                self.sim();
+                sims_used = i + 1;
+                // R3.2 confidence early-stop check (every 5 sims past n_min).
+                if self.opts.n_min > 0 && sims_used >= self.opts.n_min && sims_used < sims && sims_used % 5 == 0
+                    && self.early_stop_ready()
+                {
+                    stop_reason = "early-stop";
+                    break;
+                }
+            }
         }
         let r = self.root;
-        self.arena[r].children.iter().map(|c| (c.mv, c.visits)).collect()
+        let dist: Vec<(Move, u32)> =
+            self.arena[r].children.iter().map(|c| (c.mv, c.visits)).collect();
+        let stats = self.root_stats(sims, sims_used, stop_reason);
+        (dist, stats)
+    }
+
+    /// R3.2 gate: top1 ≥70% AND policy entropy low AND |Q−V| < 0.1 AND
+    /// every candidate visited. Called only past `n_min`.
+    fn early_stop_ready(&self) -> bool {
+        let n = &self.arena[self.root];
+        if n.children.is_empty() || n.visits == 0 {
+            return false;
+        }
+        if n.children.iter().any(|c| c.visits == 0) {
+            return false; // minimum coverage first
+        }
+        let total: u32 = n.children.iter().map(|c| c.visits).sum();
+        if total == 0 {
+            return false;
+        }
+        let top1 = n.children.iter().map(|c| c.visits).max().unwrap() as f32 / total as f32;
+        if top1 < 0.70 {
+            return false;
+        }
+        let priors: Vec<f32> = n.children.iter().map(|c| c.prior).collect();
+        if policy_entropy(&priors) >= self.opts.entropy_thresh {
+            return false;
+        }
+        let q = n.value / n.visits as f32;
+        if (q - n.net_v).abs() >= 0.1 {
+            return false;
+        }
+        true
+    }
+
+    fn root_stats(&self, sims_max: usize, sims_used: usize, stop_reason: &'static str) -> SearchStats {
+        let n = &self.arena[self.root];
+        let total: u32 = n.children.iter().map(|c| c.visits).sum();
+        let mut sorted: Vec<u32> = n.children.iter().map(|c| c.visits).collect();
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        let (top1_pct, top2_pct) = match sorted.as_slice() {
+            [] => (0.0, 0.0),
+            [a] => (*a as f32 / total.max(1) as f32, 0.0),
+            [a, b, ..] => (*a as f32 / total.max(1) as f32, *b as f32 / total.max(1) as f32),
+        };
+        let priors: Vec<f32> = n.children.iter().map(|c| c.prior).collect();
+        let entropy = policy_entropy(&priors);
+        let q_root = if n.visits > 0 { n.value / n.visits as f32 } else { 0.0 };
+        let uncertain = flag_uncertain_teacher(top1_pct, top2_pct, n.net_v, None);
+        SearchStats {
+            sims_used,
+            sims_max,
+            entropy,
+            top1_pct,
+            top2_pct,
+            stop_reason,
+            uncertain,
+            v_root: n.net_v,
+            q_root,
+        }
     }
 }
 
@@ -459,7 +649,8 @@ mod tests {
     }
 
     fn opts(sims: usize) -> SearchOptions {
-        SearchOptions { sims, c_puct: 1.5, dirichlet_alpha: 0.0, dirichlet_eps: 0.0, seed: 42 }
+        // Legacy mechanics tests run full-width fixed-sims (no R3 narrowing).
+        SearchOptions { sims, c_puct: 1.5, dirichlet_alpha: 0.0, dirichlet_eps: 0.0, seed: 42, top_k: 0, n_min: 0, entropy_thresh: 1.5 }
     }
 
     #[test]
@@ -604,5 +795,100 @@ mod tests {
         let mut s = Searcher::new(MockEval { value: 0.5 }, opts(20));
         let dist = s.run(&w, 20);
         assert!(!dist.is_empty());
+    }
+
+    #[test]
+    fn stats_never_exceed_cap_and_flag_close_race() {
+        // R1/R3/R5 harness: stats report sims_used <= max, entropy/top% sane,
+        // and the teacher-free uncertain flag fires on a flat visit race.
+        let b = Board::default();
+        let mut s = Searcher::new(MockEval { value: 0.0 }, opts(50));
+        let (dist, st) = s.run_with_stats(&b, 50);
+        assert_eq!(dist.len(), 20);
+        assert!(st.sims_used <= 50 && st.sims_used == 50, "fixed sims without early-stop: {:?}", st);
+        assert_eq!(st.stop_reason, "sims-max");
+        assert!(st.entropy > 2.0, "uniform 20-move priors ≈ ln20: {}", st.entropy);
+        assert!(st.top1_pct > 0.0 && st.top1_pct < 0.5, "flat race: {}", st.top1_pct);
+        // Uniform mock spreads visits → top-2 within 15% → uncertain.
+        assert!(st.uncertain, "flat race must flag uncertain: {st:?}");
+        assert!((st.v_root - 0.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn teacher_flag_upgrades_on_value_surprise() {
+        // Close race flags without teacher; teacher surprise flags alone.
+        assert!(flag_uncertain_teacher(0.8, 0.1, 0.0, None) == false);
+        assert!(flag_uncertain_teacher(0.5, 0.45, 0.0, None) == true);
+        assert!(flag_uncertain_teacher(0.8, 0.1, 0.0, Some(0.5)) == true);
+        assert!(flag_uncertain_teacher(0.8, 0.1, 0.0, Some(0.1)) == false);
+    }
+
+    #[test]
+    fn topk_keeps_tactics_and_caps_quiet() {
+        // Position with a capture + many quiets: top_k=2 keeps the capture
+        // even when its prior is worst, and caps quiet at 2.
+        let b: Board = "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 0 1"
+            .parse()
+            .unwrap();
+        let mut legal = Vec::new();
+        b.generate_moves(|pm| {
+            legal.extend(pm);
+            false
+        });
+        assert!(legal.len() > 10, "need room to narrow: {}", legal.len());
+        let mut s = Searcher::new(
+            MockEval { value: 0.0 },
+            SearchOptions { top_k: 2, n_min: 0, ..opts(0) },
+        );
+        let dist = s.run(&b, 0);
+        // Tactical (Nxe5 capture) must survive even at top_k=2.
+        let cap: Move = "f3e5".parse().unwrap();
+        assert!(dist.iter().any(|&(m, _)| m == cap), "capture pruned: {dist:?}");
+        let n_tact = legal.iter().filter(|&&m| is_tactical(&b, m)).count();
+        assert!(dist.len() <= n_tact + 2, "quiet capped at k: {} vs {n_tact}+2", dist.len());
+        assert!(dist.len() < legal.len(), "narrowing did nothing: {}", dist.len());
+    }
+
+    #[test]
+    fn early_stop_banks_sims_when_concentrated() {
+        // Skewed-prior, flat-value position: PUCT concentrates on the prior
+        // peak, values agree with the net (all 0), entropy is low → the
+        // R3.2 gate must bank sims before the cap. Also proves sims_used
+        // <= sims_max (R1) and stop_reason reporting.
+        struct Bias;
+        impl Evaluator for Bias {
+            fn evaluate(&mut self, batch: &[Vec<f32>]) -> Vec<net::NanoOutput> {
+                let sq = |s: &str| -> usize {
+                    ((s.as_bytes()[0] - b'a') + (s.as_bytes()[1] - b'1') * 8) as usize
+                };
+                batch
+                    .iter()
+                    .map(|_| {
+                        let mut from = [0.0; 64];
+                        let mut to = [0.0; 64];
+                        from[sq("e2")] = 2.0;
+                        to[sq("e4")] = 2.0;
+                        net::NanoOutput {
+                            from,
+                            to,
+                            promo: [0.0; 5],
+                            wdl: [1.0, 0.0, 1.0],
+                            cp: 0.0,
+                        }
+                    })
+                    .collect()
+            }
+        }
+        let b = Board::default();
+        let mut s = Searcher::new(
+            Bias,
+            SearchOptions { n_min: 20, entropy_thresh: 2.5, ..opts(200) },
+        );
+        let (dist, st) = s.run_with_stats(&b, 200);
+        assert!(!dist.is_empty());
+        assert!(st.sims_used <= 200, "cap never exceeded: {st:?}");
+        assert_eq!(st.stop_reason, "early-stop", "expected banked sims: {st:?}");
+        assert!(st.top1_pct >= 0.70, "stop needs concentration: {st:?}");
+        assert!(st.entropy < 2.5, "stop needs low entropy: {st:?}");
     }
 }

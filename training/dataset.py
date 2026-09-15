@@ -47,12 +47,46 @@ def fnv1a(s):
     return h
 
 
+PI_K = 32  # max soft-target candidates/row (root width after top-k
+# narrowing is <=16 quiet + tactics; longer tails are cut + renormalized).
+PI_PAD = 255  # pad index for PIF/PIT/PIP (squares 0-63, promo 0-4)
+
+
+def split_pi(line):
+    """Trailing `|PI=u1:n1 u2:n2 ...` (R5b visit distribution) or None.
+
+    Stripped by split_row before parsing, so every downstream tool keeps
+    working on the 6-tuple; only the encoder reads PI via this helper."""
+    parts = [p.strip() for p in line.split("|")]
+    if parts and parts[-1].startswith("PI=") and len(parts) > 3:
+        return parts[-1][3:].strip() or None
+    return None
+
+
+def parse_pi(pi_s):
+    """`'e2e4:30 d2d4:12'` -> [(uci, visits)] (order kept, junk dropped)."""
+    out = []
+    for tok in (pi_s or "").split():
+        if ":" not in tok:
+            continue
+        u, _, n = tok.rpartition(":")
+        try:
+            out.append((u.strip(), int(n)))
+        except ValueError:
+            continue
+    return [(u, n) for u, n in out if u and n > 0]
+
+
 def split_row(line):
     """-> (fen, move, cp|None, result, tag, game) or None.
 
     Trailing `|G=<id>` is stripped first (game id for R10 disjoint splits);
+    a trailing `|PI=...` (R5b visit distribution) is stripped before that
+    (see split_pi — the encoder's soft target, invisible to other tools);
     the remainder follows the numeric-3rd-field rule."""
     parts = [p.strip() for p in line.split("|")]
+    if parts and parts[-1].startswith("PI=") and len(parts) > 3:
+        parts.pop()
     game = ""
     if parts and parts[-1].startswith("G=") and len(parts) > 3:
         game = parts.pop()[2:].strip()
@@ -118,8 +152,35 @@ def encode_line(line):
         wdl = 0 if res == 1.0 else (2 if res == 0.0 else 1)
         promo = PROMO.get(move_s[4:], 0) if len(move_s) > 4 else 0
         ww = 0.0 if tag == "puzzle" else 1.0
+        # R5b soft target: visit distribution over legal moves. Candidates
+        # are re-checked against the (possibly mirrored) board and
+        # renormalized; tails beyond PI_K are cut (highest visits kept).
+        pif, pit, pip, piw, truncated = [], [], [], [], 0
+        for u, n in parse_pi(split_pi(line)):
+            try:
+                cm = chess.Move.from_uci(u)
+            except ValueError:
+                continue
+            cf, ct = cm.from_square, cm.to_square
+            cp_ = PROMO.get(u[4:], 0) if len(u) > 4 else 0
+            if mirrored:
+                cf, ct = chess.square_mirror(cf), chess.square_mirror(ct)
+            if chess.Move(cf, ct, promotion=cm.promotion) not in b.legal_moves:
+                continue
+            pif.append(cf); pit.append(ct); pip.append(cp_); piw.append(float(n))
+        if len(piw) > PI_K:
+            order = sorted(range(len(piw)), key=lambda i: -piw[i])[:PI_K]
+            pif, pit, pip, piw = ([v[i] for i in order] for v in (pif, pit, pip, piw))
+            truncated = 1
+        s = sum(piw)
+        if s > 0:
+            piw = [w / s for w in piw]
+        pad = PI_K - len(piw)
+        pif += [PI_PAD] * pad; pit += [PI_PAD] * pad
+        pip += [PI_PAD] * pad; piw += [0.0] * pad
         return (planes, f, t, promo, wdl, res, (cpv if cpv == cpv else np.nan),
-                float(mat), ww, tag if tag else "game", fnv1a(game) if game else 0)
+                float(mat), ww, tag if tag else "game", fnv1a(game) if game else 0,
+                pif, pit, pip, piw, truncated)
     except Exception:
         return None
 
@@ -128,10 +189,13 @@ def main():
     inp, prefix = sys.argv[1], sys.argv[2]
     workers = 8
     rest = sys.argv[3:]
-    if "--workers" in rest:
-        workers = int(rest[rest.index("--workers") + 1])
-    elif rest:
-        workers = int(rest[0])
+    for t in rest:
+        if t == "--workers":
+            workers = int(rest[rest.index(t) + 1])
+        elif t.startswith("--workers="):
+            workers = int(t.split("=", 1)[1])
+        elif not t.startswith("--"):
+            workers = int(t)
     # Stream in chunks: a full 7M-row file materialized as decoded planes
     # needs ~46 GB RAM (6656 B/row). Chunked imap + incremental append keeps
     # peak at one chunk (~0.7 GB per 100k rows). Labels are tiny (~10 B/row)
@@ -143,8 +207,9 @@ def main():
     print(f"encode {total} rows x{workers} chunk={CHUNK} ...", flush=True)
     F_all, T_all, P_all, W_all, R_all, C_all = [], [], [], [], [], []
     M_all, WW_all, G_all = [], [], []
+    PIF_all, PIT_all, PIP_all, PIW_all = [], [], [], []
     kept = dropped = 0
-    n_cp = n_puz = 0
+    n_cp = n_puz = n_pi = n_trunc = 0
     with Pool(workers) as pool, open(prefix + ".planes.mmap", "wb") as fout:
         for off in range(0, total, CHUNK):
             chunk = lines[off:off + CHUNK]
@@ -158,22 +223,29 @@ def main():
                     F_all.append(r[1]); T_all.append(r[2]); P_all.append(r[3])
                     W_all.append(r[4]); R_all.append(r[5]); C_all.append(r[6])
                     M_all.append(r[7]); WW_all.append(r[8]); G_all.append(r[10])
+                    PIF_all.append(r[11]); PIT_all.append(r[12])
+                    PIP_all.append(r[13]); PIW_all.append(r[14])
                     n_cp += (r[6] == r[6])
                     n_puz += (r[9] == "puzzle")
+                    n_pi += (sum(r[14]) > 0.0)
+                    n_trunc += r[15]
                 kept += len(recs)
             print(f"  [{min(off + CHUNK, total)}/{total}] kept={kept} dropped={dropped}",
                   flush=True)
     n = kept
     n_games = len(set(G_all))
     print(f"kept {n}/{total} ({100*n/max(1,total):.2f}%) "
-          f"cp={n_cp} ({100*n_cp/max(1,n):.1f}%) puzzles={n_puz} games={n_games}", flush=True)
+          f"cp={n_cp} ({100*n_cp/max(1,n):.1f}%) puzzles={n_puz} games={n_games} "
+          f"pi={n_pi} ({100*n_pi/max(1,n):.1f}%) pi_trunc={n_trunc}", flush=True)
     F = np.array(F_all, np.uint8); T = np.array(T_all, np.uint8)
     P = np.array(P_all, np.uint8); W = np.array(W_all, np.uint8)
     R = np.array(R_all, np.float32); C = np.array(C_all, np.float32)
     M = np.array(M_all, np.float32); WW = np.array(WW_all, np.float32)
     G = np.array(G_all, np.uint64)
+    PIF = np.array(PIF_all, np.uint8); PIT = np.array(PIT_all, np.uint8)
+    PIP = np.array(PIP_all, np.uint8); PIW = np.array(PIW_all, np.float32)
     np.savez_compressed(prefix + ".labels.npz", F=F, T=T, P=P, W=W, R=R, C=C,
-                        M=M, WW=WW, G=G)
+                        M=M, WW=WW, G=G, PIF=PIF, PIT=PIT, PIP=PIP, PIW=PIW)
     import os
     gb = os.path.getsize(prefix + ".planes.mmap") / 1e9
     print(f"wrote {prefix}.planes.mmap ({gb:.2f} GB) + labels.npz", flush=True)

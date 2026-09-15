@@ -97,8 +97,14 @@ net-guided decisions):
 3. **Uncertainty deepening (within cap):** spend saved sims where
    policy entropy high, visit distribution flat, or child values disagree
    (`max|Q_i − V| > 0.25`). This is "think harder in hard positions".
-4. **Classical quiescence (no net, free):** capture/check extension at leaves,
-   identical code for all. Tactical stability without eval cost.
+4. **Classical quiescence (no net, free):** capture/check/promotion
+   extension at leaves via `qsearch` (`src/search.rs`: MVV-LVA ordered,
+   stand pat, depth `--qdepth`, blended into backed-up values at weight
+   `--qweight`), identical code for all nets. G1 A/B on micro-g2 @50 sims:
+   q3/w0.7 → WAC 239 (+6, +16/−10 split), mini/blind no-regress; w1.0 hits
+   249 but sidelines the value head (rejected for league — needs H2H, not
+   WAC, per the anti-metric doctrine). League default qdepth=3 qweight=0.7
+   (G0 datagen ran q0; tournament onward uses q3 — noted in HANDOVER).
 
 Guardrails (prevent learned cowardice):
 
@@ -126,9 +132,17 @@ Full-depth rescore of everything is unaffordable; rescore of nothing
 caps the ceiling. Rescore the uncertain 5–10%:
 
 - **Flag:** top-2 visits within 15%, or `|V_shallow − V_teacher| > 0.3`,
-  or puzzle-miss positions.
+  or puzzle-miss positions. Join is (G, ply, uci): JSONL ply counts
+  halfmoves before the move, row ply counts the move (hence +1), uci must
+  match — the pre-2026-09-15 (G,ply) join missed by one and rescored the
+  parent of each uncertain position.
 - **Teacher:** 400–800 sims self-search OR Stockfish d12 / Lily deep / mix50-40.
   Teacher move + value OVERWRITES the shallow target for that row.
+- **R5b visit-distribution target (AZ π):** every search move logs the full
+  root visit vector (`visits` in JSONL). `pgn_to_rows --jsonl` attaches it
+  as `PI=u:n ...` (same +1/uci join); policy loss is soft CE over π where
+  present, hard CE on the played move otherwise (puzzles, legacy rows).
+  Rescored rows get PI one-hot on the teacher move (overwrite semantic).
 - **Budget:** teacher forwards deduct from the generation quota (R1). Nets
   that flag everything starve their own datagen — pressure to flag well.
 - **Provenance:** each row logs `teacher={none,search400,sf12,mix50}`.
@@ -183,16 +197,26 @@ caps the ceiling. Rescore the uncertain 5–10%:
 - Adjudicate won: only when deep teacher agrees at `|cp| > 800` for 4
   consecutive plies. Shallow eval never adjudicates (prevents "resign because
   I'm blind" data poisoning).
+- **R8b resignation (AZ rule):** side to move resigns after
+  `--resign-streak` (4) consecutive searched moves with `q_root` AND
+  `best_q` under `--resign-v` (−0.9 ≈ 5% winrate), past `--resign-min-ply`
+  (16) halfmoves. Dead tails burn sims for no signal — resigned games keep
+  the result label (R4), only the forced tail is cut. Every 10th game never
+  resigns (false-positive audit, AZ 10% rule; grep PGNs for `resigns`).
+  Enabled in datagen AND tournaments (AZ resigns in matches too).
 - Every game: full PGN with header
   `{gen, net, sims_used_avg, teacher_quota_used, seed, book_line}`.
   No header → row excluded from training.
 
 ## R9 — Promotion: H2H + tactics + efficiency (all three)
 
-A net promotes iff ALL hold (60-game paired H2H, 15 openings × 2 colors × 2):
+A net promotes iff ALL hold (60-game paired H2H, 15 openings × 2 colors × 2).
+Tournament conditions (AZ eval hygiene): greedy max-visits from move 1
+(`--greedy-after=0`), Dirichlet 0/0 — no exploration noise in gates.
+Datagen keeps noise+temp; gates must not:
 
-1. **Strength:** +100 Elo vs champ, 95CI above zero (paired colors).
-2. **Tactics no-regress:** WAC-300 / blindspots-9 / mini-10 at CURRENT sims.
+
+1. **Strength:** +100 Elo vs champ, 95CI above zero (paired colors).2. **Tactics no-regress:** WAC-300 / blindspots-9 / mini-10 at CURRENT sims.
    A net that needs 200 sims to hold what the champ holds at 50 FAILS.
 3. **Handicap foresight:** candidate @50 sims holds ≥40% vs champ @200 sims
    (the direct "depth-5 senses depth-9" test).
@@ -222,7 +246,11 @@ for each net in pop(4-6):
     deep teacher → overwrite policy/value target + provenance tag
   retrain (expert iteration, gradients INSIDE):
     loss = policy-CE + 0.5·WDL(result) + 0.15·distill-MSE + 0.10·mat
-    replay = 90% self-play FIFO 500k-1M + ≤15% puzzles (R2 schedule)
+    replay = per-member FIFO window (current + last 2 gens, uniform shuffle,
+    AZ-style continuous training from current weights via --init-from) +
+    ≤15% puzzles topped up per retrain, never snapshotted (R2 schedule)
+    + ≤20% fellow mains' rows pre-rescore (value sees off-policy lines;
+    exploiters excluded, focus kept; G ids preserved so R10 holds)
     puzzle rows: policy-only (WW=0)
 tournament (every 20k games):
   round-robin 50 games/pair @SIMS_MAX + handicap 50-vs-200 (R9.3)

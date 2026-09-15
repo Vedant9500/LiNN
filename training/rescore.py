@@ -5,9 +5,10 @@ Input:  RAW game rows from pgn_to_rows.py (`FEN|MOVE|RESULT|G=id`, BEFORE
 filtering so row order per game is exact) + selfplay JSONL sidecar
 (per-move sims/uncertain flags) + optional puzzle-miss FENs (tactics runner).
 League order: datagen -> RESCORE -> filter -> balance -> aug -> split.
-Flag: JSONL `uncertain=true` rows joined on (G, ply) — ply is reconstructed
-as min_ply + every*k over each game's rows in file order — plus rows whose
-canonical FEN matches a miss. Teacher: Stockfish at --depth (default 12).
+Flag: JSONL `uncertain=true` rows joined on (G, ply, uci) — ply is
+reconstructed as min_ply + every*k over each game's rows in file order,
+JSONL ply shifted +1 (it counts halfmoves before the move), uci must match
+the row move — plus rows whose canonical FEN matches a miss. Teacher: Stockfish at --depth (default 12).
 Teacher move + cp OVERWRITE the shallow target for that row; RESULT (the
 terminal game result) NEVER changes (R4 terminal truth).
 Provenance: rescored rows carry TAG=sf12 (`teacher={none,sf12,...}` per R5);
@@ -104,7 +105,12 @@ def main():
         elif t.startswith("--min-ply="):
             min_ply = int(t.split("=", 1)[1])
     import json
-    unc = set()  # (G, ply)
+    # (G, ply, uci): JSONL `ply` counts halfmoves BEFORE the move while row
+    # ply counts the move itself, hence +1 (2026-09-15: the old (G,ply) join
+    # never matched the flagged row — even-ply keys collided with the
+    # odd-halfmove flag's neighbours, rescoring parents instead of the
+    # uncertain positions themselves). uci pins the exact row.
+    unc = set()
     sims_total = 0
     for jf in jsonls:
         with open(jf) as fh:
@@ -115,7 +121,8 @@ def main():
                 r = json.loads(line)
                 sims_total += r.get("sims_used", 0)
                 if r.get("uncertain"):
-                    unc.add((f"{r.get('gen')}-{r.get('seed')}", r.get("ply")))
+                    unc.add((f"{r.get('gen')}-{r.get('seed')}",
+                             r.get("ply", -1) + 1, r.get("uci")))
     miss_canon = set()
     if missf:
         with open(missf) as fh:
@@ -127,8 +134,8 @@ def main():
         for line in fh:
             if line.strip():
                 rows.append(line if line.endswith("\n") else line + "\n")
-    # Reconstruct (G, ply): raw pgn_to_rows output lists each game's sampled
-    # plies (min_ply, min_ply+every, ...) contiguously in file order.
+    # Reconstruct (G, ply, uci): raw pgn_to_rows output lists each game's
+    # sampled plies (min_ply, min_ply+every, ...) contiguously in file order.
     game_count = {}
     keys = []
     for ln in rows:
@@ -139,12 +146,12 @@ def main():
         game = r[5]
         k = game_count.get(game, 0)
         game_count[game] = k + 1
-        keys.append((game, min_ply + every * k, canonical(r[0])))
+        keys.append((game, min_ply + every * k, r[1], canonical(r[0])))
     def priority(i):
         if keys[i] is None:
             return 2
-        g, ply, canon = keys[i]
-        if (g, ply) in unc:
+        g, ply, mv, canon = keys[i]
+        if (g, ply, mv) in unc:
             return 0
         if canon in miss_canon:
             return 1
@@ -180,6 +187,10 @@ def main():
             fields = [fen_s, best, str(cp_white), res_s, "sf12"]
             if game:
                 fields.append(f"G={game}")
+            # R5b: teacher overwrites the shallow target — PI becomes one-hot
+            # on the teacher move (the old shallow distribution it replaces
+            # is gone by definition). Unflagged rows keep their input PI.
+            fields.append(f"PI={best}:1")
             out_lines[i] = " | ".join(fields) + "\n"
             rescored += 1
     finally:

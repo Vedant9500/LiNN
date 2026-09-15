@@ -34,6 +34,14 @@
 //! side that allowed them (mates unchanged). Net evals and PGN labels stay
 //! calibrated (R4) — only visit shaping moves. Harness-level: identical for
 //! all nets in a generation (R1 fairness).
+//! `--qdepth=N` (R3.4) blends material quiescence (captures/checks/promos,
+//! MVV-LVA, stand pat) 50/50 into backed-up values. No net calls (free
+//! under R1), identical code for all nets. Default 0 = off.
+//! `--resign-v=-0.9 --resign-streak=4 --resign-min-ply=16` (R8b AZ
+//! resignation): side to move resigns after 4 consecutive searched moves
+//! with q_root AND best_q under -0.9 (≈5% winrate). `--resign-streak=0`
+//! (default) disables. Every 10th game never resigns (false-positive
+//! audit). PGN movetext ends `{White resigns}` / `{Black resigns}`.
 //! AZ-style temperature: sample while plies < greedy-after, argmax after.
 //! Games run on a scoped thread pool (--workers); the GPU server batches
 //! across workers. Every move comes from the legal list: PGN legal by
@@ -81,6 +89,27 @@ struct Cfg {
     entropy_thresh: f32,
     prelude: u32,
     contempt: f32,
+    qdepth: usize,
+    qweight: f32,
+    /// R8b AZ resignation: side to move resigns after this many CONSECUTIVE
+    /// searched moves with q_root AND best_q under `resign_v` (both
+    /// side-to-move-relative, [-1,1] WDL units; -0.9 ≈ AZ's 5% winrate).
+    /// `0` disables (gates/tests, old behavior). Only past `resign_min_ply`
+    /// halfmoves; every 10th game never resigns (AZ 10% no-resign audit for
+    /// the false-positive rate). Resigned games keep the result label (R4)
+    /// — only the unplayed tail is cut.
+    resign_v: f32,
+    resign_streak: u32,
+    resign_min_ply: u32,
+}
+
+/// R8b resign streak: +1 per consecutive losing search, reset on a
+/// non-losing (or stat-less one-ply) move. Pure for unit tests.
+fn resign_update(streak: u32, losing: Option<bool>) -> u32 {
+    match losing {
+        Some(true) => streak + 1,
+        _ => 0,
+    }
 }
 
 /// One book line: display name + UCI moves from startpos.
@@ -142,6 +171,7 @@ struct Done {
     search_moves: u64,
     uncertain: u64,
     early_stops: u64,
+    resigned: bool,
 }
 
 /// One move for the side to move: search (visits) or one-ply (policy).
@@ -212,6 +242,7 @@ fn to_pgn(
     gen: &str,
     sims_avg: f32,
     seed: u64,
+    comment: &str,
 ) -> String {
     let mut s = String::new();
     s.push_str(&format!("[Event \"LiNN {opening} {game_no}\"]\n"));
@@ -231,6 +262,10 @@ fn to_pgn(
             s.push_str(&format!("{}. ", i / 2 + 1));
         }
         s.push_str(san);
+        s.push(' ');
+    }
+    if !comment.is_empty() {
+        s.push_str(comment);
         s.push(' ');
     }
     s.push_str(result);
@@ -312,6 +347,8 @@ fn play_one(
                 n_min: cfg.n_min,
                 entropy_thresh: cfg.entropy_thresh,
                 contempt: cfg.contempt,
+                qdepth: cfg.qdepth,
+                qweight: cfg.qweight,
             },
         )
     };
@@ -326,6 +363,7 @@ fn play_one(
         .map(|(_, osrv)| mk_searcher(osrv));
     let mut logs: Vec<String> = Vec::new();
     let (mut sims_total, mut search_moves, mut uncertain, mut early_stops) = (0u64, 0u64, 0u64, 0u64);
+    let mut lose_streak = 0u32;
     for _ in sans.len() as u32..max_plies {
         match h.outcome() {
             GameOutcome::Ongoing => {}
@@ -343,6 +381,7 @@ fn play_one(
                         &cfg.gen,
                         avg,
                         spec.seed,
+                        "",
                     ),
                     res: result_str(&o),
                     wsearch: spec.wsearch,
@@ -352,6 +391,7 @@ fn play_one(
                     search_moves,
                     uncertain,
                     early_stops,
+                    resigned: false,
                 };
             }
         }
@@ -386,13 +426,17 @@ fn play_one(
             )
         };
         let ms = t_move.elapsed().as_secs_f32() * 1000.0;
+        // R8b losing read for the resign streak (None on one-ply moves →
+        // streak resets: only searched evidence may end a game).
+        let mut losing: Option<bool> = None;
         if let Some(st) = stats {
             sims_total += st.sims_used as u64;
             search_moves += 1;
             uncertain += st.uncertain as u64;
             early_stops += (st.stop_reason == "early-stop") as u64;
+            losing = Some(st.q_root < cfg.resign_v && st.best_q < cfg.resign_v);
             logs.push(format!(
-                "{{\"game\":{},\"ply\":{},\"side\":\"{side}\",\"uci\":\"{}\",\"sims_used\":{},\"sims_max\":{},\"entropy\":{:.3},\"top1_pct\":{:.3},\"top2_pct\":{:.3},\"stop\":\"{}\",\"uncertain\":{},\"seed\":{},\"book\":\"{}\",\"gen\":\"{}\",\"ms\":{:.1}}}",
+                "{{\"game\":{},\"ply\":{},\"side\":\"{side}\",\"uci\":\"{}\",\"sims_used\":{},\"sims_max\":{},\"entropy\":{:.3},\"top1_pct\":{:.3},\"top2_pct\":{:.3},\"stop\":\"{}\",\"uncertain\":{},\"visits\":\"{}\",\"q\":{:.3},\"best_q\":{:.3},\"seed\":{},\"book\":\"{}\",\"gen\":\"{}\",\"ms\":{:.1}}}",
                 spec.no,
                 sans.len(),
                 move_uci(mv),
@@ -403,6 +447,9 @@ fn play_one(
                 st.top2_pct,
                 st.stop_reason,
                 st.uncertain,
+                st.visits,
+                st.q_root,
+                st.best_q,
                 spec.seed,
                 opening_name,
                 cfg.gen,
@@ -418,11 +465,52 @@ fn play_one(
         if let Some(s) = searcher_opp.as_mut() {
             s.play_move(mv);
         }
+        // R8b AZ resignation: hopelessly-lost streak ends the game now —
+        // the tail is all forced moves burning sims for no training signal.
+        // Every 10th game is the no-resign audit (false-positive control).
+        lose_streak = resign_update(lose_streak, losing);
+        let audit = spec.no % 10 == 0;
+        if cfg.resign_streak > 0 && !audit && lose_streak >= cfg.resign_streak
+            && sans.len() as u32 >= cfg.resign_min_ply
+        {
+            let white_to_move = h.board().side_to_move() == Color::White;
+            // Comment names the RESIGNER (grep "resigns" to audit).
+            let (res, comment) = if white_to_move {
+                ("0-1".to_string(), "{White resigns}")
+            } else {
+                ("1-0".to_string(), "{Black resigns}")
+            };
+            let avg = if search_moves > 0 { sims_total as f32 / search_moves as f32 } else { 0.0 };
+            return Done {
+                no: spec.no,
+                pgn: to_pgn(
+                    spec.no,
+                    &spec.white_name,
+                    &spec.black_name,
+                    &opening_name,
+                    &sans,
+                    &res,
+                    &cfg.gen,
+                    avg,
+                    spec.seed,
+                    comment,
+                ),
+                res,
+                wsearch: spec.wsearch,
+                bsearch: spec.bsearch,
+                logs,
+                sims_total,
+                search_moves,
+                uncertain,
+                early_stops,
+                resigned: true,
+            };
+        }
     }
     let avg = if search_moves > 0 { sims_total as f32 / search_moves as f32 } else { 0.0 };
     Done {
         no: spec.no,
-        pgn: to_pgn(spec.no, &spec.white_name, &spec.black_name, &opening_name, &sans, "1/2-1/2", &cfg.gen, avg, spec.seed),
+        pgn: to_pgn(spec.no, &spec.white_name, &spec.black_name, &opening_name, &sans, "1/2-1/2", &cfg.gen, avg, spec.seed, ""),
         res: "1/2-1/2".to_string(),
         wsearch: spec.wsearch,
         bsearch: spec.bsearch,
@@ -431,13 +519,14 @@ fn play_one(
         search_moves,
         uncertain,
         early_stops,
+        resigned: false,
     }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: selfplay <net.bin> [games] [out.pgn] [--temp=1.0] [--seed=1] [--sims=50] [--w-sims=N] [--b-sims=N] [--server=..] [--opp-net=opp.bin] [--opp-server=..] [--wmode=..] [--bmode=..] [--workers=8] [--greedy-after=20] [--book=on|off] [--book-frac=1.0] [--book-only=3,12] [--book-file=book.txt] [--prelude=0] [--contempt=0.0] [--gen=G0-dry] [--log=out.jsonl] [--dir-alpha=0.0] [--dir-eps=0.0] [--c-puct=1.5] [--top-k=16] [--n-min=20] [--entropy-thresh=1.5]");
+        eprintln!("usage: selfplay <net.bin> [games] [out.pgn] [--temp=1.0] [--seed=1] [--sims=50] [--w-sims=N] [--b-sims=N] [--server=..] [--opp-net=opp.bin] [--opp-server=..] [--wmode=..] [--bmode=..] [--workers=8] [--greedy-after=20] [--book=on|off] [--book-frac=1.0] [--book-only=3,12] [--book-file=book.txt] [--prelude=0] [--contempt=0.0] [--qdepth=0] [--gen=G0-dry] [--log=out.jsonl] [--dir-alpha=0.0] [--dir-eps=0.0] [--c-puct=1.5] [--top-k=16] [--n-min=20] [--entropy-thresh=1.5] [--resign-v=-0.9] [--resign-streak=0] [--resign-min-ply=16]");
         std::process::exit(2);
     }
     let path = args[1].clone();
@@ -467,6 +556,11 @@ fn main() {
     let mut entropy_thresh = 1.5f32;
     let mut prelude = 0u32;
     let mut contempt = 0.0f32;
+    let mut qdepth = 0usize;
+    let mut qweight = 0.5f32;
+    let mut resign_v = -0.9f32;
+    let mut resign_streak = 0u32;
+    let mut resign_min_ply = 16u32;
     let mut pos: Vec<String> = Vec::new();
     for a in &args[2..] {
         if let Some(v) = a.strip_prefix("--temp=") {
@@ -521,6 +615,16 @@ fn main() {
             prelude = v.parse().expect("bad prelude");
         } else if let Some(v) = a.strip_prefix("--contempt=") {
             contempt = v.parse().expect("bad contempt");
+        } else if let Some(v) = a.strip_prefix("--qdepth=") {
+            qdepth = v.parse().expect("bad qdepth");
+        } else if let Some(v) = a.strip_prefix("--qweight=") {
+            qweight = v.parse().expect("bad qweight");
+        } else if let Some(v) = a.strip_prefix("--resign-v=") {
+            resign_v = v.parse().expect("bad resign-v");
+        } else if let Some(v) = a.strip_prefix("--resign-streak=") {
+            resign_streak = v.parse().expect("bad resign-streak");
+        } else if let Some(v) = a.strip_prefix("--resign-min-ply=") {
+            resign_min_ply = v.parse().expect("bad resign-min-ply");
         } else {
             pos.push(a.clone());
         }
@@ -627,6 +731,11 @@ fn main() {
         entropy_thresh,
         prelude,
         contempt,
+        qdepth,
+        qweight,
+        resign_v,
+        resign_streak,
+        resign_min_ply,
     };
     let nn = net::Nano::load(&path).expect("load net");
     let opp_nn = opp_net.as_ref().map(|p| net::Nano::load(p).expect("load opp net"));
@@ -639,6 +748,7 @@ fn main() {
     let (mut sw, mut sl, mut dr) = (0u64, 0u64, 0u64);
     let (mut w, mut b, mut dd) = (0u64, 0u64, 0u64);
     let (mut tot_sims, mut tot_moves, mut tot_unc, mut tot_early) = (0u64, 0u64, 0u64, 0u64);
+    let mut tot_resigned = 0u64;
     let mut pgn = String::new();
     let mut jsonl = String::new();
     std::thread::scope(|scope| {
@@ -663,6 +773,7 @@ fn main() {
             tot_moves += done.search_moves;
             tot_unc += done.uncertain;
             tot_early += done.early_stops;
+            tot_resigned += done.resigned as u64;
             for line in &done.logs {
                 jsonl.push_str(line);
                 jsonl.push('\n');
@@ -675,14 +786,14 @@ fn main() {
                     "1-0" | "0-1" => sl += 1,
                     _ => dr += 1,
                 }
-                println!("[{ngames}/{games}] game {}: {} S{} O{} D{} ({:?})", done.no, done.res, sw, sl, dr, t0.elapsed());
+                println!("[{ngames}/{games}] game {}: {} S{} O{} D{} R{} ({:?})", done.no, done.res, sw, sl, dr, tot_resigned, t0.elapsed());
             } else {
                 match done.res.as_str() {
                     "1-0" => w += 1,
                     "0-1" => b += 1,
                     _ => dd += 1,
                 }
-                println!("[{ngames}/{games}] game {}: {} W{} B{} D{} ({:?})", done.no, done.res, w, b, dd, t0.elapsed());
+                println!("[{ngames}/{games}] game {}: {} W{} B{} D{} R{} ({:?})", done.no, done.res, w, b, dd, tot_resigned, t0.elapsed());
             }
             use std::io::Write as _IoWrite;
             let _ = std::io::stdout().flush();
@@ -694,5 +805,27 @@ fn main() {
     let avg = if tot_moves > 0 { tot_sims as f64 / tot_moves as f64 } else { 0.0 };
     let unc_rate = if tot_moves > 0 { 100.0 * tot_unc as f64 / tot_moves as f64 } else { 0.0 };
     println!("wrote {outp} ({games} games, {:?}) + {logp}", t0.elapsed());
-    println!("sims: avg {avg:.1}/move over {tot_moves} search moves (cap {sims}, w {wsims} b {bsims}); uncertain {tot_unc} ({unc_rate:.1}% for R5 rescore); early-stops {tot_early}");
+    println!("sims: avg {avg:.1}/move over {tot_moves} search moves (cap {sims}, w {wsims} b {bsims}); uncertain {tot_unc} ({unc_rate:.1}% for R5 rescore); early-stops {tot_early}; resigned {tot_resigned}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resign_update;
+
+    #[test]
+    fn resign_streak_counts_consecutive_losses() {
+        // [loss, loss, win, loss x4] with streak gate 4: fires only on the
+        // final run; one-ply (None) moves reset like non-losing ones.
+        let mut s = 0;
+        for losing in [true, true, false, true, true, true] {
+            s = resign_update(s, Some(losing));
+        }
+        assert_eq!(s, 3);
+        s = resign_update(s, None);
+        assert_eq!(s, 0);
+        for losing in [true, true, true, true] {
+            s = resign_update(s, Some(losing));
+        }
+        assert_eq!(s, 4);
+    }
 }

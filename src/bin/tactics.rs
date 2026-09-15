@@ -80,6 +80,8 @@ fn main() {
     let (netp, epdp) = (args[1].clone(), args[2].clone());
     let (mut sims, mut server, mut top_k, mut n_min, mut c_puct, mut max, mut miss_out) =
         (50usize, "127.0.0.1:9876".to_string(), 16usize, 20usize, 1.5f32, 0usize, None);
+    let mut qdepth = 0usize;
+    let mut qweight = 0.5f32;
     for a in &args[3..] {
         if let Some(v) = a.strip_prefix("--sims=") {
             sims = v.parse().expect("bad sims");
@@ -95,6 +97,10 @@ fn main() {
             max = v.parse().expect("bad max");
         } else if let Some(v) = a.strip_prefix("--misses-out=") {
             miss_out = Some(v.to_string());
+        } else if let Some(v) = a.strip_prefix("--qdepth=") {
+            qdepth = v.parse().expect("bad qdepth");
+        } else if let Some(v) = a.strip_prefix("--qweight=") {
+            qweight = v.parse().expect("bad qweight");
         }
     }
     let text = std::fs::read_to_string(&epdp).expect("read epd");
@@ -115,6 +121,8 @@ fn main() {
             n_min,
             entropy_thresh: 1.5,
             contempt: 0.0,
+            qdepth,
+            qweight,
         },
     );
     let (mut solved, mut sims_total, mut early) = (0usize, 0u64, 0u64);

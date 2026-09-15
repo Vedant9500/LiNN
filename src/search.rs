@@ -13,7 +13,7 @@
 //! are NOT tracked in v1 (nodes are positions, not histories); real-game
 //! repetitions stay the outer `HistoryBoard`'s job.
 
-use cozy_chess::{Board, Color, GameStatus, Move};
+use cozy_chess::{Board, Color, GameStatus, Move, Piece, Square};
 use std::collections::HashMap;
 
 use crate::board::insufficient_material;
@@ -122,11 +122,20 @@ pub struct SearchOptions {
     /// lines. Harness-level (identical for all nets in a generation, R1).
     /// G1 default 0.2. `0.0` disables (all unit tests use this).
     pub contempt: f32,
+    /// R3.4 quiescence depth (0 = off). At each expansion the node's
+    /// backed-up value blends net-WDL with tanh(material-qsearch) at
+    /// weight `qweight`. `net_v` stays pure-net (stop gate + logging
+    /// calibrated). No net calls (free under R1), identical code for all
+    /// nets. G1 default 0 until the tactics A/B lands.
+    pub qdepth: usize,
+    /// R3.4 blend weight for the material term (0.0-1.0). Higher catches
+    /// more hangs but overrides positional sacs (material greed).
+    pub qweight: f32,
 }
 
 impl Default for SearchOptions {
     fn default() -> Self {
-        Self { sims: 100, c_puct: 1.5, dirichlet_alpha: 0.3, dirichlet_eps: 0.25, seed: 1, top_k: 16, n_min: 20, entropy_thresh: 1.5, contempt: 0.0 }
+        Self { sims: 100, c_puct: 1.5, dirichlet_alpha: 0.3, dirichlet_eps: 0.25, seed: 1, top_k: 16, n_min: 20, entropy_thresh: 1.5, contempt: 0.0, qdepth: 0, qweight: 0.5 }
     }
 }
 
@@ -155,6 +164,16 @@ pub struct SearchStats {
     /// early-stop `|Q − V| < 0.1` gate. Both side-to-move perspective.
     pub v_root: f32,
     pub q_root: f32,
+    /// Best-child mean value, root-side perspective (max-visits child).
+    /// Resignation (R8b) needs BOTH q_root and best_q below threshold —
+    /// AZ resigns "if its root value and best child value are lower than
+    /// v_resign". 0.0 when no child has been visited yet.
+    pub best_q: f32,
+    /// R5b full visit distribution (AZ π target): root children as
+    /// `"uci:visits"` space-separated (`e2e4:30 d2d4:12 ...`), child order.
+    /// Logged to JSONL by selfplay; the training chain joins it on
+    /// (G, ply, uci) and distills CE(π) instead of one-hot played moves.
+    pub visits: String,
 }
 
 /// R5 teacher half of the uncertain flag. Pure function so the rescore
@@ -170,6 +189,25 @@ pub fn flag_uncertain_teacher(top1_pct: f32, top2_pct: f32, v_shallow: f32, v_te
         }
     }
     false
+}
+
+/// R5b: root visit distribution as `"uci:visits"` pairs (AZ π target).
+/// Counts sum to `sims_used`; order follows the child list.
+fn visits_string(children: &[Child]) -> String {
+    children
+        .iter()
+        .map(|c| {
+            let promo = match c.mv.promotion {
+                Some(Piece::Knight) => "n",
+                Some(Piece::Bishop) => "b",
+                Some(Piece::Rook) => "r",
+                Some(Piece::Queen) => "q",
+                _ => "",
+            };
+            format!("{}{}{}:{}", c.mv.from, c.mv.to, promo, c.visits)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn policy_entropy(priors: &[f32]) -> f32 {
@@ -252,6 +290,108 @@ fn terminal_value(b: &Board) -> Option<f32> {
     }
 }
 
+/// R3.4 classical quiescence (no net, free under R1): grounds the net's
+/// blind spots with exact material. Negamax over tactical moves only
+/// (captures/promotions/checks — the same `is_tactical` classifier as
+/// top-k narrowing), MVV-LVA ordered, depth-limited, stand pat.
+/// Returns a side-to-move-relative centipawn score; mates score ±Q_MATE
+/// (capped downstream by the tanh blend, so no mate-distance needed).
+const Q_MATE: i32 = 100_000;
+
+fn piece_cp(p: Piece) -> i32 {
+    match p {
+        Piece::Pawn => 100,
+        Piece::Knight => 320,
+        Piece::Bishop => 330,
+        Piece::Rook => 500,
+        Piece::Queen => 900,
+        Piece::King => 0,
+    }
+}
+
+/// Static material balance, side-to-move-relative centipawns.
+fn material_cp(board: &Board) -> i32 {
+    let stm = board.side_to_move();
+    let mut acc = 0i32;
+    for i in 0..64 {
+        let sq = Square::index(i);
+        let (pc, cc) = match (board.piece_on(sq), board.color_on(sq)) {
+            (Some(pc), Some(cc)) => (pc, cc),
+            _ => continue,
+        };
+        acc += if cc == stm { piece_cp(pc) } else { -piece_cp(pc) };
+    }
+    acc
+}
+
+/// Victim value for MVV-LVA ordering (handles en passant + promotions,
+/// where `piece_on(to)` is empty or a pawn).
+fn victim_cp(board: &Board, mv: Move) -> i32 {
+    if let Some(pc) = board.piece_on(mv.to) {
+        return piece_cp(pc);
+    }
+    // En passant: victim pawn sits behind the target square.
+    if board.piece_on(mv.from) == Some(Piece::Pawn)
+        && board.en_passant() == Some(mv.to.file())
+        && mv.from.file() != mv.to.file()
+    {
+        return piece_cp(Piece::Pawn);
+    }
+    // Promotion: the new piece's value (minus the pawn is implicit —
+    // ordering only needs relative rank).
+    if let Some(promo) = mv.promotion {
+        return piece_cp(promo);
+    }
+    0
+}
+
+fn qsearch(board: &Board, depth: u32) -> i32 {
+    let stand = material_cp(board);
+    if depth == 0 {
+        return stand;
+    }
+    let mut legal = Vec::with_capacity(32);
+    board.generate_moves(|pm| {
+        legal.extend(pm);
+        false
+    });
+    if legal.is_empty() {
+        return match board.status() {
+            GameStatus::Won => -Q_MATE, // side to move is mated
+            _ => 0,                     // stalemate (max() below keeps stand if better)
+        };
+    }
+    let mut tact: Vec<(Move, i32)> = Vec::new();
+    for &m in &legal {
+        if is_tactical(board, m) {
+            let attacker =
+                board.piece_on(m.from).map(piece_cp).unwrap_or(0);
+            tact.push((m, victim_cp(board, m) * 10 - attacker / 32));
+        }
+    }
+    if tact.is_empty() {
+        return stand; // quiet: static eval stands
+    }
+    tact.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut best = stand;
+    for (m, _) in tact {
+        let mut nb = board.clone();
+        nb.play_unchecked(m);
+        let s = match terminal_value(&nb) {
+            Some(v) if v < 0.0 => Q_MATE, // we delivered mate
+            Some(_) => 0,                 // stalemate/draw line
+            None => -qsearch(&nb, depth - 1),
+        };
+        if s > best {
+            best = s;
+            if best >= Q_MATE {
+                break;
+            }
+        }
+    }
+    best
+}
+
 /// WDL expectation: P(win) - P(loss), side-to-move perspective.
 fn wdl_value(wdl: &[f32; 3]) -> f32 {
     let p = policy::softmax_over_legal(wdl);
@@ -310,8 +450,19 @@ impl<E: Evaluator> Searcher<E> {
         } else {
             vec![true; legal.len()]
         };
+        let qdepth = self.opts.qdepth;
+        let qweight = self.opts.qweight;
         let node = &mut self.arena[idx];
-        node.value += value;
+        // R3.4 blend: ground the backed-up value with material quiescence
+        // so forced swings punish hangs even when the net is blind.
+        // net_v stays pure-net (stop gate + JSONL logging calibrated).
+        let seeded = if qdepth > 0 {
+            let q = qsearch(&board, qdepth as u32);
+            (1.0 - qweight) * value + qweight * (q as f32 / 800.0).tanh()
+        } else {
+            value
+        };
+        node.value += seeded;
         node.visits += 1;
         node.net_v = value;
         node.children = legal
@@ -601,6 +752,13 @@ impl<E: Evaluator> Searcher<E> {
         let priors: Vec<f32> = n.children.iter().map(|c| c.prior).collect();
         let entropy = policy_entropy(&priors);
         let q_root = if n.visits > 0 { n.value / n.visits as f32 } else { 0.0 };
+        let best_q = n
+            .children
+            .iter()
+            .filter(|c| c.visits > 0)
+            .max_by_key(|c| c.visits)
+            .map(|c| -c.value / c.visits as f32)
+            .unwrap_or(0.0);
         let uncertain = flag_uncertain_teacher(top1_pct, top2_pct, n.net_v, None);
         SearchStats {
             sims_used,
@@ -612,6 +770,8 @@ impl<E: Evaluator> Searcher<E> {
             uncertain,
             v_root: n.net_v,
             q_root,
+            best_q,
+            visits: visits_string(&n.children),
         }
     }
 }
@@ -671,7 +831,7 @@ mod tests {
 
     fn opts(sims: usize) -> SearchOptions {
         // Legacy mechanics tests run full-width fixed-sims (no R3 narrowing).
-        SearchOptions { sims, c_puct: 1.5, dirichlet_alpha: 0.0, dirichlet_eps: 0.0, seed: 42, top_k: 0, n_min: 0, entropy_thresh: 1.5, contempt: 0.0 }
+        SearchOptions { sims, c_puct: 1.5, dirichlet_alpha: 0.0, dirichlet_eps: 0.0, seed: 42, top_k: 0, n_min: 0, entropy_thresh: 1.5, contempt: 0.0, qdepth: 0, qweight: 0.5 }
     }
 
     #[test]
@@ -911,5 +1071,80 @@ mod tests {
         assert_eq!(st.stop_reason, "early-stop", "expected banked sims: {st:?}");
         assert!(st.top1_pct >= 0.70, "stop needs concentration: {st:?}");
         assert!(st.entropy < 2.5, "stop needs low entropy: {st:?}");
+    }
+
+    #[test]
+    fn visits_string_accounts_all_sims() {
+        // R5b π target: per-move root distribution must account every sim
+        // (counts sum to sims_used) and name the played move.
+        let b = Board::default();
+        let mut s = Searcher::new(MockEval { value: 0.0 }, opts(50));
+        let (dist, st) = s.run_with_stats(&b, 50);
+        let total: u32 = st
+            .visits
+            .split_whitespace()
+            .map(|pair| pair.rsplit(':').next().unwrap().parse::<u32>().unwrap())
+            .sum();
+        assert_eq!(total as usize, st.sims_used, "visits sum: {}", st.visits);
+        assert_eq!(total as usize, 50);
+        assert_eq!(st.visits.split_whitespace().count(), dist.len());
+        let best = dist.iter().max_by_key(|&&(_, n)| n).map(|&(m, _)| m).unwrap();
+        let best_uci = format!("{}{}", best.from, best.to);
+        assert!(st.visits.split_whitespace().any(|p| p.starts_with(&best_uci)),
+            "best move missing: {}", st.visits);
+    }
+
+    #[test]
+    fn resign_stats_track_forced_outcomes() {
+        // R8b: the resign gate reads q_root AND best_q (both root-side).
+        // Forced mate: the mating child is terminal, so best_q is exactly
+        // +1 — the gate's "hopeless" read is exact where it matters.
+        // Neutral startpos: both near 0 (no false fire). Pessimistic eval:
+        // v_root properly negative (the eval mapping the gate relies on).
+        let mate: Board = "6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1".parse().unwrap();
+        let mut s = Searcher::new(MockEval { value: 0.0 }, opts(200));
+        let (_, st) = s.run_with_stats(&mate, 200);
+        assert!(st.best_q > 0.99, "mating child must read +1: {st:?}");
+        assert!(st.q_root > 0.0, "winning search must read positive: {st:?}");
+        let b = Board::default();
+        let mut n = Searcher::new(MockEval { value: 0.0 }, opts(50));
+        let (_, stn) = n.run_with_stats(&b, 50);
+        assert!(stn.q_root.abs() < 0.5 && stn.best_q.abs() < 0.5,
+            "neutral must not trip a -0.9 gate: {stn:?}");
+        let mut p = Searcher::new(MockEval { value: -1.0 }, opts(50));
+        let (_, stp) = p.run_with_stats(&b, 50);
+        assert!(stp.v_root < -0.5, "pessimistic eval must map negative: {stp:?}");
+    }
+
+    #[test]
+    fn qsearch_quiet_is_stand_pat() {
+        // Startpos: no captures/checks/promotions available — the static
+        // material balance (0) must stand at any depth.
+        let b = Board::default();
+        assert_eq!(material_cp(&b), 0);
+        assert_eq!(qsearch(&b, 0), 0);
+        assert_eq!(qsearch(&b, 4), 0);
+    }
+
+    #[test]
+    fn qsearch_sees_hanging_rook() {
+        // Black to move, white Re1 undefended (e-file open both sides):
+        // Rxe1+ wins a rook clean. Static balance is ~level; quiescence
+        // must find +500ish.
+        let b: Board = "4rk2/pppp1ppp/8/8/8/8/PPPP1PPP/4R1K1 b - - 0 1".parse().unwrap();
+        assert!(material_cp(&b).abs() < 150, "setup must be ~level");
+        let q = qsearch(&b, 2);
+        assert!(q > 400, "hanging rook must score high: {q}");
+        // Depth 0 is blind to it (static only) — proves depth does work.
+        assert!(qsearch(&b, 0).abs() < 150);
+    }
+
+    #[test]
+    fn qsearch_mate_beats_material() {
+        // White Rc1-c8#: black Kg8 trapped by own f7/g7/h7 pawns, 8th rank
+        // controlled by the rook, nothing can capture c8. Mate must win.
+        let b: Board = "6k1/5ppp/8/8/8/8/5PPP/2R3K1 w - - 0 1".parse().unwrap();
+        let q = qsearch(&b, 3);
+        assert!(q >= Q_MATE, "mate must outscore everything: {q}");
     }
 }

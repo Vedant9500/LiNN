@@ -20,7 +20,7 @@ import sys
 import chess
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from dataset import split_row
+from dataset import parse_pi, split_pi, split_row
 
 
 def mirror_result(res):
@@ -80,6 +80,11 @@ def main():
                     mfields.append(tag)
                 if game:
                     mfields.append(f"G={game}")
+                # R5b: mirror every PI candidate (counts unchanged); the
+                # original row above keeps its PI verbatim (line passthrough).
+                mpi = " ".join(f"{mirror_uci(u)}:{n}" for u, n in parse_pi(split_pi(line)))
+                if mpi:
+                    mfields.append(f"PI={mpi}")
                 fout.write(" | ".join(mfields) + "\n")
                 n += 1
             except Exception:

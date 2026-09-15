@@ -17,7 +17,7 @@ tactics, champ, budget). Bulk (PGNs, rows, encodes, checkpoints) under DIR/.
   league.py tactics DIR --member NAME --sims 50
   league.py promote DIR --candidate NAME
   league.py select DIR --seed 7
-  league.py retrain DIR --member NAME --epochs 10 --puzzles PUZ.txt --ports 9876
+  league.py retrain DIR --member NAME --epochs 10 --puzzles PUZ.txt --ports 9876 [--replay-gens 3]
 """
 import copy
 import glob
@@ -231,7 +231,9 @@ def cmd_init(d, pts, names, arch, baseline_avg, roles=None, cpus=None):
                     "avg_sims": 0.0, "games": 0})
     st = {"gen": 0, "sims_max": 50, "pop": pop, "archive": [], "results": {},
           "tournaments": [], "tactics": {},
-          "tactics_baseline": {"wac": 233, "mini": 3, "blind": 8, "sims": 50},
+          # Baselines measured on micro-g2 @50 sims WITH quiescence q3/w0.7
+          # (WAC 239; q0 baseline was 233). Gates compare AT SAME settings.
+          "tactics_baseline": {"wac": 239, "mini": 3, "blind": 8, "sims": 50},
           "champ": names[0]}
     save(d, st)
     run([sys.executable, f"{ROOT}/training/budget.py", "init",
@@ -242,14 +244,19 @@ def cmd_init(d, pts, names, arch, baseline_avg, roles=None, cpus=None):
 
 def selfplay_cmd(bin_path, games, outp, sims, server, hyper, book_frac, seed, gen,
                  opp=None, w_sims=None, b_sims=None, book_only=None, workers=8,
-                 prelude=0, contempt=0.0, book_file=""):
+                 prelude=0, contempt=0.2, book_file="", qdepth=3, qweight=0.7,
+                 dir_alpha=0.3, dir_eps=0.25, greedy_after=20,
+                 resign_v=-0.9, resign_streak=0, resign_min_ply=16):
     cmd = [SELFPLAY, bin_path, str(games), outp, f"--sims={sims}",
            f"--server={server}", f"--workers={workers}",
-           "--greedy-after=20", f"--book-frac={book_frac}",
+           f"--greedy-after={greedy_after}", f"--book-frac={book_frac}",
            f"--c-puct={hyper['c_puct']}", f"--temp={hyper['temp']}",
            f"--top-k={hyper['top_k']}", f"--n-min={hyper['n_min']}",
-           "--dir-alpha=0.3", "--dir-eps=0.25",
+           f"--dir-alpha={dir_alpha}", f"--dir-eps={dir_eps}",
+           f"--resign-v={resign_v}", f"--resign-streak={resign_streak}",
+           f"--resign-min-ply={resign_min_ply}",
            f"--prelude={prelude}", f"--contempt={contempt}",
+           f"--qdepth={qdepth}", f"--qweight={qweight}",
            f"--seed={seed}", f"--gen={gen}", f"--log={outp.replace('.pgn', '.jsonl')}"]
     if book_file:
         cmd += [f"--book-file={book_file}"]
@@ -340,7 +347,10 @@ def report_variety(pgn_path, label):
 
 
 def cmd_datagen(d, games, sims, book_frac, base_port, seed0=5000,
-                prelude=0, contempt=0.2, book_file="", exploiter_book=""):
+                prelude=0, contempt=0.2, book_file="", exploiter_book="",
+                qdepth=3, qweight=0.7,
+                dir_alpha=0.3, dir_eps=0.25, greedy_after=20,
+                resign_v=-0.9, resign_streak=4, resign_min_ply=16):
     st = load(d)
     gdir = os.path.join(d, f"g{st['gen']}")
     os.makedirs(gdir, exist_ok=True)
@@ -362,6 +372,11 @@ def cmd_datagen(d, games, sims, book_frac, base_port, seed0=5000,
                              seed0, f"G{st['gen']}", opp=(main["bin"], osrv),
                              book_only=None if eb else "3,12",
                              prelude=prelude, contempt=contempt,
+                             qdepth=qdepth, qweight=qweight,
+                             dir_alpha=dir_alpha, dir_eps=dir_eps,
+                             greedy_after=greedy_after,
+                             resign_v=resign_v, resign_streak=resign_streak,
+                             resign_min_ply=resign_min_ply,
                              book_file=eb)
                 record_results(st, parse_pgn(outp))
                 report_variety(outp, f"{m['name']}-vs-main")
@@ -371,6 +386,11 @@ def cmd_datagen(d, games, sims, book_frac, base_port, seed0=5000,
                 selfplay_cmd(m["bin"], nself, outp, sims, srv, m["hyper"],
                              book_frac, seed0, f"G{st['gen']}",
                              prelude=prelude, contempt=contempt,
+                             qdepth=qdepth, qweight=qweight,
+                             dir_alpha=dir_alpha, dir_eps=dir_eps,
+                             greedy_after=greedy_after,
+                             resign_v=resign_v, resign_streak=resign_streak,
+                             resign_min_ply=resign_min_ply,
                              book_file=book_file)
                 report_variety(outp, f"{m['name']}-self")
                 if st["archive"]:
@@ -382,6 +402,11 @@ def cmd_datagen(d, games, sims, book_frac, base_port, seed0=5000,
                                  m["hyper"], book_frac, seed0 + 999, f"G{st['gen']}",
                                  opp=(a["bin"], asrv),
                                  prelude=prelude, contempt=contempt,
+                                 qdepth=qdepth, qweight=qweight,
+                                 dir_alpha=dir_alpha, dir_eps=dir_eps,
+                                 greedy_after=greedy_after,
+                                 resign_v=resign_v, resign_streak=resign_streak,
+                                 resign_min_ply=resign_min_ply,
                                  book_file=book_file)
                     record_results(st, parse_pgn(outp2))
             seed0 += 100
@@ -392,7 +417,14 @@ def cmd_datagen(d, games, sims, book_frac, base_port, seed0=5000,
 
 
 def cmd_tournament(d, per_pair, sims, handicap_games, base_port, seed0=9000,
-                   prelude=0, contempt=0.2, book_file=""):
+                   prelude=0, contempt=0.2, book_file="", qdepth=3, qweight=0.7,
+                   dir_alpha=0.0, dir_eps=0.0, greedy_after=0,
+                   resign_v=-0.9, resign_streak=4, resign_min_ply=16):
+    # AZ eval hygiene: tournaments measure strength at tau->0 with NO root
+    # noise (greedy_after=0 = argmax visits from move 1, dir 0/0 = priors
+    # untouched). Datagen keeps noise+temp for diversity; gates must not.
+    # Resignation stays ON (AZ enables it in matches too) — hopeless tails
+    # carry no Elo information.
     st = load(d)
     gdir = os.path.join(d, f"g{st['gen']}")
     os.makedirs(gdir, exist_ok=True)
@@ -413,6 +445,11 @@ def cmd_tournament(d, per_pair, sims, handicap_games, base_port, seed0=9000,
                              1.0, seed0, f"G{st['gen']}T",
                              opp=(b["bin"], f"127.0.0.1:{EVAL_PORTS[b['pt']]}"),
                              workers=6, prelude=prelude, contempt=contempt,
+                             qdepth=qdepth, qweight=qweight,
+                             dir_alpha=dir_alpha, dir_eps=dir_eps,
+                             greedy_after=greedy_after,
+                             resign_v=resign_v, resign_streak=resign_streak,
+                             resign_min_ply=resign_min_ply,
                              book_file=book_file)
                 seed0 += 100
                 record_results(st, parse_pgn(outp))
@@ -430,6 +467,11 @@ def cmd_tournament(d, per_pair, sims, handicap_games, base_port, seed0=9000,
                          opp=(c["bin"], f"127.0.0.1:{EVAL_PORTS[c['pt']]}"),
                          w_sims=sims, b_sims=200, workers=6,
                          prelude=prelude, contempt=contempt,
+                         qdepth=qdepth, qweight=qweight,
+                         dir_alpha=dir_alpha, dir_eps=dir_eps,
+                         greedy_after=greedy_after,
+                         resign_v=resign_v, resign_streak=resign_streak,
+                         resign_min_ply=resign_min_ply,
                          book_file=book_file)
             seed0 += 100
             gs = parse_pgn(outp)
@@ -464,7 +506,7 @@ def cmd_tournament(d, per_pair, sims, handicap_games, base_port, seed0=9000,
     print(f"tournament G{st['gen']}: elo={table} handicap={handicap}")
 
 
-def cmd_tactics(d, member, sims):
+def cmd_tactics(d, member, sims, qdepth=3, qweight=0.7):
     st = load(d)
     m = next(x for x in st["pop"] if x["name"] == member)
     procs = start_servers([m["pt"]], 9890)
@@ -474,7 +516,8 @@ def cmd_tactics(d, member, sims):
             out = subprocess.run(
                 [TACTICS, m["bin"], epd, f"--sims={sims}",
                  "--server=127.0.0.1:9890", f"--top-k={m['hyper']['top_k']}",
-                 f"--n-min={m['hyper']['n_min']}", f"--c-puct={m['hyper']['c_puct']}"],
+                 f"--n-min={m['hyper']['n_min']}", f"--c-puct={m['hyper']['c_puct']}",
+                 f"--qdepth={qdepth}", f"--qweight={qweight}"],
                 capture_output=True, text=True, check=True).stdout.strip()
             mm = re.search(r"solved=(\d+)/(\d+)", out)
             scores[suite] = [int(mm.group(1)), int(mm.group(2))]
@@ -587,7 +630,61 @@ def cmd_select(d, seed):
           f"copies champ {top['name']} + {mut}; gen -> {st['gen']}")
 
 
-def cmd_retrain(d, member, epochs, puzzles, base_port):
+def assemble_replay(d, member, gen, bal_path, keep):
+    """FIFO cross-gen replay (AZ continuous-training window, laptop-sized).
+
+    Snapshots this gen's game rows (pre-puzzle bal.txt) to DIR/replay/MEMBER/
+    and returns the uniform-training input: current + last `keep`-1 gens
+    concatenated (DataLoader shuffles every epoch, i.e. uniform sampling
+    over the window). keep=1 reproduces the old single-gen behavior.
+    Prunes snapshots older than the window. Puzzle rows are topped up
+    per-retrain onto the mix (never snapshotted, never accumulated).
+    """
+    rdir = os.path.join(d, "replay", member)
+    os.makedirs(rdir, exist_ok=True)
+    snap = os.path.join(rdir, f"g{gen}.txt")
+    shutil.copy(bal_path, snap)
+    tags = []
+    for s in glob.glob(os.path.join(rdir, "g*.txt")):
+        m = re.search(r"g(\d+)\.txt$", s)
+        if m and int(m.group(1)) <= gen:
+            tags.append((int(m.group(1)), s))
+    tags.sort()
+    window = [s for _, s in tags[-max(1, keep):]]
+    for _, s in tags:
+        if s not in window:
+            os.remove(s)
+    if len(window) == 1:
+        print(f"replay {member}: gen {gen} only (no history yet)", flush=True)
+        return window[0]
+    mix = os.path.join(os.path.dirname(bal_path), "replay-mix.txt")
+    with open(mix, "w") as f:
+        for s in window:
+            f.write(open(s).read())
+    n = sum(1 for _ in open(mix))
+    print(f"replay {member}: {len(window)} gens "
+          f"g{[os.path.basename(s) for s in window]} -> {n} rows", flush=True)
+    return mix
+
+
+def sample_cross(fellow_txts, own_n, frac, seed):
+    """Capped deterministic sample of fellow members' rows (Fix 5).
+
+    Value must see more than the current policy's lines (AlphaGo value
+    lesson); policy targets stay MCTS-backed (R5b PI survives the join).
+    G ids ride along untouched, so game-disjoint splits (R10) still hold —
+    and val now probes generalization to fellow policies' lines."""
+    pool = []
+    for t in fellow_txts:
+        with open(t) as fh:
+            pool.extend(l for l in fh if l.strip())
+    rng = random.Random(seed)
+    rng.shuffle(pool)
+    return pool[:int(frac * own_n)]
+
+
+def cmd_retrain(d, member, epochs, puzzles, base_port, replay_gens=3,
+                cross_frac=0.2):
     st = load(d)
     m = next(x for x in st["pop"] if x["name"] == member)
     gdir = os.path.join(d, f"g{st['gen']}")
@@ -595,14 +692,47 @@ def cmd_retrain(d, member, epochs, puzzles, base_port):
     os.makedirs(wdir, exist_ok=True)
     pgns = sorted(glob.glob(os.path.join(gdir, f"{member}-*.pgn")))
     rows = os.path.join(wdir, "rows.txt")
+    own_jsonls = []
     for i, p in enumerate(pgns):
         out = f"{rows}.{i}" if len(pgns) > 1 else rows
-        run([sys.executable, f"{ROOT}/training/pgn_to_rows.py", p, out])
+        cmd = [sys.executable, f"{ROOT}/training/pgn_to_rows.py", p, out]
+        # R5b: attach the visit distribution when the sidecar has it (old
+        # binaries predate `visits` — those rows train hard, see train_nano).
+        jl = p.replace(".pgn", ".jsonl")
+        if os.path.exists(jl):
+            cmd.append(f"--jsonl={jl}")
+            own_jsonls.append(jl)
+        run(cmd)
     if len(pgns) > 1:
         with open(rows, "w") as f:
             for i in range(len(pgns)):
                 f.write(open(f"{rows}.{i}").read())
-    jsonls = sorted(glob.glob(os.path.join(gdir, f"{member}-*.jsonl")))
+    own_n = sum(1 for _ in open(rows))
+    # Fix 5: fellow mains' rows (capped fraction) join BEFORE rescore so
+    # they get identical teacher/PI treatment. Exploiters keep focus
+    # (their book-only lines would swamp mains' distribution).
+    fellow_jsonls = []
+    if m.get("role", "main") == "main" and cross_frac > 0:
+        fellows = sorted(x["name"] for x in st["pop"]
+                         if x["name"] != member and x.get("role", "main") == "main")
+        ftxts = []
+        for fb in fellows:
+            for p in sorted(glob.glob(os.path.join(gdir, f"{fb}-*.pgn"))):
+                out = os.path.join(wdir, f"x-{fb}-{len(ftxts)}.txt")
+                cmd = [sys.executable, f"{ROOT}/training/pgn_to_rows.py", p, out]
+                jl = p.replace(".pgn", ".jsonl")
+                if os.path.exists(jl):
+                    cmd.append(f"--jsonl={jl}")
+                    fellow_jsonls.append(jl)
+                run(cmd)
+                ftxts.append(out)
+        got = sample_cross(ftxts, own_n, cross_frac, 1000 + st["gen"])
+        with open(rows, "a") as f:
+            f.writelines(got)
+        print(f"cross-mix {member}: own={own_n} +fellow={len(got)} "
+              f"(frac={cross_frac} from {fellows})", flush=True)
+    jsonls = sorted(set(own_jsonls + fellow_jsonls
+                        + glob.glob(os.path.join(gdir, f"{member}-*.jsonl"))))
     resc = os.path.join(wdir, "rescored.txt")
     rc = [sys.executable, f"{ROOT}/training/rescore.py", rows] + jsonls + [resc]
     if os.path.exists("/tmp/wac_miss.txt"):
@@ -612,14 +742,19 @@ def cmd_retrain(d, member, epochs, puzzles, base_port):
          f"{wdir}/quiet.txt", "--allow-no-cp", "--workers=2"])
     run([sys.executable, f"{ROOT}/training/balance_policy.py", f"{wdir}/quiet.txt",
          f"{wdir}/bal.txt"])
+    # Cross-gen window (Fix 2): train on current + past gens uniformly, not
+    # one gen from scratch. Puzzles top up the MIX (never snapshotted).
+    mix = assemble_replay(d, member, st["gen"], f"{wdir}/bal.txt", replay_gens)
+    pre = os.path.join(wdir, "pre-aug.txt")
+    shutil.copy(mix, pre)
     if puzzles:  # top up to 10% puzzle mix (R2 G0 easy)
-        nq = sum(1 for _ in open(f"{wdir}/bal.txt"))
+        nq = sum(1 for _ in open(pre))
         pz = [l for l in open(puzzles) if l.strip()]
         need = min(len(pz), int(nq * 0.10 / 0.90))
-        with open(f"{wdir}/bal.txt", "a") as f:
+        with open(pre, "a") as f:
             f.writelines(pz[:need])
         print(f"puzzle top-up: +{need} rows")
-    run([sys.executable, f"{ROOT}/training/aug_policy.py", f"{wdir}/bal.txt", f"{wdir}/aug.txt"])
+    run([sys.executable, f"{ROOT}/training/aug_policy.py", pre, f"{wdir}/aug.txt"])
     run([sys.executable, f"{ROOT}/training/split_games.py", f"{wdir}/aug.txt",
          f"{wdir}/train.txt", f"{wdir}/val.txt", "--val-frac=0.1", "--seed=7"])
     run([sys.executable, f"{ROOT}/training/dataset.py", f"{wdir}/train.txt",
@@ -629,7 +764,7 @@ def cmd_retrain(d, member, epochs, puzzles, base_port):
     run([sys.executable, f"{ROOT}/training/train_nano.py", f"{wdir}/tr",
          f"--epochs={epochs}", "--batch=1024", f"--lr={m['hyper']['lr']}",
          f"--out={wdir}/new", "--workers=0", f"--arch={m.get('arch', 'micro')}",
-         "--ent-coef=0.01",
+         "--ent-coef=0.01", f"--init-from={m['pt']}",
          f"--val-prefix={wdir}/va"])
     run([sys.executable, f"{ROOT}/training/export_nano.py", f"{wdir}/new.pt", m["bin"]])
     shutil.copy(f"{wdir}/new.pt", m["pt"])
@@ -665,15 +800,32 @@ def main():
                     prelude=int(opt("--prelude", "0")),
                     contempt=float(opt("--contempt", "0.2")),
                     book_file=opt("--book-file", ""),
-                    exploiter_book=opt("--exploiter-book", ""))
+                    exploiter_book=opt("--exploiter-book", ""),
+                    qdepth=int(opt("--qdepth", "3")),
+                    qweight=float(opt("--qweight", "0.7")),
+                    dir_alpha=float(opt("--dir-alpha", "0.3")),
+                    dir_eps=float(opt("--dir-eps", "0.25")),
+                    greedy_after=int(opt("--greedy-after", "20")),
+                    resign_v=float(opt("--resign-v", "-0.9")),
+                    resign_streak=int(opt("--resign-streak", "4")),
+                    resign_min_ply=int(opt("--resign-min-ply", "16")))
     elif cmd == "tournament":
         cmd_tournament(d, int(opt("--games-per-pair", "50")), int(opt("--sims", "50")),
                        int(opt("--handicap-games", "10")), int(opt("--ports", "9876")),
                        prelude=int(opt("--prelude", "0")),
                        contempt=float(opt("--contempt", "0.2")),
-                       book_file=opt("--book-file", ""))
+                       book_file=opt("--book-file", ""),
+                       qdepth=int(opt("--qdepth", "3")),
+                       qweight=float(opt("--qweight", "0.7")),
+                       dir_alpha=float(opt("--dir-alpha", "0.0")),
+                       dir_eps=float(opt("--dir-eps", "0.0")),
+                       greedy_after=int(opt("--greedy-after", "0")),
+                       resign_v=float(opt("--resign-v", "-0.9")),
+                       resign_streak=int(opt("--resign-streak", "4")),
+                       resign_min_ply=int(opt("--resign-min-ply", "16")))
     elif cmd == "tactics":
-        cmd_tactics(d, opt("--member"), int(opt("--sims", "50")))
+        cmd_tactics(d, opt("--member"), int(opt("--sims", "50")),
+                    int(opt("--qdepth", "3")), float(opt("--qweight", "0.7")))
     elif cmd == "promote":
         ok = cmd_promote(d, opt("--candidate"))
         sys.exit(0 if ok else 1)
@@ -681,7 +833,9 @@ def main():
         cmd_select(d, int(opt("--seed", "7")))
     elif cmd == "retrain":
         cmd_retrain(d, opt("--member"), int(opt("--epochs", "10")),
-                    opt("--puzzles", ""), int(opt("--ports", "9876")))
+                    opt("--puzzles", ""), int(opt("--ports", "9876")),
+                    replay_gens=int(opt("--replay-gens", "3")),
+                    cross_frac=float(opt("--cross-frac", "0.2")))
     else:
         sys.exit(f"unknown cmd {cmd}: {sorted(CMDS)}")
 

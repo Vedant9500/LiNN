@@ -18,10 +18,22 @@
 //! opposed, colors always alternate. Each net needs its eval server
 //! (one server per weight file; share a GPU, separate ports).
 //! Book = 26 ECO lines played verbatim from move 1 (full PGN, true history).
+//! `--book-file=book.txt` swaps in a bigger pool (ECO\tName\tuci... per
+//! line, see training/make_book.py; every line replay-validated at load).
 //! `--book-frac` plays only that fraction of pairs from the book (R6: 0.3 in
 //! the league; default 1.0 preserves the old gate behavior).
 //! `--book-only=3,12` restricts book pairs to those line indices (R7
 //! exploiters: 3=Sicilian Dragon, 12=Scotch Game — NNUE E-suite lines).
+//! `--prelude=N` (R6a) plays N uniform-random legal moves after the book
+//! (or from startpos when no book). Policy-independent by construction:
+//! when the supervised policy is near-delta (P~0.99, e.g. micro-g2 1.g3),
+//! temp/Dirichlet sampling cannot diversify, so the harness RNG (seeded per
+//! game) supplies unique lines instead — occasionally one-sided, which is
+//! conversion technique practice, not a bug.
+//! `--contempt=X` (R6b) scores search-internal terminal draws as −X for the
+//! side that allowed them (mates unchanged). Net evals and PGN labels stay
+//! calibrated (R4) — only visit shaping moves. Harness-level: identical for
+//! all nets in a generation (R1 fairness).
 //! AZ-style temperature: sample while plies < greedy-after, argmax after.
 //! Games run on a scoped thread pool (--workers); the GPU server batches
 //! across workers. Every move comes from the legal list: PGN legal by
@@ -39,7 +51,6 @@
 
 use cozy_chess::{Color, Move};
 use linn::{net, openings, policy, search, GameOutcome, HistoryBoard};
-use std::collections::BTreeMap;
 use std::sync::mpsc;
 
 struct Spec {
@@ -68,6 +79,56 @@ struct Cfg {
     top_k: usize,
     n_min: usize,
     entropy_thresh: f32,
+    prelude: u32,
+    contempt: f32,
+}
+
+/// One book line: display name + UCI moves from startpos.
+struct BookLine {
+    name: String,
+    moves: Vec<String>,
+}
+
+/// Load `--book-file` (ECO\tName\tu1 u2 ... per line, see
+/// training/make_book.py) with fail-fast validation: every line replays
+/// from startpos and every move must be legal. Panics with line number —
+/// a bad book must kill the run at startup, never mid-datagen.
+fn load_book(path: &str) -> Vec<BookLine> {
+    let text = std::fs::read_to_string(path).expect("read --book-file");
+    let mut lines = Vec::new();
+    for (ln, row) in text.lines().enumerate() {
+        let row = row.trim();
+        if row.is_empty() {
+            continue;
+        }
+        let mut parts = row.split('\t');
+        let eco = parts.next().unwrap_or("?");
+        let name = parts
+            .next()
+            .unwrap_or_else(|| panic!("book {path}:{}: want ECO\\tName\\tuci...", ln + 1));
+        let moves: Vec<String> = parts
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        assert!(!moves.is_empty(), "book {path}:{} ({name}): no moves", ln + 1);
+        let mut b = cozy_chess::Board::default();
+        for u in &moves {
+            let mv = openings::book_move(&b, u);
+            let mut legal = Vec::new();
+            b.generate_moves(|pm| {
+                legal.extend(pm);
+                false
+            });
+            assert!(legal.contains(&mv), "book {path}:{} ({name}): illegal {u}", ln + 1);
+            b.play_unchecked(mv);
+        }
+        lines.push(BookLine { name: format!("{eco} {name}"), moves });
+    }
+    assert!(!lines.is_empty(), "book {path}: no lines");
+    eprintln!("book {path}: {} lines", lines.len());
+    lines
 }
 
 struct Done {
@@ -194,6 +255,7 @@ fn play_one(
     opp: Option<(&net::Nano, &str)>,
     spec: &Spec,
     cfg: &Cfg,
+    book: &[BookLine],
     max_plies: u32,
 ) -> Done {
     let mut h = HistoryBoard::startpos();
@@ -202,16 +264,36 @@ fn play_one(
     // Book moves verbatim (full movetext, true repetition history).
     let opening_name = match spec.opening {
         Some(oi) => {
-            let (name, moves) = openings::OPENINGS[oi % openings::OPENINGS.len()];
-            for u in moves {
+            let line = &book[oi % book.len()];
+            for u in &line.moves {
                 let mv = openings::book_move(h.board(), u);
                 sans.push(cozy_chess::util::display_san_move(h.board(), mv).to_string());
                 h.play(mv);
             }
-            name.to_string()
+            line.name.clone()
         }
         None => "startpos".to_string(),
     };
+    // R6a random prelude: uniform-random legal moves after the book (or
+    // from startpos). Uses the per-game RNG, so every game opens uniquely
+    // even when the policy is a delta function. Searchers are built lazily
+    // below, so no tree state predates the prelude.
+    for _ in 0..cfg.prelude {
+        if !matches!(h.outcome(), GameOutcome::Ongoing) {
+            break;
+        }
+        let mut legal = Vec::with_capacity(32);
+        h.board().generate_moves(|pm| {
+            legal.extend(pm);
+            false
+        });
+        if legal.is_empty() {
+            break;
+        }
+        let mv = legal[rng.below(legal.len())];
+        sans.push(cozy_chess::util::display_san_move(h.board(), mv).to_string());
+        h.play(mv);
+    }
     // One searcher per NET per game (fresh trees bound the arena); each
     // advances along every played move (tree reuse within the game).
     // Constructed lazily only when that net has a search side, so
@@ -229,6 +311,7 @@ fn play_one(
                 top_k: cfg.top_k,
                 n_min: cfg.n_min,
                 entropy_thresh: cfg.entropy_thresh,
+                contempt: cfg.contempt,
             },
         )
     };
@@ -354,11 +437,11 @@ fn play_one(
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: selfplay <net.bin> [games] [out.pgn] [--temp=0.5] [--seed=1] [--sims=50] [--w-sims=N] [--b-sims=N] [--server=..] [--opp-net=opp.bin] [--opp-server=..] [--wmode=..] [--bmode=..] [--workers=8] [--greedy-after=20] [--book=on|off] [--book-frac=1.0] [--book-only=3,12] [--gen=G0-dry] [--log=out.jsonl] [--dir-alpha=0.0] [--dir-eps=0.0] [--c-puct=1.5] [--top-k=16] [--n-min=20] [--entropy-thresh=1.5]");
+        eprintln!("usage: selfplay <net.bin> [games] [out.pgn] [--temp=1.0] [--seed=1] [--sims=50] [--w-sims=N] [--b-sims=N] [--server=..] [--opp-net=opp.bin] [--opp-server=..] [--wmode=..] [--bmode=..] [--workers=8] [--greedy-after=20] [--book=on|off] [--book-frac=1.0] [--book-only=3,12] [--book-file=book.txt] [--prelude=0] [--contempt=0.0] [--gen=G0-dry] [--log=out.jsonl] [--dir-alpha=0.0] [--dir-eps=0.0] [--c-puct=1.5] [--top-k=16] [--n-min=20] [--entropy-thresh=1.5]");
         std::process::exit(2);
     }
     let path = args[1].clone();
-    let mut temp = 0.5f32;
+    let mut temp = 1.0f32;
     let mut seed0 = 1u64;
     let mut sims = 50usize;
     let mut w_sims: Option<usize> = None;
@@ -373,6 +456,7 @@ fn main() {
     let mut book = true;
     let mut book_frac = 1.0f64;
     let mut book_only: Option<Vec<usize>> = None;
+    let mut book_file: Option<String> = None;
     let mut gen = "G0-dry".to_string();
     let mut log_path: Option<String> = None;
     let mut dir_alpha = 0.0f32;
@@ -381,6 +465,8 @@ fn main() {
     let mut top_k = 16usize;
     let mut n_min = 20usize;
     let mut entropy_thresh = 1.5f32;
+    let mut prelude = 0u32;
+    let mut contempt = 0.0f32;
     let mut pos: Vec<String> = Vec::new();
     for a in &args[2..] {
         if let Some(v) = a.strip_prefix("--temp=") {
@@ -413,6 +499,8 @@ fn main() {
             book_frac = v.parse().expect("bad book-frac");
         } else if let Some(v) = a.strip_prefix("--book-only=") {
             book_only = Some(v.split(',').map(|s| s.trim().parse().expect("bad book-only")).collect());
+        } else if let Some(v) = a.strip_prefix("--book-file=") {
+            book_file = Some(v.to_string());
         } else if let Some(v) = a.strip_prefix("--gen=") {
             gen = v.to_string();
         } else if let Some(v) = a.strip_prefix("--log=") {
@@ -429,6 +517,10 @@ fn main() {
             n_min = v.parse().expect("bad n-min");
         } else if let Some(v) = a.strip_prefix("--entropy-thresh=") {
             entropy_thresh = v.parse().expect("bad entropy-thresh");
+        } else if let Some(v) = a.strip_prefix("--prelude=") {
+            prelude = v.parse().expect("bad prelude");
+        } else if let Some(v) = a.strip_prefix("--contempt=") {
+            contempt = v.parse().expect("bad contempt");
         } else {
             pos.push(a.clone());
         }
@@ -475,15 +567,24 @@ fn main() {
     // Sims travel WITH the player: on swap games the budgets swap sides too.
     // Book fraction: only book_frac of pairs use the book (R6 30% in league).
     // --book-only restricts WHICH lines (R7 exploiters force E-suite lines).
+    // Active pool: builtin 26 ECO lines, or --book-file (validated at
+    // load). Indices below always refer to THIS pool.
+    let pool: Vec<BookLine> = match &book_file {
+        Some(p) => load_book(p),
+        None => openings::OPENINGS
+            .iter()
+            .map(|(n, m)| BookLine { name: n.to_string(), moves: m.iter().map(|s| s.to_string()).collect() })
+            .collect(),
+    };
     let book_pool: Vec<usize> = match &book_only {
         Some(idxs) => {
             assert!(!idxs.is_empty(), "--book-only needs at least one index");
             for &i in idxs {
-                assert!(i < openings::OPENINGS.len(), "book index {i} out of range");
+                assert!(i < pool.len(), "book index {i} out of range (pool {})", pool.len());
             }
             idxs.clone()
         }
-        None => (0..openings::OPENINGS.len()).collect(),
+        None => (0..pool.len()).collect(),
     };
     let n_open = if book { book_pool.len() as u64 } else { 0 };
     let frac_n = (book_frac.clamp(0.0, 1.0) * 10.0).round() as u64;
@@ -524,64 +625,70 @@ fn main() {
         top_k,
         n_min,
         entropy_thresh,
+        prelude,
+        contempt,
     };
     let nn = net::Nano::load(&path).expect("load net");
     let opp_nn = opp_net.as_ref().map(|p| net::Nano::load(p).expect("load opp net"));
     let opp_srv = opp_server.unwrap_or_else(|| server.clone());
+    // Stream progress: consume results INSIDE the scope (as games finish)
+    // so long runs print every game instead of going silent for hours.
+    // (2026-09-15: silent 1250-game datagen runs caused needless anxiety.)
     let (tx, rx) = mpsc::channel::<Done>();
     let t0 = std::time::Instant::now();
-    std::thread::scope(|scope| {
-        let chunk = (games.max(1) as usize / workers.max(1) + 1).max(1);
-        for chunk_specs in specs.chunks(chunk) {
-            let tx = tx.clone();
-            let (nn, opp_nn, server, opp_srv, cfg) = (&nn, &opp_nn, server.clone(), opp_srv.clone(), &cfg);
-            scope.spawn(move || {
-                for spec in chunk_specs {
-                    let opp = opp_nn.as_ref().map(|n| (n, opp_srv.as_str()));
-                    let done = play_one(nn, &server, opp, spec, cfg, cfg.max_plies);
-                    tx.send(done).unwrap();
-                }
-            });
-        }
-        drop(tx);
-    });
-    let mut ordered = BTreeMap::new();
-    for done in rx {
-        ordered.insert(done.no, done);
-    }
     let (mut sw, mut sl, mut dr) = (0u64, 0u64, 0u64);
     let (mut w, mut b, mut dd) = (0u64, 0u64, 0u64);
     let (mut tot_sims, mut tot_moves, mut tot_unc, mut tot_early) = (0u64, 0u64, 0u64, 0u64);
     let mut pgn = String::new();
     let mut jsonl = String::new();
-    for (_, done) in &ordered {
-        tot_sims += done.sims_total;
-        tot_moves += done.search_moves;
-        tot_unc += done.uncertain;
-        tot_early += done.early_stops;
-        for line in &done.logs {
-            jsonl.push_str(line);
-            jsonl.push('\n');
+    std::thread::scope(|scope| {
+        let chunk = (games.max(1) as usize / workers.max(1) + 1).max(1);
+        for chunk_specs in specs.chunks(chunk) {
+            let tx = tx.clone();
+            let (nn, opp_nn, server, opp_srv, cfg, pool) = (&nn, &opp_nn, server.clone(), opp_srv.clone(), &cfg, &pool);
+            scope.spawn(move || {
+                for spec in chunk_specs {
+                    let opp = opp_nn.as_ref().map(|n| (n, opp_srv.as_str()));
+                    let done = play_one(nn, &server, opp, spec, cfg, pool, cfg.max_plies);
+                    tx.send(done).unwrap();
+                }
+            });
         }
-        if done.wsearch != done.bsearch {
-            let search_white = done.wsearch;
-            match done.res.as_str() {
-                "1-0" if search_white => sw += 1,
-                "0-1" if !search_white => sw += 1,
-                "1-0" | "0-1" => sl += 1,
-                _ => dr += 1,
+        drop(tx);
+        // Main thread consumes while workers run: live per-game lines.
+        let mut ngames = 0u64;
+        for done in rx {
+            ngames += 1;
+            tot_sims += done.sims_total;
+            tot_moves += done.search_moves;
+            tot_unc += done.uncertain;
+            tot_early += done.early_stops;
+            for line in &done.logs {
+                jsonl.push_str(line);
+                jsonl.push('\n');
             }
-            println!("game {}: {} S{} O{} D{}", done.no, done.res, sw, sl, dr);
-        } else {
-            match done.res.as_str() {
-                "1-0" => w += 1,
-                "0-1" => b += 1,
-                _ => dd += 1,
+            if done.wsearch != done.bsearch {
+                let search_white = done.wsearch;
+                match done.res.as_str() {
+                    "1-0" if search_white => sw += 1,
+                    "0-1" if !search_white => sw += 1,
+                    "1-0" | "0-1" => sl += 1,
+                    _ => dr += 1,
+                }
+                println!("[{ngames}/{games}] game {}: {} S{} O{} D{} ({:?})", done.no, done.res, sw, sl, dr, t0.elapsed());
+            } else {
+                match done.res.as_str() {
+                    "1-0" => w += 1,
+                    "0-1" => b += 1,
+                    _ => dd += 1,
+                }
+                println!("[{ngames}/{games}] game {}: {} W{} B{} D{} ({:?})", done.no, done.res, w, b, dd, t0.elapsed());
             }
-            println!("game {}: {} W{} B{} D{}", done.no, done.res, w, b, dd);
+            use std::io::Write as _IoWrite;
+            let _ = std::io::stdout().flush();
+            pgn.push_str(&done.pgn);
         }
-        pgn.push_str(&done.pgn);
-    }
+    });
     std::fs::write(&outp, &pgn).expect("write pgn");
     std::fs::write(&logp, &jsonl).expect("write jsonl");
     let avg = if tot_moves > 0 { tot_sims as f64 / tot_moves as f64 } else { 0.0 };

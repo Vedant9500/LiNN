@@ -24,12 +24,8 @@ import sys
 import threading
 import queue
 import time
-import socket
-import struct
-import sys
-import threading
-import queue
 
+import numpy as np
 import torch
 
 # Full fp32: TF32 matmuls trade accuracy for speed we don't need at these
@@ -58,7 +54,11 @@ def handle(conn, inbox, args):
         while True:
             (n,) = struct.unpack("<I", recvn(conn, 4))
             raw = recvn(conn, n * PLANES * 4)
-            xs = torch.frombuffer(bytearray(raw), dtype=torch.float32).reshape(n, 104, 8, 8)
+            # Zero-copy: np.frombuffer shares the bytes (read-only is
+            # fine — the H2D copy below is the only copy). The old
+            # torch.frombuffer(bytearray(raw)) copied 26 KB per request.
+            xs = torch.from_numpy(
+                np.frombuffer(raw, dtype=np.float32)).reshape(n, 104, 8, 8)
             rep = queue.Queue(maxsize=1)
             inbox.put((xs, rep, conn))
             out = rep.get()
@@ -76,6 +76,8 @@ def batcher(model, inbox, max_batch, wait_ms, log_every):
     import time
     model.eval()
     forwards = 0
+    batches = 0
+    batch_pos = 0
     t0 = time.time()
     while True:
         xs0, rep0, conn0 = inbox.get()
@@ -90,7 +92,8 @@ def batcher(model, inbox, max_batch, wait_ms, log_every):
             except queue.Empty:
                 break
         with torch.no_grad():
-            x = torch.cat([b[0] for b in batch], dim=0).to("cuda")
+            x = torch.cat([b[0] for b in batch], dim=0).to(
+                "cuda", non_blocking=True)
             outs = model(x)
             if len(outs) == 6:
                 F_, T_, P_, W_, V_, _ = outs
@@ -103,9 +106,11 @@ def batcher(model, inbox, max_batch, wait_ms, log_every):
             off += xs.shape[0]
         # R1 forwards accounting (deducts rescore too: same counter).
         forwards += total
+        batches += 1
+        batch_pos += total
         if forwards // log_every != (forwards - total) // log_every:
             dt = time.time() - t0
-            print(f"eval_server forwards={forwards} ({forwards/max(dt,1e-3):.0f}/s, batch<={max_batch})",
+            print(f"eval_server forwards={forwards} ({forwards/max(dt,1e-3):.0f}/s, batch<={max_batch}, avg_batch={batch_pos/max(1,batches):.1f})",
                   flush=True)
 
 

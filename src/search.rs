@@ -39,8 +39,12 @@ impl Evaluator for ScalarEval<'_> {
 /// GPU eval-server client (training/eval_server.py). Batching happens
 /// server-side across concurrent workers; sequential callers just work
 /// (each `evaluate` is one request). Fails loudly on IO errors.
+/// Request/response scratch buffers are reused across calls (a 26 KB
+/// request would otherwise churn the allocator ~2500x per game).
 pub struct ServerEval {
     stream: std::net::TcpStream,
+    req: Vec<u8>,
+    raw: Vec<u8>,
 }
 
 impl ServerEval {
@@ -53,26 +57,29 @@ impl ServerEval {
         stream
             .set_write_timeout(Some(std::time::Duration::from_secs(60)))
             .map_err(|e| e.to_string())?;
-        Ok(Self { stream })
+        // Small tail segments must not wait for Nagle ACKs (loopback).
+        let _ = stream.set_nodelay(true);
+        Ok(Self { stream, req: Vec::new(), raw: Vec::new() })
     }
 }
 
 impl Evaluator for ServerEval {
     fn evaluate(&mut self, batch: &[Vec<f32>]) -> Vec<net::NanoOutput> {
         use std::io::{Read, Write};
-        let mut req = Vec::with_capacity(4 + batch.len() * net::PLANES * 64 * 4);
-        req.extend_from_slice(&(batch.len() as u32).to_le_bytes());
+        self.req.clear();
+        self.req.reserve(4 + batch.len() * net::PLANES * 64 * 4);
+        self.req.extend_from_slice(&(batch.len() as u32).to_le_bytes());
         for p in batch {
             assert_eq!(p.len(), net::PLANES * 64);
             for &v in p {
-                req.extend_from_slice(&v.to_le_bytes());
+                self.req.extend_from_slice(&v.to_le_bytes());
             }
         }
-        self.stream.write_all(&req).expect("eval server write");
-        let mut raw = vec![0u8; batch.len() * 137 * 4];
-        self.stream.read_exact(&mut raw).expect("eval server read");
+        self.stream.write_all(&self.req).expect("eval server write");
+        self.raw.resize(batch.len() * 137 * 4, 0);
+        self.stream.read_exact(&mut self.raw).expect("eval server read");
         let mut fs = vec![0f32; batch.len() * 137];
-        for (i, w) in raw.chunks_exact(4).enumerate() {
+        for (i, w) in self.raw.chunks_exact(4).enumerate() {
             fs[i] = f32::from_le_bytes(w.try_into().unwrap());
         }
         fs.chunks_exact(137)
@@ -109,11 +116,17 @@ pub struct SearchOptions {
     /// R3 stop gate: policy entropy must be below this AND top1 >= 70%
     /// AND |Q_root − V_root| < 0.1. Evolvable, G0 default 1.5.
     pub entropy_thresh: f32,
+    /// R6b contempt: draws score −contempt (side-to-move-relative) in
+    /// search backups. The net's evals and stored values stay calibrated
+    /// (R4) — only the backup seed moves, steering visits toward decisive
+    /// lines. Harness-level (identical for all nets in a generation, R1).
+    /// G1 default 0.2. `0.0` disables (all unit tests use this).
+    pub contempt: f32,
 }
 
 impl Default for SearchOptions {
     fn default() -> Self {
-        Self { sims: 100, c_puct: 1.5, dirichlet_alpha: 0.3, dirichlet_eps: 0.25, seed: 1, top_k: 16, n_min: 20, entropy_thresh: 1.5 }
+        Self { sims: 100, c_puct: 1.5, dirichlet_alpha: 0.3, dirichlet_eps: 0.25, seed: 1, top_k: 16, n_min: 20, entropy_thresh: 1.5, contempt: 0.0 }
     }
 }
 
@@ -284,16 +297,16 @@ impl<E: Evaluator> Searcher<E> {
         let value = wdl_value(&out.wdl);
         // R3 policy narrowing (quiet-only): keep all tactical moves plus the
         // top-k quiet moves by prior. k==0 disables narrowing (tests, ablations).
+        // Tactical flags are computed ONCE per move: is_tactical clones the
+        // board, and the old code evaluated it 3x per move on this path.
         let keep: Vec<bool> = if self.opts.top_k > 0 && legal.len() > self.opts.top_k {
-            let mut quiet_idx: Vec<usize> = (0..legal.len())
-                .filter(|&i| !is_tactical(&board, legal[i]))
-                .collect();
+            let tact: Vec<bool> = legal.iter().map(|&m| is_tactical(&board, m)).collect();
+            let mut quiet_idx: Vec<usize> =
+                (0..legal.len()).filter(|&i| !tact[i]).collect();
             quiet_idx.sort_by(|&a, &b| priors[b].partial_cmp(&priors[a]).unwrap());
             let keep_quiet: std::collections::HashSet<usize> =
                 quiet_idx.into_iter().take(self.opts.top_k).collect();
-            (0..legal.len())
-                .map(|i| !is_tactical(&board, legal[i]) && keep_quiet.contains(&i) || is_tactical(&board, legal[i]))
-                .collect()
+            (0..legal.len()).map(|i| tact[i] || keep_quiet.contains(&i)).collect()
         } else {
             vec![true; legal.len()]
         };
@@ -318,6 +331,7 @@ impl<E: Evaluator> Searcher<E> {
     /// PUCT descent from the current root; expands the first
     /// unvisited-or-terminal child found and backs the value up.
     fn sim(&mut self) {
+        let contempt = self.opts.contempt;
         let root = self.root;
         // Root expansion seeds priors (dirichlet mixed in by run()).
         if self.arena[root].children.is_empty() {
@@ -336,13 +350,14 @@ impl<E: Evaluator> Searcher<E> {
         let leaf_value: f32;
         loop {
             let node = &self.arena[idx];
-            // PUCT pick.
-            let total = node.visits as f32;
+            // PUCT pick (sqrt + c_puct hoisted out of the child loop).
+            let total_sqrt = (node.visits as f32).sqrt();
+            let c_puct = self.opts.c_puct;
             let mut best = 0usize;
             let mut best_score = f32::NEG_INFINITY;
             for (i, c) in node.children.iter().enumerate() {
                 let q = if c.visits > 0 { -c.value / c.visits as f32 } else { 0.0 };
-                let u = self.opts.c_puct * c.prior * total.sqrt() / (1.0 + c.visits as f32);
+                let u = c_puct * c.prior * total_sqrt / (1.0 + c.visits as f32);
                 let s = q + u;
                 if s > best_score {
                     best_score = s;
@@ -356,7 +371,9 @@ impl<E: Evaluator> Searcher<E> {
                 let child = &mut self.arena[idx].children[best];
                 child.visits += 1;
                 child.value += v;
-                leaf_value = -v; // flip to parent perspective for backup
+                // Contempt: draws back up −contempt to the parent (the
+                // side that allowed the draw); mates (±1) unchanged.
+                leaf_value = if v == 0.0 { -contempt } else { -v }; // flip to parent perspective for backup
                 break;
             }
             let h: u64;
@@ -399,6 +416,10 @@ impl<E: Evaluator> Searcher<E> {
             if visited.contains(&ni) {
                 // Repetition cycle: score the repeat as a draw (0 reads the
                 // same from either side, so no perspective flip math).
+                // NOTE: contempt is deliberately NOT applied here — the
+                // backup skips cycle edges (flip-only), so a −c seed would
+                // alternate sign by depth parity (pure noise). Terminal
+                // draws above carry the contempt signal instead.
                 let child = &mut self.arena[idx].children[best];
                 child.visits += 1;
                 path.push((idx, best));
@@ -650,7 +671,7 @@ mod tests {
 
     fn opts(sims: usize) -> SearchOptions {
         // Legacy mechanics tests run full-width fixed-sims (no R3 narrowing).
-        SearchOptions { sims, c_puct: 1.5, dirichlet_alpha: 0.0, dirichlet_eps: 0.0, seed: 42, top_k: 0, n_min: 0, entropy_thresh: 1.5 }
+        SearchOptions { sims, c_puct: 1.5, dirichlet_alpha: 0.0, dirichlet_eps: 0.0, seed: 42, top_k: 0, n_min: 0, entropy_thresh: 1.5, contempt: 0.0 }
     }
 
     #[test]

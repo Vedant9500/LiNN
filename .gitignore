@@ -2,6 +2,7 @@
 training/*.tsv
 training/*.txt
 !training/requirements.txt
+!training/book_*.txt
 training/*.data
 training/*.binpack
 training/*.pgn

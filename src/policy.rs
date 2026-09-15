@@ -9,7 +9,18 @@ pub struct XorShift64(pub u64);
 
 impl XorShift64 {
     pub fn new(seed: u64) -> Self {
-        Self(seed.max(0x9E3779B97F4A7C15))
+        // SplitMix64 finalizer: diffuses small sequential seeds (game
+        // indices) across the full u64 range. The old `seed.max(CONST)`
+        // clamp collapsed EVERY game seed (all < CONST) to one constant —
+        // identical sampling + Dirichlet streams in all 872 startpos games
+        // (G1 dupe lesson). Same seed still gives the same stream (R10).
+        let mut x = seed.wrapping_add(0x9E3779B97F4A7C15);
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xBF58476D1CE4E5B9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94D049BB133111EB);
+        x ^= x >> 31;
+        Self(x.max(1))
     }
     pub fn next_u64(&mut self) -> u64 {
         let mut x = self.0;

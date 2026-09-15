@@ -136,9 +136,34 @@ caps the ceiling. Rescore the uncertain 5–10%:
 
 ## R6 — Diversity: no single-line collapse
 
-- Every generation: 30% games from the 26-line ECO book (`src/openings.rs`,
-  switched colors), Dirichlet(0.3) at root in datagen, temp 1.0 → 0.2 anneal
-  over first 20 plies (`--greedy-after=20`).
+- Every generation: 30% games from the ECO book, switched colors,
+  Dirichlet(0.3) at root in datagen, temp 1.0 → 0.2 anneal over first 20
+  plies (`--greedy-after=20`). G1+: the book is `training/book_lichess.txt`
+  (3153 lichess master-game lines, 4–16 plies, UCI, replay-validated at
+  load via `--book-file`; built by `training/make_book.py` from
+  lichess-org/chess-openings a–e.tsv — same family as the Kaggle
+  all-chess-openings mirror). Pairs share a line (variance reduction);
+  3153 lines ≫ 625 pairs so every pair opens uniquely. Exploiters use
+  `training/book_dragon_scotch.txt` (101 Dragon/Scotch lines, R7 focus
+  with variety). Builtin 26-line `src/openings.rs` stays the default
+  (gates/tests) and the fallback when no `--book-file` is given.
+- **R6a random prelude (G1 lesson):** `--prelude=6` uniform-random legal
+  plies after the book (or from startpos). Policy-independent variety:
+  when the supervised policy is near-delta (micro-g2 P(1.g3)=0.988),
+  temp/Dirichlet sampling cannot diversify, so the harness RNG supplies
+  unique lines (seeded per game; occasionally one-sided = conversion
+  practice). `report_variety` in `league.py` prints unique-prefix counts
+  per datagen file — near-duplicate output fails the generation.
+- **R6b contempt (G1 lesson):** `--contempt=0.2` scores search-internal
+  terminal draws −0.2 for the side that allowed them (mates unchanged).
+  Net evals, JSONL values, and PGN labels stay calibrated (R4) — only
+  visit shaping moves. Harness-level, identical for all nets (R1 fair).
+  There is no reward scalar anywhere (WDL is a classifier, not REINFORCE;
+  draw-aversion lives in search, never in value targets).
+- **RNG rule (G1 lesson):** per-game RNG streams MUST differ.
+  `XorShift64::new` diffuses seeds (SplitMix64); raw `seed.max(CONST)`
+  clamping collapsed all 872 startpos games to one line. Same seed →
+  same stream (R10 reproducibility kept).
 - Novelty bonus in selection: beats-archive + unseen-ECO counts
   (behavior char = ECO, avg length, mobility).
 

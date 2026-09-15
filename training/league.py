@@ -11,6 +11,7 @@ State: DIR/league.json (pop, archive-15, results matrix, tournaments,
 tactics, champ, budget). Bulk (PGNs, rows, encodes, checkpoints) under DIR/.
 
   league.py init DIR --pt A.pt --names m1 --arch micro --baseline-avg 48.59
+                   [--roles main,main,exploiter] [--c-pucts 1.5,2.0,2.0]
   league.py datagen DIR --games 2000 --sims 50 --ports 9876
   league.py tournament DIR --games-per-pair 50 --sims 50 --handicap-games 10 --ports 9876
   league.py tactics DIR --member NAME --sims 50
@@ -58,8 +59,25 @@ def save(d, st):
 # ---------- servers (one eval_server per distinct .pt, shared GPU) ----------
 
 def start_servers(pts, base_port):
+    import hashlib
+
+    def digest(p):
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for blk in iter(lambda: f.read(1 << 20), b""):
+                h.update(blk)
+        return h.hexdigest()
+
+    # One server per identical weight file (gen-0 clones share one):
+    # bigger batches, less Python overhead per forward. Keyed by content
+    # hash, so diverged nets always get their own server. EVAL_PORTS maps
+    # every pt path (callers are unchanged).
+    groups = {}
+    for pt in dict.fromkeys(pts):
+        groups.setdefault(digest(pt), []).append(pt)
     procs = {}
-    for i, pt in enumerate(dict.fromkeys(pts)):
+    for i, (h, members) in enumerate(groups.items()):
+        pt = members[0]
         port = base_port + i
         log = f"/tmp/league-srv-{port}.log"
         p = subprocess.Popen(
@@ -67,7 +85,8 @@ def start_servers(pts, base_port):
              f"--port={port}", "--arch=micro", "--log-every=200000"],
             stdout=open(log, "w"), stderr=subprocess.STDOUT)
         procs[pt] = (port, p)
-        EVAL_PORTS[pt] = port
+        for q in members:
+            EVAL_PORTS[q] = port
     for pt, (port, _) in procs.items():
         for _ in range(60):
             try:
@@ -187,10 +206,14 @@ def pfsp_pick(st, main_name, rng):
 
 # ---------- commands ----------
 
-def cmd_init(d, pts, names, arch, baseline_avg):
+def cmd_init(d, pts, names, arch, baseline_avg, roles=None, cpus=None):
     os.makedirs(os.path.join(d, "nets"), exist_ok=True)
+    roles = roles or ["main"] * len(names)
+    cpus = cpus or [1.5] * len(names)
+    assert len(roles) == len(names) == len(cpus), "pt/names/roles/c-pucts must align"
+    assert all(r in ("main", "exploiter") for r in roles), roles
     pop = []
-    for pt, name in zip(pts, names):
+    for pt, name, role, cp in zip(pts, names, roles, cpus):
         pt = os.path.expanduser(pt)
         dst_pt = os.path.join(d, "nets", f"{name}.pt")
         dst_bin = os.path.join(d, "nets", f"{name}.bin")
@@ -202,9 +225,9 @@ def cmd_init(d, pts, names, arch, baseline_avg):
         open(os.path.join(d, "nets", f"{name}.provenance.txt"), "w").write(
             f"net={name}\nparent=supervised-base\nsha256={h}\ngen=0\n")
         pop.append({"name": name, "pt": dst_pt, "bin": dst_bin, "arch": arch,
-                    "hyper": {"c_puct": 1.5, "temp": 0.5, "lr": 3e-3,
+                    "hyper": {"c_puct": cp, "temp": 1.0, "lr": 3e-3,
                               "top_k": 16, "n_min": 20},
-                    "role": "main", "elo": 0.0, "ms_move": 0.0,
+                    "role": role, "elo": 0.0, "ms_move": 0.0,
                     "avg_sims": 0.0, "games": 0})
     st = {"gen": 0, "sims_max": 50, "pop": pop, "archive": [], "results": {},
           "tournaments": [], "tactics": {},
@@ -218,21 +241,31 @@ def cmd_init(d, pts, names, arch, baseline_avg):
 
 
 def selfplay_cmd(bin_path, games, outp, sims, server, hyper, book_frac, seed, gen,
-                 opp=None, w_sims=None, b_sims=None, book_only=None, workers=6):
+                 opp=None, w_sims=None, b_sims=None, book_only=None, workers=8,
+                 prelude=0, contempt=0.0, book_file=""):
     cmd = [SELFPLAY, bin_path, str(games), outp, f"--sims={sims}",
            f"--server={server}", f"--workers={workers}",
            "--greedy-after=20", f"--book-frac={book_frac}",
            f"--c-puct={hyper['c_puct']}", f"--temp={hyper['temp']}",
            f"--top-k={hyper['top_k']}", f"--n-min={hyper['n_min']}",
            "--dir-alpha=0.3", "--dir-eps=0.25",
+           f"--prelude={prelude}", f"--contempt={contempt}",
            f"--seed={seed}", f"--gen={gen}", f"--log={outp.replace('.pgn', '.jsonl')}"]
+    if book_file:
+        cmd += [f"--book-file={book_file}"]
     if opp:
         cmd += [f"--opp-net={opp[0]}", f"--opp-server={opp[1]}"]
     if w_sims is not None:
         cmd += [f"--w-sims={w_sims}", f"--b-sims={b_sims}"]
     if book_only:
         cmd += [f"--book-only={book_only}"]
-    run(cmd)
+    print("+ " + " ".join(cmd), flush=True)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+    rc = proc.wait()
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd)
 
 
 def record_results(st, games):
@@ -283,7 +316,31 @@ def eff_from_dir(pgn_path, jsonl_path, members):
     return acc
 
 
-def cmd_datagen(d, games, sims, book_frac, base_port, seed0=5000):
+def report_variety(pgn_path, label):
+    """R6a guard: unique opening prefixes vs game count.
+
+    A peaked policy collapses all games onto one line (G1 lesson:
+    872/872 identical startpos games). Prelude must keep this near 1.0
+    per non-book opening; book games are identical per line by design.
+    """
+    games = parse_pgn(pgn_path)
+    txt = open(pgn_path).read().split("[Event ")
+    seen, n = set(), 0
+    for chunk in txt:
+        if "1. " not in chunk:
+            continue
+        body = chunk.split("\n\n", 1)[-1].replace("\n", " ")
+        toks = re.findall(r"\d+\.\s*(\S+)\s*(\S+)?", body)
+        mv = tuple(t for pair in toks[:8] for t in pair if t)
+        seen.add(mv)
+        n += 1
+    u = len(seen)
+    print(f"variety {label}: {u} unique 8-ply prefixes / {n} games", flush=True)
+    return u, n
+
+
+def cmd_datagen(d, games, sims, book_frac, base_port, seed0=5000,
+                prelude=0, contempt=0.2, book_file="", exploiter_book=""):
     st = load(d)
     gdir = os.path.join(d, f"g{st['gen']}")
     os.makedirs(gdir, exist_ok=True)
@@ -298,15 +355,24 @@ def cmd_datagen(d, games, sims, book_frac, base_port, seed0=5000):
                 main = next(x for x in st["pop"] if x["name"] == st["champ"])
                 osrv = f"127.0.0.1:{EVAL_PORTS[main['pt']]}"
                 outp = os.path.join(gdir, f"{m['name']}-vs-main.pgn")
+                # Exploiter focus: subset book file when given, else legacy
+                # builtin dragon(3)/Scotch(12) pair (R7 E-suite lines).
+                eb = exploiter_book or book_file
                 selfplay_cmd(m["bin"], games, outp, sims, srv, m["hyper"], 1.0,
                              seed0, f"G{st['gen']}", opp=(main["bin"], osrv),
-                             book_only="3,12")
+                             book_only=None if eb else "3,12",
+                             prelude=prelude, contempt=contempt,
+                             book_file=eb)
                 record_results(st, parse_pgn(outp))
+                report_variety(outp, f"{m['name']}-vs-main")
             else:
                 nself = int(games * 0.8) if st["archive"] else games
                 outp = os.path.join(gdir, f"{m['name']}-self.pgn")
                 selfplay_cmd(m["bin"], nself, outp, sims, srv, m["hyper"],
-                             book_frac, seed0, f"G{st['gen']}")
+                             book_frac, seed0, f"G{st['gen']}",
+                             prelude=prelude, contempt=contempt,
+                             book_file=book_file)
+                report_variety(outp, f"{m['name']}-self")
                 if st["archive"]:
                     no = pfsp_pick(st, m["name"], rng)
                     a = next(x for x in st["archive"] if x["name"] == no["name"])
@@ -314,7 +380,9 @@ def cmd_datagen(d, games, sims, book_frac, base_port, seed0=5000):
                     outp2 = os.path.join(gdir, f"{m['name']}-vs-{a['name']}.pgn")
                     selfplay_cmd(m["bin"], games - nself, outp2, sims, srv,
                                  m["hyper"], book_frac, seed0 + 999, f"G{st['gen']}",
-                                 opp=(a["bin"], asrv))
+                                 opp=(a["bin"], asrv),
+                                 prelude=prelude, contempt=contempt,
+                                 book_file=book_file)
                     record_results(st, parse_pgn(outp2))
             seed0 += 100
     finally:
@@ -323,7 +391,8 @@ def cmd_datagen(d, games, sims, book_frac, base_port, seed0=5000):
     print(f"datagen G{st['gen']} done: {games} games/member")
 
 
-def cmd_tournament(d, per_pair, sims, handicap_games, base_port, seed0=9000):
+def cmd_tournament(d, per_pair, sims, handicap_games, base_port, seed0=9000,
+                   prelude=0, contempt=0.2, book_file=""):
     st = load(d)
     gdir = os.path.join(d, f"g{st['gen']}")
     os.makedirs(gdir, exist_ok=True)
@@ -343,9 +412,11 @@ def cmd_tournament(d, per_pair, sims, handicap_games, base_port, seed0=9000):
                              f"127.0.0.1:{EVAL_PORTS[a['pt']]}", a["hyper"],
                              1.0, seed0, f"G{st['gen']}T",
                              opp=(b["bin"], f"127.0.0.1:{EVAL_PORTS[b['pt']]}"),
-                             workers=4)
+                             workers=6, prelude=prelude, contempt=contempt,
+                             book_file=book_file)
                 seed0 += 100
                 record_results(st, parse_pgn(outp))
+                report_variety(outp, f"{a['name']}-vs-{b['name']}")
         # R9.3 handicap: each non-champ @sims vs champ @200.
         handicap = {}
         for m in st["pop"]:
@@ -357,7 +428,9 @@ def cmd_tournament(d, per_pair, sims, handicap_games, base_port, seed0=9000):
                          f"127.0.0.1:{EVAL_PORTS[m['pt']]}", m["hyper"],
                          1.0, seed0, f"G{st['gen']}H",
                          opp=(c["bin"], f"127.0.0.1:{EVAL_PORTS[c['pt']]}"),
-                         w_sims=sims, b_sims=200, workers=4)
+                         w_sims=sims, b_sims=200, workers=6,
+                         prelude=prelude, contempt=contempt,
+                         book_file=book_file)
             seed0 += 100
             gs = parse_pgn(outp)
             wins = sum(1.0 if (base_name(g[0]) == m["name"] and g[2] == 1.0) or
@@ -556,6 +629,7 @@ def cmd_retrain(d, member, epochs, puzzles, base_port):
     run([sys.executable, f"{ROOT}/training/train_nano.py", f"{wdir}/tr",
          f"--epochs={epochs}", "--batch=1024", f"--lr={m['hyper']['lr']}",
          f"--out={wdir}/new", "--workers=0", f"--arch={m.get('arch', 'micro')}",
+         "--ent-coef=0.01",
          f"--val-prefix={wdir}/va"])
     run([sys.executable, f"{ROOT}/training/export_nano.py", f"{wdir}/new.pt", m["bin"]])
     shutil.copy(f"{wdir}/new.pt", m["pt"])
@@ -581,13 +655,23 @@ def main():
         pts = opt("--pt").split(",")
         names = opt("--names").split(",")
         assert len(pts) == len(names) and len(pts) >= 2, "need >=2 nets"
-        cmd_init(d, pts, names, opt("--arch", "micro"), float(opt("--baseline-avg", "48.59")))
+        roles = opt("--roles", ",".join(["main"] * len(names))).split(",")
+        cpus = [float(x) for x in opt("--c-pucts", ",".join(["1.5"] * len(names))).split(",")]
+        cmd_init(d, pts, names, opt("--arch", "micro"), float(opt("--baseline-avg", "48.59")),
+                 roles, cpus)
     elif cmd == "datagen":
         cmd_datagen(d, int(opt("--games", "2000")), int(opt("--sims", "50")),
-                    float(opt("--book-frac", "0.3")), int(opt("--ports", "9876")))
+                    float(opt("--book-frac", "0.3")), int(opt("--ports", "9876")),
+                    prelude=int(opt("--prelude", "0")),
+                    contempt=float(opt("--contempt", "0.2")),
+                    book_file=opt("--book-file", ""),
+                    exploiter_book=opt("--exploiter-book", ""))
     elif cmd == "tournament":
         cmd_tournament(d, int(opt("--games-per-pair", "50")), int(opt("--sims", "50")),
-                       int(opt("--handicap-games", "10")), int(opt("--ports", "9876")))
+                       int(opt("--handicap-games", "10")), int(opt("--ports", "9876")),
+                       prelude=int(opt("--prelude", "0")),
+                       contempt=float(opt("--contempt", "0.2")),
+                       book_file=opt("--book-file", ""))
     elif cmd == "tactics":
         cmd_tactics(d, opt("--member"), int(opt("--sims", "50")))
     elif cmd == "promote":

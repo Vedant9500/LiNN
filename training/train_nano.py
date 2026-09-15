@@ -64,7 +64,8 @@ class MM(Dataset):
 
 def args():
     a = {"epochs": 10, "batch": 1024, "lr": 3e-3, "out": "nets/nano-proof",
-         "workers": 2, "arch": "nano", "save_every": 0, "val_prefix": ""}
+         "workers": 2, "arch": "nano", "save_every": 0, "val_prefix": "",
+         "ent_coef": 0.0}
     for t in sys.argv[2:]:
         if t.startswith("--"):
             k, v = t[2:].split("=")
@@ -105,7 +106,7 @@ def main():
     for ep in range(a["epochs"]):
         m.train()
         t0 = time.time()
-        tot = pol = wdl = dsl = mtl = 0.0
+        tot = pol = wdl = dsl = mtl = enm = 0.0
         nb = 0
         for x, f, t, p, w, r, c, hcp, ml, ww in tl:
             # Host batches arrive uint8 (see MM); upcast on-GPU after the
@@ -128,6 +129,16 @@ def main():
             ld = F.mse_loss(V_, tgt, reduction="none") * hcp.float()
             denom = hcp.float().sum().clamp_min(1.0)
             loss = lp.mean() + 0.5 * (lw * ww).sum() / wden + 0.15 * (ld.sum() / denom)
+            # Anti-collapse (G1 lesson: micro-g2 policy went near-delta,
+            # P(1.g3)=0.988, killing all opening variety): entropy bonus
+            # over the from/to heads keeps the policy spread. 0 = off.
+            ec = float(a.get("ent_coef", 0.0) or 0.0)
+            if ec > 0.0:
+                ent = (-(F_.softmax(1) * F_.log_softmax(1)).sum(1)
+                       - (T_.softmax(1) * T_.log_softmax(1)).sum(1))
+                loss = loss - ec * ent.mean()
+            else:
+                ent = torch.zeros((), device=dev)
             if mat is not None:
                 lm = F.mse_loss(mat, ml / 39.0, reduction="none")
                 loss = loss + 0.10 * lm.mean()
@@ -139,6 +150,7 @@ def main():
             opt.step()
             sched.step()
             tot += loss.item(); pol += lp.mean().item()
+            enm += ent.mean().item()
             wdl += ((lw * ww).sum() / wden).item(); dsl += (ld.sum() / denom).item()
             mtl += lm.mean().item()
             nb += 1
@@ -178,7 +190,7 @@ def main():
         sgnm = sgn / max(1, ncp) * 100
         waccm = wacc / max(1, nww) * 100
         matm = f" matMAE~{matmae/nv*39:.2f}" if ds.has_M and a["arch"] == "micro" else ""
-        print(f"ep{ep+1}/{a['epochs']} loss={tot/nb:.4f} (pol={pol/nb:.3f} wdl={wdl/nb:.3f} dst={dsl/nb:.4f} mat={mtl/nb:.4f}) "
+        print(f"ep{ep+1}/{a['epochs']} loss={tot/nb:.4f} (pol={pol/nb:.3f} wdl={wdl/nb:.3f} dst={dsl/nb:.4f} mat={mtl/nb:.4f} ent={enm/nb:.2f}) "
               f"val: top1={acc/nv*100:.1f}% wdl={waccm:.1f}% cpmAE~{cpm:.0f} sign={sgnm:.1f}%{matm} "
               f"{dt:.0f}s lr={sched.get_last_lr()[0]:.2e}", flush=True)
         se = int(a["save_every"])

@@ -68,8 +68,12 @@
       + per-move ms. Smoked on /tmp/league0 (2×micro-g2): 4-game H2H +
       handicap plumbing correct, Elo exact (±95.4 for 2W2D), gates correctly
       FAIL a degenerate candidate, select copies champ + mutates hyperparams
-      only, provenance records parent+mutation). NOTE: WAC@5=264/300 > WAC@50=233/300 — priors
-      sharp, search adds noise at this level; gates compare AT SAME sims.
+      only, provenance records parent+mutation).
+      NOTE: WAC@5=264/300 > WAC@50=233/300 — priors sharp, search adds noise
+      at this level; gates compare AT SAME sims.
+    - [x] G1 pop locked (A): m1/m2/m3 mains (c_puct 1.5/2.0/2.5) + e1
+      exploiter (dragon/Scotch, vs main), all micro-g2 weights, champ=m1,
+      state in `~/lily-data/linn/league-g1/`. 5k-game shakedown datagen next.
 - [ ] **Phase 4 — Ship.** int8 quant, <10 ms CPU @200 sims, <15 MB,
   single static binary, CPU-only gates green.
 

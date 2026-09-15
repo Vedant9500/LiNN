@@ -114,6 +114,7 @@ fn main() {
             top_k,
             n_min,
             entropy_thresh: 1.5,
+            contempt: 0.0,
         },
     );
     let (mut solved, mut sims_total, mut early) = (0usize, 0u64, 0u64);

@@ -128,6 +128,11 @@ def main():
     opt = torch.optim.AdamW(m.parameters(), lr=a["lr"], weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, len(tl) * a["epochs"])
     print(f"train {len(tr)} val {n_val} dev={dev} params={sum(p.numel() for p in m.parameters())}", flush=True)
+    # Ship best-val, not last: val top1 peaked ep1 then slid 40.5->35.7% on
+    # m1-G2 while train kept improving (overfit to train lines). The final
+    # artifact is the best-val epoch; the last epoch is kept as -last.pt
+    # for provenance. Val top1 is argmax-based; H2H+tactics still gate.
+    best_acc, best_ep, best_sd = -1.0, 0, None
     for ep in range(a["epochs"]):
         m.train()
         t0 = time.time()
@@ -234,15 +239,25 @@ def main():
         sgnm = sgn / max(1, ncp) * 100
         waccm = wacc / max(1, nww) * 100
         matm = f" matMAE~{matmae/nv*39:.2f}" if ds.has_M and a["arch"] == "micro" else ""
+        cur_acc = acc / max(1, nv) * 100
+        if cur_acc > best_acc:
+            best_acc = cur_acc
+            best_ep = ep + 1
+            best_sd = {k: v.cpu().clone() for k, v in m.state_dict().items()}
         print(f"ep{ep+1}/{a['epochs']} loss={tot/nb:.4f} (pol={pol/nb:.3f} wdl={wdl/nb:.3f} dst={dsl/nb:.4f} mat={mtl/nb:.4f} ent={enm/nb:.2f} soft={pim/nb:.3f} hard={phm/nb:.3f} pfrac={pfrac/nb:.2f}) "
               f"val: top1={acc/nv*100:.1f}% wdl={waccm:.1f}% cpmAE~{cpm:.0f} sign={sgnm:.1f}%{matm} "
-              f"{dt:.0f}s lr={sched.get_last_lr()[0]:.2e}", flush=True)
+              f"{dt:.0f}s lr={sched.get_last_lr()[0]:.2e}"
+              + (" BEST" if best_ep == ep + 1 else ""), flush=True)
         se = int(a["save_every"])
         if se > 0 and (ep + 1) % se == 0:
             torch.save(m.state_dict(), a["out"] + f"-ep{ep+1}.pt")
             print(f"checkpoint {a['out']}-ep{ep+1}.pt", flush=True)
+    last_sd = {k: v.cpu().clone() for k, v in m.state_dict().items()}
+    if best_sd is not None:
+        m.load_state_dict(best_sd)
     torch.save(m.state_dict(), a["out"] + ".pt")
-    print(f"saved {a['out']}.pt", flush=True)
+    print(f"saved {a['out']}.pt (best-val ep{best_ep} top1={best_acc:.1f}%)", flush=True)
+    torch.save(last_sd, a["out"] + "-last.pt")
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ tactics, champ, budget). Bulk (PGNs, rows, encodes, checkpoints) under DIR/.
   league.py tactics DIR --member NAME --sims 50
   league.py promote DIR --candidate NAME
   league.py select DIR --seed 7
-  league.py retrain DIR --member NAME --epochs 10 --puzzles PUZ.txt --ports 9876 [--replay-gens 3]
+  league.py retrain DIR --member NAME --epochs 10 --puzzles PUZ.txt --ports 9876 [--replay-gens 3] [--blunders BLUNDERS.txt]
 """
 import copy
 import glob
@@ -481,8 +481,17 @@ def cmd_tournament(d, per_pair, sims, handicap_games, base_port, seed0=9000,
             handicap[m["name"]] = round(wins, 3)
             record_results(st, gs)
         # Efficiency audit from tournament JSONL (standard conditions @sims).
+        # Handicap games are EXCLUDED: champ moves burn 200 sims by design,
+        # and the (file, game, side) join misattributes moves across members
+        # under parallel-worker completion reordering (G2 proof: e1-hc showed
+        # e1 avg 101.2 max 200, but the candidate NEVER searches >50 — sims
+        # travel with the player per selfplay.rs:671,699, so the games are
+        # valid and only the audit attribution is wrong). Including hc moves
+        # inflated m1 to 60.53 avg_sims in G2.
         eff = {m["name"]: [0, 0, 0.0] for m in st["pop"]}
         for f in glob.glob(os.path.join(tdir, "*.pgn")):
+            if "-hc-" in os.path.basename(f):
+                continue
             jl = f.replace(".pgn", ".jsonl")
             for who, (s, n, ms) in eff_from_dir(f, jl, list(eff)).items():
                 eff[who][0] += s
@@ -683,8 +692,37 @@ def sample_cross(fellow_txts, own_n, frac, seed):
     return pool[:int(frac * own_n)]
 
 
+def load_puzzle_rows(path):
+    """Read puzzle ROWS for the R2 top-up, failing fast on raw EPD.
+
+    The file must hold `puzzle_mix.py` output lines
+    (`FEN|MOVE|RESULT|puzzle`), NOT raw EPD (`... bm g3g6; id ...`).
+    Raw EPD passed here silently contributed ZERO puzzles for two
+    gens (G1 + G2-m1: aug dropped every line as bad_in). Every
+    non-comment line must parse via dataset.split_row or we abort
+    before burning GPU.
+    """
+    sys.path.insert(0, os.path.join(ROOT, "training"))
+    from dataset import split_row
+    rows = []
+    with open(path) as fh:
+        for i, l in enumerate(fh, 1):
+            s = l.strip()
+            if not s or s.startswith("#"):
+                continue
+            if split_row(s) is None:
+                raise SystemExit(
+                    f"puzzle file {path} line {i} is not a training row: {s[:120]!r} — "
+                    f"raw EPD? Generate rows first: "
+                    f"python3 {ROOT}/training/puzzle_mix.py IN.epd OUT.txt")
+            rows.append(l if l.endswith("\n") else l + "\n")
+    if not rows:
+        raise SystemExit(f"puzzle file {path}: no usable rows (all blank/comment)")
+    return rows
+
+
 def cmd_retrain(d, member, epochs, puzzles, base_port, replay_gens=3,
-                cross_frac=0.2):
+                cross_frac=0.2, blunders=""):
     st = load(d)
     m = next(x for x in st["pop"] if x["name"] == member)
     gdir = os.path.join(d, f"g{st['gen']}")
@@ -748,12 +786,23 @@ def cmd_retrain(d, member, epochs, puzzles, base_port, replay_gens=3,
     pre = os.path.join(wdir, "pre-aug.txt")
     shutil.copy(mix, pre)
     if puzzles:  # top up to 10% puzzle mix (R2 G0 easy)
+        pz = load_puzzle_rows(puzzles)  # fail-fast: raw EPD aborts here, not in aug
         nq = sum(1 for _ in open(pre))
-        pz = [l for l in open(puzzles) if l.strip()]
         need = min(len(pz), int(nq * 0.10 / 0.90))
         with open(pre, "a") as f:
             f.writelines(pz[:need])
         print(f"puzzle top-up: +{need} rows")
+    if blunders:  # R5c blundermine rows: delta-ranked SF teacher rows from
+        # tournament games (FEN|BEST|CP|RESULT|sf12blunder|G|PI=best:1 —
+        # same shape as rescore sf12 output, RESULT untouched per R4).
+        # Capped at 5% of the pre-mix so blunders sharpen without swamping
+        # real play; G ids ride along so R10 disjointness still holds.
+        bz = load_puzzle_rows(blunders)  # same row-shape validation
+        nq = sum(1 for _ in open(pre))
+        keep = min(len(bz), int(nq * 0.07 / 0.93))
+        with open(pre, "a") as f:
+            f.writelines(bz[:keep])
+        print(f"blunder top-up: +{keep} rows (cap 7%)")
     run([sys.executable, f"{ROOT}/training/aug_policy.py", pre, f"{wdir}/aug.txt"])
     run([sys.executable, f"{ROOT}/training/split_games.py", f"{wdir}/aug.txt",
          f"{wdir}/train.txt", f"{wdir}/val.txt", "--val-frac=0.1", "--seed=7"])
@@ -835,7 +884,8 @@ def main():
         cmd_retrain(d, opt("--member"), int(opt("--epochs", "10")),
                     opt("--puzzles", ""), int(opt("--ports", "9876")),
                     replay_gens=int(opt("--replay-gens", "3")),
-                    cross_frac=float(opt("--cross-frac", "0.2")))
+                    cross_frac=float(opt("--cross-frac", "0.2")),
+                    blunders=opt("--blunders", ""))
     else:
         sys.exit(f"unknown cmd {cmd}: {sorted(CMDS)}")
 

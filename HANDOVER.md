@@ -96,7 +96,50 @@ Pipe (`/tmp/g2-retrain-m2.log`): own=89214 +cross-mix m1/m3 +17842 = 107056 → 
 Train 10ep: loss 3.36→1.88, val top1 peaked ep2 42.1% (BEST marker working) → shipped ep2, -last.pt holds ep10 (37.6%). Net updated (sha 914b…, provenance self-g2 gen 2 ep 10).
 Tactics m2 post-retrain @50 (league.json): WAC 165/300 (was 250 pristine — expected: sharp micro-g2 priors → trained net; still far above m1's 55), mini 7/10, blind 7/9. Startpos sharp-ish: g3 0.237 / Nf3 0.196 (vs m1's Nf3 0.332 — m2 kept more of the g3 prior).
 OPEN Q: m2's pi=98% vs m1's 77% — same binary, same flags. Candidate cause: m2 retrain rows carry PI through filter/balance at higher rate (m1 had replay g0 hard-target rows diluting). Not a bug per se, watch m3.
-NEXT: G3 datagen (gen 3, champ m1) — needs go-ahead (~3h, 5000 games).
+NEXT: G4 datagen (gen 4, champ m1, 5000 games ~3h) → retrain with `g3/blunders.txt` + NEW lichess puzzle mix → tournament → promote → select → G5.
+
+## Live state — G3 BLUNDERS MINED (2026-09-16, exit 0)
+330 tournament games → `g3/blunders.txt` 2185 rows (1779 decay + 406 mates, delta_max 34.0, median 18.9, ~20min @threads=4). Encodes 2185/2185 (cp/pi 100%). Staged for G4 retrains via `--blunders`.
+
+## Live state — G3 TOURNAMENT DONE (2026-09-16, exit 0, 330 games)
+6 pairs x50 + 3 hc x10. Elo (cumulative): m3 45.7, m1 11.4, m2 -25.5, e1 -31.6. Handicap: m2 0.20, m3 0.30, e1 0.15 (ALL below 0.40 bar — G2's 0.35/0.40/0.35 REGRESSED; champ@200 outguns everyone harder post-retrain). Variety 48/50 all pairs. Avgs ~49 all members (hc-excluded audit; still marginally over 48.59 budget).
+G3-ONLY H2H (/50): e1 30.5–m1 19.5, m2 37.5–m1 12.5, m3 32–m1 18, e1 27.5–m2 22.5, m3 28.5–m2 21.5, e1 27.5–m3 22.5. STORY: champ m1 loses to EVERYONE again (worse than G2); e1 (weakest tactics WAC 94!) goes unbeaten (2 wins + draw) — exploiter lines + m1-copy weights punch up in H2H while tactics say otherwise. Metric≠play AGAIN, now inverted: tactics-king m3 (170) loses to tactics-pauper e1 (94) head-to-head.
+Promote m3: FAIL (H2H 38.8<100 though CI>0 now; tactics 170<239; handicap 0.30; budget 48.93>48.59; pareto pass).
+Select gen3→4 DONE (seed 7): bottom=e1 (PARETO-DOMINATED this time) copies champ m1 + temp 0.9; gen=4, champ m1. e1 back to m1 weights AGAIN (2nd gen running) — exploit focus purely by role/book.
+SIDE JOB: lichess puzzle DB downloaded (`/mnt/games/lichess_db_puzzle.csv.zst` 291MB) → decompressing → filter by rating/theme → `puzzle_mix.py` → versioned puzzle files for G4 (fixes same-300 + 0.3%-vs-10% shortfall).
+
+## Live state — G3 retrain e1 TACTICS (2026-09-16): WAC 94 (was 127), mini 8/10 (was 6), blind 6/9 (was 8). Net live (sha 21d3…, self-g3 gen 3).
+G3 FINAL SCORECARD (@50 q3/0.7): m1 106/9/8 | m2 155/7/7 | m3 170/8/7 | e1 94/8/6. Baseline 239 stands. e1 weakest (expected — exploiter on narrow book lines, no cross-mix).
+
+## Live state — G3 retrain e1 DONE (2026-09-16, exit 0). ALL 4 G3 RETRAINS DONE.
+Pipe (`/tmp/g3-retrain-e1.log`): own=92952 (no cross-mix, exploiter) → SF-d12 7436/7436 (8.0%; bad_teacher=0; misses consumed) → filter 89.7% → balance 69390 → replay 2 gens {g2,g3} 135075 → +300 puzzles → +2201 blunders → aug 275152 → train 247560/val 27592 (fen_overlap 2218 — dragon/Scotch book repeats, disjoint ok) → pi 92%. Train: loss 3.48→1.70, val top1 BEST ep1 36.1% shipped. Net updated (self-g3 gen 3). Tactics probing.
+G3 SCORECARD: m1 WAC 106/mini 9/blind 8 | m2 155/7/7 | m3 170/8/7 | e1 pending.
+
+## Live state — G3 retrain m3 DONE (2026-09-16 ~17:12 IST, exit 0)
+Pipe: own=90255 +cross-mix m1/m2 +18051 = 108306 → SF-d12 8664/8664 (8.0%; bad_teacher=0) → filter 90% → balance 87681 → replay {g2,g3} 165738 → +300 puzzles → +2201 blunders → aug 336478 → train 302798/val 33680 (disjoint ok) → pi 98%. Train: loss 3.17→1.98, val top1 BEST ep1 44.8% shipped. Net updated (sha 93d0…, self-g3 gen 3).
+Tactics m3 @50: WAC 170 (was 182 — dip like m2's; mini 8/10 UP from 7, blind 7/9 hold). Startpos: Nf3 0.319 / g3 0.195.
+G3 SCORECARD: m1 WAC 106/mini 9/blind 8 | m2 155/7/7 | m3 170/8/7. WAC dips on m2/m3 vs G2 (165→155, 182→170) while m1 jumped 55→106: pattern = blunder/puzzle rows help the weakest most; m2/m3 val-top1 also lower this gen (44.8-45 vs m1 49). Watch H2H — tactics ≠ strength per doctrine.
+
+## Live state — G3 retrain m2 DONE (2026-09-16 ~16:59 IST, exit 0)
+Pipe: own=93319 +cross-mix m1/m3 +18663 = 111982 → SF-d12 8958/8958 (8.0%; bad_teacher=0) → filter 89.8% → balance 91842 → replay 2 gens {g2,g3} 175659 (m2 still no g0 snapshot) → +300 puzzles → +2201 blunders → aug 356320 → train 320676/val 35644 (disjoint ok) → pi 98%. Train: loss 3.15→2.00, val top1 BEST ep1 45.0% shipped. Net updated (sha 3424…, self-g3 gen 3).
+Tactics m2 @50: WAC 155 (was 165?? — slight dip, but G2-m2 ran WITHOUT blunders/puzzles-replay... wait, G2-m2 HAD puzzles. 165→155 within noise + different val draw; mini 7/7 blind hold). Startpos: Nf3 0.215 / e4 0.209 split — less sharp than m1's d4 0.517.
+G3 SCORECARD so far: m1 WAC 106/mini 9/blind 8 | m2 155/7/7.
+DECISION (2026-09-16): G4 blunders mined from tournament PGNs only (greedy = real weaknesses), NOT datagen (temp/Dirichlet exploration noise would teach avoiding told-to-explore lines). G2 recipe stands.
+
+## Live state — G3 retrain m1 DONE (2026-09-16 ~16:42 IST, exit 0). FIRST BLUNDER-TRAINED NET.
+Pipe (`/tmp/g3-retrain-m1.log`): own=100137 +cross-mix m2/m3 +20027 = 120164 → SF-d12 9613/9613 (8.0% exact; bad_teacher=0; misses file consumed) → filter 89.8% → balance 91191 → replay 3 gens {g0,g2,g3} 204513 → +300 puzzles (bad_in=0) → +2201 blunders (cap 7%, ~1% of mix) → aug 414028 → split train 372622/val 41406 (groups 10709/1071, fen_overlap 1000 — biggest window yet, disjoint ok) → encode pi=86.7%/84.7%. Train: loss 2.92→1.71, val top1 BEST ep1 49.0% shipped (vs G2-m1 ep1 40.5% — bigger replay window + blunder/puzzle pressure showing). Net updated (sha adb5…, provenance self-g3 gen 3 ep 10).
+Tactics m1 @50: WAC 106/300 (was 55 — nearly doubled, first dividends of puzzles+blunders), mini 9/10 (was 6), blind 8/9 (was 6). Baseline 239 still stands but the gap is closing fast. Startpos: d4 0.517 top (new favorite — was Nf3 0.332; book/diversity pressure reshaping priors).
+
+## Live state — G3 DATAGEN DONE 5000/5000 (2026-09-16 ~16:21 IST, RESUME-EXIT=0)
+m1-self 1250 (pre-crash, verified) + m2-self 1250 (pre-crash, verified) + m3-self 1250 (avg 49.1 sims cap-ok, uncertain 14.8% OVER 8% quota, early-stops 5632, variety 1248/1250) + e1-vs-main 1250 (avg 49.2 sims, uncertain 11.5% over quota, early-stops 5178, variety 1228/1250). All Gen=G3, visits+q logged. `league.json` gen 3 (resume appended e1 results only). Procs reaped, GPU idle.
+WATCH: m3/e1 uncertain 14.8%/11.5% both over the 8% rescore quota — rescore will truncate to quota (uncertain-first priority), overflow uncertain rows train hard. Same pattern as G2 (m1 12.9%).
+
+## Live state — G3 DATAGEN CRASH + RESUME (2026-09-16 ~14:39 IST)
+Machine crash (/tmp wiped incl. `/tmp/g3-datagen.log`; procs gone). m1-self + m2-self SURVIVED + VERIFIED on disk: 1250/1250 each, Gen=G3 headers, visits+q logged, full game ranges 1-1250, variety 1247/1248. m3 partial lost (in-memory writes), m3/e1 never completed. `league.json` still gen 3 champ m1.
+Resume `/tmp/g3-resume.sh`: m3-self seed 5200 (c_puct 1.5/temp 0.9, lichess book) → e1-vs-main seed 5300 (c_puct 1.5/temp 0.9, dragon/Scotch book vs m1) — seeds/flags mirror `league.py cmd_datagen` defaults (m1=5000/m2=5100 already done). NOTE: e1 hyper is post-select m1-copy (1.5/0.9), script matches. m1's 2500 good games preserved, not rerun.
+
+## Live state — COMMITTED + G3 LAUNCHED (2026-09-16)
+Commit `c13c79c`: R5c blundermine (mate-quota), puzzle fail-fast, best-val ship, hc-audit fix, HANDOVER G2 log (4 files, +343/-6). Tree clean at launch. G3 datagen streaming (m1-self [13/1250] at 45s, all 4 eval servers up — weights fully diverged now).
 
 ## Live state — R5c BLUNDERMINING v2: MATE-QUOTA + 7% CAP (2026-09-16, tested, uncommitted)
 `blundermine.py --mate-quota=500` (default): TWO leaderboards — top-N cp-decay + closest mate-threats (mate distance asc, dedup by FEN with mate priority). Full G2 mine: 330 games → `g2/blunders.txt` 2201 rows (1722 decay + 479 mates), ~20min @threads=4, encodes 2201/2201 (cp/pi 100%). `retrain --blunders` cap 5%→7% (2201 rows = 1.9-2.6% of G2-scale mixes — cap not binding yet).

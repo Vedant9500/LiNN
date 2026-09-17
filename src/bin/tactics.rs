@@ -82,6 +82,8 @@ fn main() {
         (50usize, "127.0.0.1:9876".to_string(), 16usize, 20usize, 1.5f32, 0usize, None);
     let mut qdepth = 0usize;
     let mut qweight = 0.5f32;
+    let mut local = false;
+    let mut value_head = search::ValueHead::Wdl;
     for a in &args[3..] {
         if let Some(v) = a.strip_prefix("--sims=") {
             sims = v.parse().expect("bad sims");
@@ -101,14 +103,29 @@ fn main() {
             qdepth = v.parse().expect("bad qdepth");
         } else if let Some(v) = a.strip_prefix("--qweight=") {
             qweight = v.parse().expect("bad qweight");
+        } else if a == "--local" {
+            local = true;
+        } else if let Some(v) = a.strip_prefix("--value-head=") {
+            value_head = match v {
+                "cptanh" => search::ValueHead::CpTanh,
+                "wdl" => search::ValueHead::Wdl,
+                x => panic!("bad --value-head {x} (want wdl|cptanh)"),
+            };
         }
     }
     let text = std::fs::read_to_string(&epdp).expect("read epd");
     let rows: Vec<Row> = text.lines().filter_map(parse_epd).collect();
     let rows = if max > 0 { &rows[..rows.len().min(max)] } else { &rows[..] };
     let nn = net::Nano::load(&netp).expect("load net");
-    let _ = &nn; // eval runs server-side; loader validates the artifact
-    let eval = search::ServerEval::connect(&server).expect("eval server");
+    // --local serves the FiLM deepest head + cond gather on this net
+    // (required for distill nets: the GPU server loads plain archs only).
+    // Remote keeps the factorized protocol.
+    let eval = if local {
+        search::AnyEval::Local(search::ScalarEval { net: &nn })
+    } else {
+        let _ = &nn; // eval runs server-side; loader validates the artifact
+        search::AnyEval::Remote(search::ServerEval::connect(&server).expect("eval server"))
+    };
     let mut searcher = search::Searcher::new(
         eval,
         search::SearchOptions {
@@ -123,7 +140,7 @@ fn main() {
             contempt: 0.0,
             qdepth,
             qweight,
-            value_head: search::ValueHead::Wdl,
+            value_head,
         },
     );
     let (mut solved, mut sims_total, mut early) = (0usize, 0u64, 0u64);

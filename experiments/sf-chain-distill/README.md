@@ -186,6 +186,11 @@ Pilot (200 fens, 8ep): blind-mixed d4/d6 top1 = 22/23% vs aware-mixed =
   (first decisive result in 6 games), game2 draw despite +13 final material.
   Converts sometimes now; still can't finish +Q. NEXT: search games (@50 sims)
   + WAC tactics gate.
+- Tactics gate DONE (`tactics --local --value-head=cptanh --sims=50`, endfin
+  Micro): mate1 200/200, evade 106/200 (53%), hang 45/200 (22.5%). Search beats
+  policy only where terminals decide (mates exact); on quiet defense it
+  UNDERPERFORMS single-shot policy (evade 67->53, hang 56->22.5): cpmAE ~150+
+  values mislead 50-sim PUCT. Value quality is the binding constraint.
 
 ## Inference: bf16 + int8 + parallel (2026-09-17, `src/net.rs`)
 - Train: `--amp --amp-dtype bf16` (default; fp32 range, no loss scaling;

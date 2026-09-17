@@ -64,9 +64,53 @@ def mirror_uci(uci):
     return s
 
 
-def load_all(path, depths, dmap, mirror=False):
-    """-> list of (encode_input_line, depth_idx, raw_depth, group).
+def pv_rows(r, depth_idx, raw_depth, group, pv_plies, mirror_row=False):
+    """Walk the top-1 PV into (position -> next-move) rows (chain-distill).
 
+    Each extra row: PI = single hard target (the PV continuation), value
+    weight 0 (puzzle-style: PV nodes carry no SF score, and fabricating one
+    would teach the wrong eval — policy-only). stm_cp is still flipped per
+    ply so the column stays well-formed, but VW=0 keeps it out of the loss.
+    Group key = root FEN: PV nodes never strand across train/val (R10).
+    Mirror rows mirror each token (same rule as the root mirror path).
+    Returns list of 5-tuples (..., val_w); root rows use val_w=1.0."""
+    out = []
+    pv = (r["moves"][0].get("pv") or [])[:pv_plies + 1]
+    if len(pv) < 2:
+        return out
+    try:
+        b = chess.Board(r["fen"])
+        if mirror_row:
+            b = b.mirror()
+        # Apply the root move first (== the row's own target), then emit rows
+        # for each subsequent PV ply.
+        first = mirror_uci(pv[0]) if mirror_row else pv[0]
+        mv0 = chess.Move.from_uci(first)
+        if mv0 not in b.legal_moves:
+            return out
+        b.push(mv0)
+        for tok in pv[1:]:
+            if mirror_row:
+                tok = mirror_uci(tok)
+            try:
+                mv = chess.Move.from_uci(tok)
+            except ValueError:
+                break
+            if mv not in b.legal_moves:
+                break  # trust-but-verify: never train on illegal tails
+            enc = f"{b.fen()}|{tok}|0|0.5|puzzle|PI={tok}:1000"
+            out.append((enc, depth_idx, raw_depth, group, 0.0))
+            b.push(mv)
+    except Exception:
+        pass
+    return out
+
+
+def load_all(path, depths, dmap, mirror=False, pv_plies=0):
+    """-> list of (encode_input_line, depth_idx, raw_depth, group[, val_w]).
+
+    val_w defaults 1.0 (only PV rows carry 0.0). Tuple length varies, so all
+    downstream access uses r[0..3] positionally and vw(r) for the weight.
     group = original FEN: mirror pairs share it so fen_split can never
     strand mirrors across train/val (R10, same as aug_policy G rule).
     paths may be comma-separated (e.g. scale10k + scale20k).
@@ -94,7 +138,10 @@ def load_all(path, depths, dmap, mirror=False):
             pi = " ".join(f"{m['move']}:{max(1, int(w[i] / s * 1000))}" for i, m in enumerate(ms))
             top1 = ms[0]
             enc_line = f"{r['fen']}|{top1['move']}|{top1['stm_cp']}|0.5|game|PI={pi}"
-            rows.append((enc_line, depth_to_idx(r["depth"], depths, dmap), r["depth"], r["fen"]))
+            di = depth_to_idx(r["depth"], depths, dmap)
+            rows.append((enc_line, di, r["depth"], r["fen"], 1.0))
+            if pv_plies > 0:
+                rows.extend(pv_rows(r, di, r["depth"], r["fen"], pv_plies))
             if mirror:
                 try:
                     mb = chess.Board(r["fen"]).mirror()
@@ -106,7 +153,9 @@ def load_all(path, depths, dmap, mirror=False):
                     # legality check (aug_policy rule: drop, never unchecked)
                     mv = chess.Move.from_uci(mtop)
                     assert mv in mb.legal_moves
-                    rows.append((menc, depth_to_idx(r["depth"], depths, dmap), r["depth"], r["fen"]))
+                    rows.append((menc, depth_to_idx(r["depth"], depths, dmap), r["depth"], r["fen"], 1.0))
+                    if pv_plies > 0:
+                        rows.extend(pv_rows(r, depth_to_idx(r["depth"], depths, dmap), r["depth"], r["fen"], pv_plies, mirror_row=True))
                 except Exception:
                     n_mbad += 1
     if mirror:
@@ -128,7 +177,7 @@ def _encode_row_worker(args):
     import hashlib as _hashlib
     import chess as _chess
     import numpy as _np
-    enc_line, d_idx, raw_d, neg_mode, neg_n, threat_on = args
+    enc_line, d_idx, raw_d, neg_mode, neg_n, threat_on = args[:6]  # 7th (vw) handled by caller
     import sys as _sys, os as _os
     _sys.path.insert(0, _os.path.join(HERE, "..", "..", "training"))
     from dataset import encode_line as _enc
@@ -213,7 +262,7 @@ def to_tensors(enc_rows, chunk=50000, neg_mode="none", neg_n=2, threat_on=False,
         # Parallel CPU encode (threat + neg legal-gen are python-chess bound).
         # Chunked Pool.map keeps peak at one 50k slice plus final tensors.
         from multiprocessing import Pool
-        payload = [(s[0], s[1], s[2], neg_mode, neg_n, threat_on) for s in enc_rows]
+        payload = [(s[0], s[1], s[2], neg_mode, neg_n, threat_on, (s[4] if len(s) > 4 else 1.0)) for s in enc_rows]
         X = np.empty((n, 104, 8, 8), np.uint8)
         F = np.empty(n, np.uint8); TT = np.empty(n, np.uint8)
         P = np.empty(n, np.uint8); CP = np.empty(n, np.float32)
@@ -221,15 +270,17 @@ def to_tensors(enc_rows, chunk=50000, neg_mode="none", neg_n=2, threat_on=False,
         PIP = np.empty((n, 32), np.uint8); PIW = np.empty((n, 32), np.float32)
         DD = np.empty(n, np.int64); DRAW = np.empty(n, np.int64)
         MAT = np.empty(n, np.float32)
+        VW = np.empty(n, np.float32)
         kept = 0
         with Pool(workers) as pool:
             for off in range(0, n, chunk):
                 recs = pool.map(_encode_row_worker, payload[off:off + chunk], chunksize=500)
-                for rec in recs:
+                for rec, pw in zip(recs, payload[off:off + chunk]):
                     if rec is None:
                         continue
                     (pl, f, t, p, cp, pif, pit, pip, piw, di, rd, fl, mt) = rec
                     MAT[kept] = mt
+                    VW[kept] = pw[6]
                     if fl:
                         fails[fl] += 1
                     X[kept] = pl
@@ -253,6 +304,7 @@ def to_tensors(enc_rows, chunk=50000, neg_mode="none", neg_n=2, threat_on=False,
             "PIW": torch.from_numpy(PIW[:kept]),
             "CP": torch.from_numpy(CP[:kept]),
             "MAT": torch.from_numpy(MAT[:kept]),
+            "VW": torch.from_numpy(VW[:kept]),
             "D": torch.from_numpy(DD[:kept]),
             "Draw": DRAW[:kept],
             "RawDepth": DRAW[:kept],  # alias: "Draw" is a legacy misnomer (stores raw depth, used for staged masks)
@@ -265,6 +317,7 @@ def to_tensors(enc_rows, chunk=50000, neg_mode="none", neg_n=2, threat_on=False,
     PIP = np.empty((n, 32), np.uint8); PIW = np.empty((n, 32), np.float32)
     DD = np.empty(n, np.int64); DRAW = np.empty(n, np.int64)
     MAT = np.empty(n, np.float32)
+    VW = np.empty(n, np.float32)
     kept = 0
     for off in range(0, n, chunk):
         sl = enc_rows[off:off + chunk]
@@ -274,6 +327,7 @@ def to_tensors(enc_rows, chunk=50000, neg_mode="none", neg_n=2, threat_on=False,
             X[kept] = e[0]
             F[kept] = e[1]; TT[kept] = e[2]; P[kept] = e[3]; CP[kept] = e[6]
             MAT[kept] = e[7]
+            VW[kept] = r[4] if len(r) > 4 else 1.0
             pif = list(e[11]); pit = list(e[12])
             pip = list(e[13]); piw = [float(w) for w in e[14]]
             if threat_on:
@@ -337,6 +391,7 @@ def to_tensors(enc_rows, chunk=50000, neg_mode="none", neg_n=2, threat_on=False,
         "PIW": torch.from_numpy(PIW[:kept]),
         "CP": torch.from_numpy(CP[:kept]),
         "MAT": torch.from_numpy(MAT[:kept]),
+        "VW": torch.from_numpy(VW[:kept]),
         "D": torch.from_numpy(DD[:kept]),
         "Draw": DRAW[:kept],
         "RawDepth": DRAW[:kept],  # alias: "Draw" is a legacy misnomer (stores raw depth, used for staged masks)
@@ -363,6 +418,7 @@ def batch_to(T, idx, dev):
         "PIW": T["PIW"][idx].to(dev, non_blocking=True),
         "CP": T["CP"][idx].to(dev, non_blocking=True),
         "MAT": T["MAT"][idx].to(dev, non_blocking=True),
+        "VW": T["VW"][idx].to(dev, non_blocking=True),
         "D": T["D"][idx].to(dev, non_blocking=True),
     }
 
@@ -479,7 +535,11 @@ def _forward_losses(m, B, aware, is_cond, use_cand, ent_coef, mate_value="tanh",
     else:
         lpol, v = soft_policy_loss(outs, B["PIF"], B["PIT"],
                                    B["PIP"], B["PIW"])
-    lval = F.mse_loss(v, value_target(B["CP"], mate_value)) if value_loss == "mse" else F.huber_loss(v, value_target(B["CP"], mate_value), delta=1.0)
+    _vt = value_target(B["CP"], mate_value)
+    if value_loss == "mse":
+        lval = (F.mse_loss(v, _vt, reduction="none") * B["VW"]).mean()
+    else:
+        lval = (F.huber_loss(v, _vt, reduction="none", delta=1.0) * B["VW"]).mean()
     lmat = None
     if mat_w > 0.0 and mat is not None:
         # Micro m_mat head: stm-rel material diff / 39 (labels free from FEN).
@@ -555,15 +615,16 @@ def per_depth_agree(m, T, aware, depths, prefix="", dev=None, chunk=4096, use_ca
                 kl = torch.where(tgt > 0, tgt * (tgt.clamp_min(1e-12).log() - logp), torch.zeros_like(logp))
                 kl_sum += kl.sum(1).sum().item()
             vt = torch.tanh(B["CP"] / 800.0)
+            vwmask = (B["VW"] > 0).float()
             if mate_value == "urgency":
                 # mate rows excluded from cpmAE (urgency target lives in a
                 # different scale); mate skill is judged by play/WAC, not cpmAE
-                keep = (B["CP"].abs() <= MATE_CP_FLOOR).float()
+                keep = (B["CP"].abs() <= MATE_CP_FLOOR).float() * vwmask
                 err += (((v - vt).abs() * keep).sum().item())
                 err_cnt += int(keep.sum().item())
             else:
-                err += ((v - vt).abs().sum().item())
-                err_cnt += len(B["X"])
+                err += (((v - vt).abs() * vwmask).sum().item())
+                err_cnt += int(vwmask.sum().item())
             cnt += len(B["X"])
             if bmat is not None:
                 mat_err += ((bmat - B["MAT"] / 39.0).abs().sum().item())
@@ -641,6 +702,8 @@ def main():
                     help="LR override after --resume (0=keep ckpt LR). Needed because a finished cosine schedule leaves LR near-min; continuing without a boost barely learns.")
     ap.add_argument("--warm-start", default="",
                     help="model weights only (fresh optimizer/scheduler) — for finetunes on new splits, unlike --resume which restores opt state too")
+    ap.add_argument("--pv-plies", type=int, default=0,
+                    help="extra policy-only rows per chain from walking the top-1 PV (0=off/repro). Same-FEN group keys keep splits clean.")
     ap.add_argument("--mat-w", type=float, default=0.0,
                     help="material aux weight on Micro m_mat head (stm diff/39, labels free from FEN; 0=off/repro). Grounds piece values explicitly.")
     ap.add_argument("--value-loss", default="mse", choices=["mse", "huber"],
@@ -667,14 +730,14 @@ def main():
     mv = a.mate_value
     vl = a.value_loss
     mw = a.mat_w
-    print(f"depths: {depths} mirror={a.mirror} ent={a.ent_coef} wd={a.weight_decay} seq_chunks={a.seq_chunks} head={a.head} tier={a.tier} neg={a.neg_mode}x{a.neg_n} threat={a.threat} cand_loss={use_cand}", flush=True)
+    print(f"depths: {depths} mirror={a.mirror} ent={a.ent_coef} wd={a.weight_decay} seq_chunks={a.seq_chunks} head={a.head} tier={a.tier} neg={a.neg_mode}x{a.neg_n} threat={a.threat} cand_loss={use_cand} pv={a.pv_plies}", flush=True)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"dev={dev}", flush=True)
-    rows = load_all(a.chains, depths, dmap, mirror=a.mirror)
+    rows = load_all(a.chains, depths, dmap, mirror=a.mirror, pv_plies=a.pv_plies)
     print(f"rows: {len(rows)}", flush=True)
     _rss("after train load_all")
     if a.val_file:
-        va_rows = load_all(a.val_file, depths, dmap, mirror=False)
+        va_rows = load_all(a.val_file, depths, dmap, mirror=False, pv_plies=a.pv_plies)
         # val mirrors would leak across split; keep val unaugmented (honest).
         tr_rows = rows
         # drop any train FEN that appears in val (hash-split already disjoint,

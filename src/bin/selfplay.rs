@@ -91,6 +91,8 @@ struct Cfg {
     contempt: f32,
     qdepth: usize,
     qweight: f32,
+    local: bool,
+    value_head: search::ValueHead,
     /// R8b AZ resignation: side to move resigns after this many CONSECUTIVE
     /// searched moves with q_root AND best_q under `resign_v` (both
     /// side-to-move-relative, [-1,1] WDL units; -0.9 ≈ AZ's 5% winrate).
@@ -180,7 +182,7 @@ struct Done {
 fn choose_move(
     board: &cozy_chess::Board,
     nn: &net::Nano,
-    searcher: Option<&mut search::Searcher<search::ServerEval>>,
+    searcher: Option<&mut search::Searcher<search::AnyEval<'_>>>,
     use_search: bool,
     rng: &mut policy::XorShift64,
     temp: f32,
@@ -334,34 +336,47 @@ fn play_one(
     // advances along every played move (tree reuse within the game).
     // Constructed lazily only when that net has a search side, so
     // one-ply-only games never touch the server.
-    let mk_searcher = |srv: &str| {
-        let eval = search::ServerEval::connect(srv).expect("eval server");
-        search::Searcher::new(
-            eval,
-            search::SearchOptions {
-                sims: spec.w_sims.max(spec.b_sims),
-                c_puct: cfg.c_puct,
-                dirichlet_alpha: cfg.dir_alpha,
-                dirichlet_eps: cfg.dir_eps,
-                seed: spec.seed,
-                top_k: cfg.top_k,
-                n_min: cfg.n_min,
-                entropy_thresh: cfg.entropy_thresh,
-                contempt: cfg.contempt,
-                qdepth: cfg.qdepth,
-                qweight: cfg.qweight,
-            },
-        )
+    // Single-capture closures (lifetime elision needs one borrow source):
+    // local search borrows its net and serves the FiLM deepest head + cond
+    // gather through the same tested path as infer; remote dials the server.
+    let sopts = search::SearchOptions {
+        sims: spec.w_sims.max(spec.b_sims),
+        c_puct: cfg.c_puct,
+        dirichlet_alpha: cfg.dir_alpha,
+        dirichlet_eps: cfg.dir_eps,
+        seed: spec.seed,
+        top_k: cfg.top_k,
+        n_min: cfg.n_min,
+        entropy_thresh: cfg.entropy_thresh,
+        contempt: cfg.contempt,
+        qdepth: cfg.qdepth,
+        qweight: cfg.qweight,
+        value_head: cfg.value_head,
+    };
+    let mk_searcher_main = || {
+        let eval = if cfg.local {
+            search::AnyEval::Local(search::ScalarEval { net: nn })
+        } else {
+            search::AnyEval::Remote(search::ServerEval::connect(server).expect("eval server"))
+        };
+        search::Searcher::new(eval, sopts.clone())
     };
     // White's net: opp on swap games, else main. Black gets the other one
     // when an opp net is set, else main too (self-play).
     let white_opp = spec.w_opp && opp.is_some();
     let black_opp = !spec.w_opp && opp.is_some();
     let mut searcher_main = ((spec.wsearch && !white_opp) || (spec.bsearch && !black_opp))
-        .then(|| mk_searcher(server));
+        .then(mk_searcher_main);
     let mut searcher_opp = opp
         .filter(|_| (spec.wsearch && white_opp) || (spec.bsearch && black_opp))
-        .map(|(_, osrv)| mk_searcher(osrv));
+        .map(|(onn, osrv)| {
+            let eval = if cfg.local {
+                search::AnyEval::Local(search::ScalarEval { net: onn })
+            } else {
+                search::AnyEval::Remote(search::ServerEval::connect(osrv).expect("eval server"))
+            };
+            search::Searcher::new(eval, sopts.clone())
+        });
     let mut logs: Vec<String> = Vec::new();
     let (mut sims_total, mut search_moves, mut uncertain, mut early_stops) = (0u64, 0u64, 0u64, 0u64);
     let mut lose_streak = 0u32;
@@ -412,7 +427,7 @@ fn play_one(
         // Resolve the searcher first so the borrow ends before tree advance.
         let t_move = std::time::Instant::now();
         let (mv, stats) = {
-            let s_ref: Option<&mut search::Searcher<search::ServerEval>> =
+            let s_ref: Option<&mut search::Searcher<search::AnyEval<'_>>> =
                 if use_main_searcher { searcher_main.as_mut() } else { searcher_opp.as_mut() };
             choose_move(
                 h.board(),
@@ -537,6 +552,8 @@ fn main() {
     let mut w_sims: Option<usize> = None;
     let mut b_sims: Option<usize> = None;
     let mut server = "127.0.0.1:9876".to_string();
+    let mut local = false;
+    let mut value_head = search::ValueHead::Wdl;
     let mut opp_net: Option<String> = None;
     let mut opp_server: Option<String> = None;
     let mut wmode = String::new();
@@ -574,6 +591,14 @@ fn main() {
             w_sims = Some(v.parse().expect("bad w-sims"));
         } else if let Some(v) = a.strip_prefix("--b-sims=") {
             b_sims = Some(v.parse().expect("bad b-sims"));
+        } else if a == "--local" {
+            local = true;
+        } else if let Some(v) = a.strip_prefix("--value-head=") {
+            value_head = match v {
+                "cptanh" => search::ValueHead::CpTanh,
+                "wdl" => search::ValueHead::Wdl,
+                x => panic!("bad --value-head {x} (want wdl|cptanh)"),
+            };
         } else if let Some(v) = a.strip_prefix("--server=") {
             server = v.to_string();
         } else if let Some(v) = a.strip_prefix("--opp-net=") {
@@ -734,6 +759,8 @@ fn main() {
         contempt,
         qdepth,
         qweight,
+        local,
+        value_head,
         resign_v,
         resign_streak,
         resign_min_ply,

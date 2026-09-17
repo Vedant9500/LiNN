@@ -123,6 +123,7 @@ fn main() {
             contempt: 0.0,
             qdepth,
             qweight,
+            value_head: search::ValueHead::Wdl,
         },
     );
     let (mut solved, mut sims_total, mut early) = (0usize, 0u64, 0u64);

@@ -173,6 +173,19 @@ impl Evaluator for ServerEval {
     }
 }
 
+/// Which head feeds node values. League nets train WDL on game results;
+/// probe/distill nets (sf-chain-distill) train ONLY the cp head — their WDL
+/// head is random init, and searching on it plays worse than raw priors
+/// (diagnosed 2026-09-17: expand() ran on softmaxed noise). Use CpTanh for
+/// any net whose WDL head never saw a gradient.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueHead {
+    /// P(win)-P(loss) from the WDL head (league nets).
+    Wdl,
+    /// tanh-scale cp head, clamped to [-1,1] (distill nets).
+    CpTanh,
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchOptions {
     /// Simulations per move (fresh tree each run in v1).
@@ -210,11 +223,13 @@ pub struct SearchOptions {
     /// R3.4 blend weight for the material term (0.0-1.0). Higher catches
     /// more hangs but overrides positional sacs (material greed).
     pub qweight: f32,
+    /// Value source for node evals (see [`ValueHead`]).
+    pub value_head: ValueHead,
 }
 
 impl Default for SearchOptions {
     fn default() -> Self {
-        Self { sims: 100, c_puct: 1.5, dirichlet_alpha: 0.3, dirichlet_eps: 0.25, seed: 1, top_k: 16, n_min: 20, entropy_thresh: 1.5, contempt: 0.0, qdepth: 0, qweight: 0.5 }
+        Self { sims: 100, c_puct: 1.5, dirichlet_alpha: 0.3, dirichlet_eps: 0.25, seed: 1, top_k: 16, n_min: 20, entropy_thresh: 1.5, contempt: 0.0, qdepth: 0, qweight: 0.5, value_head: ValueHead::Wdl }
     }
 }
 
@@ -513,7 +528,12 @@ impl<E: Evaluator> Searcher<E> {
         let planes = net::encode_planes(&board);
         let full = self.eval.evaluate_full(&[planes]).pop().unwrap();
         let priors = policy::softmax_over_legal(&self.eval.gather_logits(&full, flip, &board, &legal));
-        let value = wdl_value(&full.out.wdl);
+        // Probe/distill nets never train WDL (random init): their eval lives
+        // in the cp head. League default stays Wdl (repro).
+        let value = match self.opts.value_head {
+            ValueHead::Wdl => wdl_value(&full.out.wdl),
+            ValueHead::CpTanh => full.out.cp.clamp(-1.0, 1.0),
+        };
         // R3 policy narrowing (quiet-only): keep all tactical moves plus the
         // top-k quiet moves by prior. k==0 disables narrowing (tests, ablations).
         // Tactical flags are computed ONCE per move: is_tactical clones the
@@ -908,9 +928,47 @@ mod tests {
         }
     }
 
+    /// Fixed heads, flat maps: cp and WDL disagree on purpose.
+    struct SplitEval {
+        cp: f32,
+        wdl: [f32; 3],
+    }
+
+    impl Evaluator for SplitEval {
+        fn evaluate(&mut self, batch: &[Vec<f32>]) -> Vec<net::NanoOutput> {
+            batch
+                .iter()
+                .map(|_| net::NanoOutput {
+                    from: [0.0; 64],
+                    to: [0.0; 64],
+                    promo: [0.0; 5],
+                    wdl: self.wdl,
+                    cp: self.cp,
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn value_head_selects_trained_head() {
+        // cp says +0.8, WDL says ~-1.0. One sim visits child 0 (uniform
+        // priors); its backed value must come from the selected head.
+        // Regression test for probe nets searching on random-init WDL.
+        let board = Board::default();
+        for (head, want) in [(ValueHead::CpTanh, 0.8), (ValueHead::Wdl, -1.0)] {
+            let mut s = Searcher::new(
+                SplitEval { cp: 0.8, wdl: [0.0, 0.0, 10.0] },
+                SearchOptions { sims: 1, value_head: head, ..opts(0) },
+            );
+            s.run(&board, 1);
+            let got = s.arena[s.root].children[0].value;
+            assert!((got - want).abs() < 1e-3, "{head:?}: got {got} want {want}");
+        }
+    }
+
     fn opts(sims: usize) -> SearchOptions {
         // Legacy mechanics tests run full-width fixed-sims (no R3 narrowing).
-        SearchOptions { sims, c_puct: 1.5, dirichlet_alpha: 0.0, dirichlet_eps: 0.0, seed: 42, top_k: 0, n_min: 0, entropy_thresh: 1.5, contempt: 0.0, qdepth: 0, qweight: 0.5 }
+        SearchOptions { sims, c_puct: 1.5, dirichlet_alpha: 0.0, dirichlet_eps: 0.0, seed: 42, top_k: 0, n_min: 0, entropy_thresh: 1.5, contempt: 0.0, qdepth: 0, qweight: 0.5, value_head: ValueHead::Wdl }
     }
 
     #[test]

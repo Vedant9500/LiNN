@@ -31,10 +31,10 @@ def load_model(pt, dev):
     sd = torch.load(pt, map_location=dev, weights_only=True)
     ch = sd["stem.weight"].shape[0]
     m = (CondMicroFiLM(n_depths=5) if ch == 128 else CondDepthNano(n_depths=4)).to(dev)
-    # tolerantly remap blocks.* (export canonicalizes, raw pts don't)
-    sd = {("torso" + k[len("blocks"):] if k.startswith("blocks.") else k): v
-          for k, v in sd.items()}
-    m.load_state_dict(sd, strict=False)
+    # Raw .pts store blocks.* natively (only the Rust export canonicalizes to
+    # torso.*). Strict load: a silent partial load once invalidated every
+    # probe number (random torso scores above chance — never again).
+    m.load_state_dict(sd, strict=True)
     m.eval()
     return m
 
@@ -44,6 +44,8 @@ def main():
     ap.add_argument("probes", help="comma-separated probe jsonl files")
     ap.add_argument("pts", help="comma-separated model .pt files")
     ap.add_argument("--neg-n", type=int, default=4)
+    ap.add_argument("--hard", action="store_true",
+                    help="distractors = SF ranks 2-3 (training-style PI) instead of random moves; argmax must beat plausible alternatives")
     ap.add_argument("--depths", default="4,6,8,10,20,30,40,50,60")
     a = ap.parse_args()
     # NOTE: depth buckets must match the MODEL's FiLM table (lich 5), not the
@@ -54,16 +56,24 @@ def main():
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     for probe in a.probes.split(","):
         brows = [json.loads(l) for l in open(probe.strip())]
-        # build enc rows: slot0 = answer, slots 1.. = distractors
+        # build enc rows: slot0 = answer; distractors = SF ranks (hard) or
+        # random legal moves (easy)
         enc = []
         for r in brows:
-            ms = r["moves"][:1]
-            cps = [m["stm_cp"] for m in ms]
-            pi = f"{ms[0]['move']}:{1000}"
+            if a.hard:
+                ms = r["moves"][:3]
+                cps = [m["stm_cp"] for m in ms]
+                mx = max(cps)
+                w = [math.exp((c - mx) / 200.0) for c in cps]
+                sww = sum(w)
+                pi = " ".join(f"{m['move']}:{max(1, int(w[i] / sww * 1000))}" for i, m in enumerate(ms))
+            else:
+                ms = r["moves"][:1]
+                pi = f"{ms[0]['move']}:{1000}"
             enc_line = f"{r['fen']}|{ms[0]['move']}|{ms[0]['stm_cp']}|0.5|game|PI={pi}"
             di = depths.index(_bd(r["depth"], depths))
             enc.append((enc_line, di, r["depth"], r["fen"]))
-        T = td.to_tensors(enc, neg_mode="random", neg_n=a.neg_n, threat_on=True)
+        T = td.to_tensors(enc, neg_mode="none" if a.hard else "random", neg_n=a.neg_n, threat_on=True)
         n = len(T["X"])
         line = f"{probe.strip().split('/')[-1]} n={n}: "
         for pt in a.pts.split(","):

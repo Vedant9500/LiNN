@@ -106,6 +106,36 @@ def pv_rows(r, depth_idx, raw_depth, group, pv_plies, mirror_row=False):
     return out
 
 
+def _promo_cp(promotion):
+    import chess
+    return {None: 0, chess.KNIGHT: 1, chess.BISHOP: 2, chess.ROOK: 3,
+            chess.QUEEN: 4}.get(promotion, 0)
+
+
+def parse_neg_uci(uci_list, fen_s):
+    """Bottom-PV UCIs (original-FEN coords) -> stm-canonical (from,to,promo).
+
+    Same mirror rule as encode_line: black-stm boards train mirrored, so the
+    exclusion set and the stored indices must match the encoded frame."""
+    import chess
+    out = []
+    try:
+        mirrored = (chess.Board(fen_s).turn == chess.BLACK)
+    except Exception:
+        return out
+    for u in uci_list or []:
+        try:
+            mv = chess.Move.from_uci(u)
+        except ValueError:
+            continue
+        cf, ct = mv.from_square, mv.to_square
+        if mirrored:
+            cf = chess.square_mirror(cf)
+            ct = chess.square_mirror(ct)
+        out.append((cf, ct, _promo_cp(mv.promotion)))
+    return out
+
+
 def load_all(path, depths, dmap, mirror=False, pv_plies=0):
     """-> list of (encode_input_line, depth_idx, raw_depth, group[, val_w]).
 
@@ -139,7 +169,8 @@ def load_all(path, depths, dmap, mirror=False, pv_plies=0):
             top1 = ms[0]
             enc_line = f"{r['fen']}|{top1['move']}|{top1['stm_cp']}|0.5|game|PI={pi}"
             di = depth_to_idx(r["depth"], depths, dmap)
-            rows.append((enc_line, di, r["depth"], r["fen"], 1.0))
+            bottom = [m["move"] for m in r["moves"][3:5]]
+            rows.append((enc_line, di, r["depth"], r["fen"], 1.0, bottom))
             if pv_plies > 0:
                 rows.extend(pv_rows(r, di, r["depth"], r["fen"], pv_plies))
             if mirror:
@@ -153,7 +184,8 @@ def load_all(path, depths, dmap, mirror=False, pv_plies=0):
                     # legality check (aug_policy rule: drop, never unchecked)
                     mv = chess.Move.from_uci(mtop)
                     assert mv in mb.legal_moves
-                    rows.append((menc, depth_to_idx(r["depth"], depths, dmap), r["depth"], r["fen"], 1.0))
+                    mbottom = [mirror_uci(u) for u in [m["move"] for m in r["moves"][3:5]]]
+                    rows.append((menc, depth_to_idx(r["depth"], depths, dmap), r["depth"], r["fen"], 1.0, mbottom))
                     if pv_plies > 0:
                         rows.extend(pv_rows(r, depth_to_idx(r["depth"], depths, dmap), r["depth"], r["fen"], pv_plies, mirror_row=True))
                 except Exception:
@@ -177,7 +209,8 @@ def _encode_row_worker(args):
     import hashlib as _hashlib
     import chess as _chess
     import numpy as _np
-    enc_line, d_idx, raw_d, neg_mode, neg_n, threat_on = args[:6]  # 7th (vw) handled by caller
+    enc_line, d_idx, raw_d, neg_mode, neg_n, threat_on = args[:6]  # vw + bottom handled by caller
+    bottom_uci = args[7] if len(args) > 7 else []
     import sys as _sys, os as _os
     _sys.path.insert(0, _os.path.join(HERE, "..", "..", "training"))
     from dataset import encode_line as _enc
@@ -195,13 +228,19 @@ def _encode_row_worker(args):
             planes[12:18] = _tp(enc_line.split("|", 1)[0])
         except Exception as ex:
             fail += f"threat:{type(ex).__name__};"
-    if neg_mode == "random" and neg_n > 0:
+    if neg_mode in ("random", "bottom") and neg_n > 0:
         try:
             fen_s = enc_line.split("|", 1)[0]
             b = _chess.Board(fen_s)
             mirrored = (b.turn == _chess.BLACK)
             pos = set(zip([x for x in pif if x != 255],
                           [x for x in pit if x != 255]))
+            # bottom mode: SF-plausible wrong moves first (ranks 4-5), random
+            # fill after; random mode: all random. Bottom UCIs arrive in
+            # original-FEN coords -> parse_neg_uci canonicalizes.
+            pref = parse_neg_uci(bottom_uci if neg_mode == "bottom" else [], fen_s)
+            pref = [(cf, ct, cp_) for (cf, ct, cp_) in pref
+                    if (cf, ct) not in pos][:neg_n]
             legal = []
             for mv in b.legal_moves:
                 cf, ct = mv.from_square, mv.to_square
@@ -217,6 +256,9 @@ def _encode_row_worker(args):
                 seed = _hashlib.md5(f"{fen_s}:{d_idx}:{neg_n}".encode()).hexdigest()
                 rng = _random.Random(int(seed[:8], 16))
                 rng.shuffle(legal)
+                for (cf, ct, cp_) in pref:
+                    if (cf, ct) not in [(c[0], c[1]) for c in legal]:
+                        legal.insert(0, (cf, ct, cp_))
                 filled = 0
                 for k in range(32):
                     if filled >= min(neg_n, len(legal)):
@@ -262,7 +304,7 @@ def to_tensors(enc_rows, chunk=50000, neg_mode="none", neg_n=2, threat_on=False,
         # Parallel CPU encode (threat + neg legal-gen are python-chess bound).
         # Chunked Pool.map keeps peak at one 50k slice plus final tensors.
         from multiprocessing import Pool
-        payload = [(s[0], s[1], s[2], neg_mode, neg_n, threat_on, (s[4] if len(s) > 4 else 1.0)) for s in enc_rows]
+        payload = [(s[0], s[1], s[2], neg_mode, neg_n, threat_on, (s[4] if len(s) > 4 else 1.0), (s[5] if len(s) > 5 else [])) for s in enc_rows]
         X = np.empty((n, 104, 8, 8), np.uint8)
         F = np.empty(n, np.uint8); TT = np.empty(n, np.uint8)
         P = np.empty(n, np.uint8); CP = np.empty(n, np.float32)
@@ -336,7 +378,7 @@ def to_tensors(enc_rows, chunk=50000, neg_mode="none", neg_n=2, threat_on=False,
                     X[kept, 12:18] = threat_planes_stm(fen_s)
                 except Exception as ex:
                     fails[f"threat:{type(ex).__name__}"] += 1
-            if neg_mode == "random" and neg_n > 0:
+            if neg_mode in ("random", "bottom") and neg_n > 0:
                 try:
                     fen_s = r[0].split("|", 1)[0]
                     b = chess.Board(fen_s)
@@ -345,6 +387,11 @@ def to_tensors(enc_rows, chunk=50000, neg_mode="none", neg_n=2, threat_on=False,
                     mirrored = (b.turn == chess.BLACK)
                     pos = set(zip([x for x in pif if x != 255],
                                   [x for x in pit if x != 255]))
+                    # bottom mode: SF ranks 4-5 first (parsed to stm frame),
+                    # random fill after. promo ignored for exclusion (rare).
+                    pref = parse_neg_uci((r[5] if len(r) > 5 else []) if neg_mode == "bottom" else [], fen_s)
+                    pref = [(cf, ct, cp_) for (cf, ct, cp_) in pref
+                            if (cf, ct) not in pos][:neg_n]
                     # promo ignored for exclusion (rare); from/to collision
                     # is enough to avoid duplicating a positive.
                     legal = []
@@ -362,6 +409,9 @@ def to_tensors(enc_rows, chunk=50000, neg_mode="none", neg_n=2, threat_on=False,
                         seed = hashlib.md5(f"{fen_s}:{r[1]}:{neg_n}".encode()).hexdigest()
                         rng = random.Random(int(seed[:8], 16))
                         rng.shuffle(legal)
+                        for (cf, ct, cp_) in pref:
+                            if (cf, ct) not in [(c[0], c[1]) for c in legal]:
+                                legal.insert(0, (cf, ct, cp_))
                         filled = 0
                         for k in range(32):
                             if filled >= min(neg_n, len(legal)):
@@ -687,7 +737,7 @@ def main():
                     help="factorized=F[from]+T[to] baseline; cond=+MLP(h[from],h[to]) move-specific correction")
     ap.add_argument("--tier", default="nano", choices=["nano", "micro"],
                     help="nano=0.5M DepthNano/CondDepthNano; micro=2.5M CondMicroFiLM (requires --head cond: plain Micro has no depth conditioning)")
-    ap.add_argument("--neg-mode", default="none", choices=["none", "random"],
+    ap.add_argument("--neg-mode", default="none", choices=["none", "random", "bottom"],
                     help="random=append neg_n random legal non-top3 moves as 0-target candidates (contrastive denominator)")
     ap.add_argument("--neg-n", type=int, default=2)
     ap.add_argument("--threat", action="store_true",
@@ -704,6 +754,8 @@ def main():
                     help="model weights only (fresh optimizer/scheduler) — for finetunes on new splits, unlike --resume which restores opt state too")
     ap.add_argument("--pv-plies", type=int, default=0,
                     help="extra policy-only rows per chain from walking the top-1 PV (0=off/repro). Same-FEN group keys keep splits clean.")
+    ap.add_argument("--pv-plies-val", type=int, default=0,
+                    help="PV expansion for VAL rows (default 0 = root-only val: comparable across runs; PV skill is judged by probes, and full PV val blew 14GB RAM on 9M-row composites)")
     ap.add_argument("--mat-w", type=float, default=0.0,
                     help="material aux weight on Micro m_mat head (stm diff/39, labels free from FEN; 0=off/repro). Grounds piece values explicitly.")
     ap.add_argument("--value-loss", default="mse", choices=["mse", "huber"],
@@ -737,7 +789,7 @@ def main():
     print(f"rows: {len(rows)}", flush=True)
     _rss("after train load_all")
     if a.val_file:
-        va_rows = load_all(a.val_file, depths, dmap, mirror=False, pv_plies=a.pv_plies)
+        va_rows = load_all(a.val_file, depths, dmap, mirror=False, pv_plies=a.pv_plies_val)
         # val mirrors would leak across split; keep val unaugmented (honest).
         tr_rows = rows
         # drop any train FEN that appears in val (hash-split already disjoint,
@@ -746,7 +798,7 @@ def main():
         tr_rows = [r for r in tr_rows if r[3] not in val_fens]
         print(f"train {len(tr_rows)} / val {len(va_rows)} (pre-split files, FEN-disjoint)", flush=True)
     else:
-        tr_rows, va_rows = fen_split(rows, a.val_frac, a.seed)
+        tr_rows, va_rows = fen_split(rows, a.val_frac, a.seed)  # FEN-clean with PV rows too (shared r[3] group key)
         print(f"train {len(tr_rows)} / val {len(va_rows)} (FEN-disjoint)", flush=True)
     del rows
     import gc as _gc; _gc.collect()

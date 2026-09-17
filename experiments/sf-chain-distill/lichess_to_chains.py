@@ -90,10 +90,10 @@ def convert(rows, min_depth):
                           "pv": toks, "knodes": r["knodes"]})
         else:
             moves.sort(key=lambda m: -m["stm_cp"])
-            for i, m in enumerate(moves[:3]):
+            for i, m in enumerate(moves[:5]):
                 m.update(rank=i + 1, nodes=kn)
             out.append({"fen": fen, "depth": depth,
-                        "moves": [{k: m[k] for k in ("rank", "move", "stm_cp", "mate_stm", "pv", "nodes")} for m in moves[:3]]})
+                        "moves": [{k: m[k] for k in ("rank", "move", "stm_cp", "mate_stm", "pv", "nodes")} for m in moves[:5]]})
             continue
         dropped["group_illegal"] += 1
     return out, dropped

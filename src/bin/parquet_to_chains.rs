@@ -146,9 +146,12 @@ fn convert_group(fen: &str, depth: i64, kn: i64, rows: &[&PvRow], first_only: bo
         return None;
     }
     moves.sort_by(|a, b| b.1.cmp(&a.1));
+    // Keep up to 5 PVs: top-3 are soft-target positives, ranks 4-5 are
+    // hard negatives (SF-plausible wrong moves) for contrastive training
+    // (--neg-mode bottom). Groups with fewer PVs fall back to random negs.
     let chain_moves = moves
         .into_iter()
-        .take(3)
+        .take(5)
         .enumerate()
         .map(|(i, (mv, stm_cp, mate_stm, pv))| ChainMove {
             rank: (i + 1) as u8,

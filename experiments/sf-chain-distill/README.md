@@ -192,6 +192,16 @@ Pilot (200 fens, 8ep): blind-mixed d4/d6 top1 = 22/23% vs aware-mixed =
   UNDERPERFORMS single-shot policy (evade 67->53, hang 56->22.5): cpmAE ~150+
   values mislead 50-sim PUCT. Value quality is the binding constraint.
 
+## Full retrain re0 (2026-09-17, STAGED not started)
+- Recipe: from scratch, Micro-cond, sub5m-big 2.1M + school5 282k, bottom-PV
+  negatives (56% coverage, random fallback), PV-1 continuation rows,
+  threat + mirror (~9.6M rows), tanh + huber + mat-w 0.2, cosine, 8ep.
+- OOM saga (14GB box): 18.7M rows (PV-3) needs ~16GB — strings 5.8GB + val
+  2GB + 5.3GB/chunk. Cut to PV-1 (~9.6M, ~10GB peak), 24 chunks, 6 workers.
+  Structural fix queued: streaming load (never materialize strings/chunks).
+- Status: 3 OOM kills during setup, final config ready, launch deferred
+  (6h runtime) — run `out/re0.log` command when scheduled.
+
 ## Inference: bf16 + int8 + parallel (2026-09-17, `src/net.rs`)
 - Train: `--amp --amp-dtype bf16` (default; fp32 range, no loss scaling;
   `--amp-dtype fp16` = legacy GradScaler path).

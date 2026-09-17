@@ -1,4 +1,6 @@
 /target/
+experiments/*/*.jsonl
+experiments/*/out/
 training/*.tsv
 training/*.txt
 !training/requirements.txt

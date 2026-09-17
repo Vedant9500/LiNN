@@ -209,8 +209,9 @@ fn choose_move(
         return (dist[i].0, Some(stats));
     }
     let black_stm = board.side_to_move() == Color::Black;
-    let out = nn.forward(&net::encode_planes(board));
-    let mut logits = net::legal_logits(&out, black_stm, board, &legal);
+    let depth = if nn.n_depths > 0 { Some(nn.deepest_head()) } else { None };
+    let full = nn.forward_full(&net::encode_planes(board), depth);
+    let mut logits = nn.legal_logits_full(&full, black_stm, board, &legal);
     let i = if t <= 0.0 {
         policy::argmax_index(&logits)
     } else {

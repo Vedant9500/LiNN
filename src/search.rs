@@ -23,6 +23,29 @@ use crate::{net, policy};
 /// Implementations: [`ScalarEval`] (local net) and the GPU server client.
 pub trait Evaluator {
     fn evaluate(&mut self, batch: &[Vec<f32>]) -> Vec<net::NanoOutput>;
+
+    /// Depth-aware forward (deepest head). Default: depth-blind maps with no
+    /// features. Overridden by [`ScalarEval`] for local FiLM/cond nets.
+    fn evaluate_full(&mut self, batch: &[Vec<f32>]) -> Vec<net::FullOutput> {
+        self.evaluate(batch)
+            .into_iter()
+            .map(|out| net::FullOutput { out, feat: Vec::new() })
+            .collect()
+    }
+
+    /// Gather move logits (cond correction included when the evaluator serves
+    /// a cond-carrying net). Default: factorized gather. Overridden by
+    /// [`ScalarEval`]; server/mocks keep factorized (server-side cond would
+    /// need a protocol change — open, see FIXES_NEXT.md).
+    fn gather_logits(
+        &self,
+        full: &net::FullOutput,
+        black_stm: bool,
+        board: &cozy_chess::Board,
+        legal: &[cozy_chess::Move],
+    ) -> Vec<f32> {
+        net::legal_logits(&full.out, black_stm, board, legal)
+    }
 }
 
 /// Local evaluation, one forward per position. Correct, slow (~151 ms).
@@ -30,9 +53,65 @@ pub struct ScalarEval<'a> {
     pub net: &'a net::Nano,
 }
 
+/// Evaluator dispatch: remote GPU server or local net. Lets binaries (e.g.
+/// selfplay `--local`) run search without a server; the local arm serves the
+/// depth-aware path (FiLM deepest head + cond gather), the remote arm keeps
+/// the factorized protocol.
+pub enum AnyEval<'a> {
+    Remote(ServerEval),
+    Local(ScalarEval<'a>),
+}
+
+impl Evaluator for AnyEval<'_> {
+    fn evaluate(&mut self, batch: &[Vec<f32>]) -> Vec<net::NanoOutput> {
+        match self {
+            AnyEval::Remote(e) => e.evaluate(batch),
+            AnyEval::Local(e) => e.evaluate(batch),
+        }
+    }
+
+    fn evaluate_full(&mut self, batch: &[Vec<f32>]) -> Vec<net::FullOutput> {
+        match self {
+            AnyEval::Remote(e) => e.evaluate_full(batch),
+            AnyEval::Local(e) => e.evaluate_full(batch),
+        }
+    }
+
+    fn gather_logits(
+        &self,
+        full: &net::FullOutput,
+        black_stm: bool,
+        board: &cozy_chess::Board,
+        legal: &[cozy_chess::Move],
+    ) -> Vec<f32> {
+        match self {
+            AnyEval::Remote(e) => e.gather_logits(full, black_stm, board, legal),
+            AnyEval::Local(e) => e.gather_logits(full, black_stm, board, legal),
+        }
+    }
+}
+
 impl Evaluator for ScalarEval<'_> {
     fn evaluate(&mut self, batch: &[Vec<f32>]) -> Vec<net::NanoOutput> {
         batch.iter().map(|p| self.net.forward(p)).collect()
+    }
+
+    fn evaluate_full(&mut self, batch: &[Vec<f32>]) -> Vec<net::FullOutput> {
+        // Depth-blind files: None == old path exactly. FiLM files: deepest
+        // (fully-trained) head, per the staged-curriculum inference rule.
+        let depth = if self.net.n_depths > 0 { Some(self.net.deepest_head()) } else { None };
+        batch.iter().map(|p| self.net.forward_full(p, depth)).collect()
+    }
+
+    fn gather_logits(
+        &self,
+        full: &net::FullOutput,
+        black_stm: bool,
+        board: &cozy_chess::Board,
+        legal: &[cozy_chess::Move],
+    ) -> Vec<f32> {
+        // Factorized files: bit-exact fallback to legal_logits (tested).
+        self.net.legal_logits_full(full, black_stm, board, legal)
     }
 }
 
@@ -432,9 +511,9 @@ impl<E: Evaluator> Searcher<E> {
         });
         debug_assert!(!legal.is_empty(), "expand called on terminal node");
         let planes = net::encode_planes(&board);
-        let out = self.eval.evaluate(&[planes]).pop().unwrap();
-        let priors = policy::softmax_over_legal(&net::legal_logits(&out, flip, &board, &legal));
-        let value = wdl_value(&out.wdl);
+        let full = self.eval.evaluate_full(&[planes]).pop().unwrap();
+        let priors = policy::softmax_over_legal(&self.eval.gather_logits(&full, flip, &board, &legal));
+        let value = wdl_value(&full.out.wdl);
         // R3 policy narrowing (quiet-only): keep all tactical moves plus the
         // top-k quiet moves by prior. k==0 disables narrowing (tests, ablations).
         // Tactical flags are computed ONCE per move: is_tactical clones the

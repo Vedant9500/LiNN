@@ -24,7 +24,9 @@ fn main() {
     let black_stm = board.side_to_move() == cozy_chess::Color::Black;
     let planes = net::encode_planes(&board);
     let t0 = std::time::Instant::now();
-    let out = nn.forward(&planes);
+    let depth = if nn.n_depths > 0 { Some(nn.deepest_head()) } else { None };
+    let full = nn.forward_full(&planes, depth);
+    let out = &full.out;
     if dump {
         // Machine-readable parity dump: from(64) to(64) promo(5) wdl(3) cp(1).
         let mut v = Vec::with_capacity(137);
@@ -43,7 +45,7 @@ fn main() {
         legal.extend(pm);
         false
     });
-    let logits = net::legal_logits(&out, black_stm, &board, &legal);
+    let logits = nn.legal_logits_full(&full, black_stm, &board, &legal);
     let probs = policy::softmax_over_legal(&logits);
     let mut order: Vec<usize> = (0..legal.len()).collect();
     order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap());

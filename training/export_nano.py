@@ -5,6 +5,10 @@ Format (see src/net.rs, must stay in sync):
   magic 5B "LINN1" | u32LE n_tensors, then per tensor:
   u8 namelen | name | u8 ndim | ndim x u32LE dim | numel x f32LE (raw)
 
+Key remap: depth/cond subclasses store blocks as `self.blocks` (ModuleList),
+so their state_dicts carry `blocks.N.*`; the file format canonicalizes to
+`torso.N.*` (what Nano uses and Rust expects). film/cond_* keys pass through.
+
 No pickle/BLAS in Rust: plain f32 NCHW/Linear, convs biasless, no norm layers,
 so the port is bit-close (only float assoc-order differs, ~1e-6).
 
@@ -18,9 +22,16 @@ import torch
 MAGIC = b"LINN1"
 
 
+def canonical(k):
+    if k == "blocks" or k.startswith("blocks."):
+        return "torso" + k[len("blocks"):]
+    return k
+
+
 def main():
     inp, outp = sys.argv[1], sys.argv[2]
     sd = torch.load(inp, map_location="cpu", weights_only=True)
+    sd = {canonical(k): v for k, v in sd.items()}
     names = list(sd.keys())
     total = sum(v.numel() for v in sd.values())
     with open(outp, "wb") as f:

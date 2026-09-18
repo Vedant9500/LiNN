@@ -494,6 +494,36 @@ def candidate_logits(f, t, p, corr, PIF, PIT, PIP):
 MATE_CP_FLOOR = 50000.0  # |stm_cp| above this is a mapped mate (100000-100N); real evals never reach it
 
 
+def soft_wdl_from_cp(cp):
+    """cp (stm, float tensor) -> soft (p_win, p_draw, p_loss) [B,3].
+
+    Chains rows carry no game results (res 0.5 dummy -> wdl=draw always), so
+    the WDL head would train on a constant without this. Derive a calibrated
+    soft target from the teacher cp instead (Lc0/SF-WDL idea: decisive vs
+    drawish positions separate even at equal cp distance):
+      p_win  = sigmoid((cp-50)/150), p_loss = sigmoid((-cp-50)/150),
+      p_draw = clamp(1-p_win-p_loss, 0, 1), renormalized (≈17% draw at
+      equality, ~7% at +300, ~0% at +800 — dead zone ±50cp).
+    Mates (|cp|>floor) -> hard win/loss. No new labels needed.
+    Refs: official-stockfish/WDL_model, lc0 WDL head.
+    """
+    import torch as _t
+    ab = cp.abs()
+    pw = _t.sigmoid((cp - 50.0) / 150.0)
+    pl = _t.sigmoid((-cp - 50.0) / 150.0)
+    pd = (1.0 - pw - pl).clamp_min(0.0)
+    soft = _t.stack([pw, pd, pl], dim=1)
+    soft = soft / soft.sum(1, keepdim=True).clamp_min(1e-6)
+    hard_w = _t.zeros_like(soft)
+    hard_w[:, 0] = 1.0
+    hard_l = _t.zeros_like(soft)
+    hard_l[:, 2] = 1.0
+    is_mate = ab > MATE_CP_FLOOR
+    soft = _t.where(is_mate.unsqueeze(1) & (cp.unsqueeze(1) > 0), hard_w, soft)
+    soft = _t.where(is_mate.unsqueeze(1) & (cp.unsqueeze(1) < 0), hard_l, soft)
+    return soft
+
+
 def value_target(cp, mate_value="tanh"):
     """Value target in tanh space. tanh: tanh(cp/800) (mates saturate at 1.0,
     same as +15 pawns — no urgency gradient). urgency: mate rows map to
@@ -521,7 +551,8 @@ def candidate_ce_loss(f, t, p, corr, PIF, PIT, PIP, PIW):
 
 
 def run_epoch(m, T, opt, batch, aware, ent_coef=0.0, dev=None, use_cand=False,
-              scaler=None, mate_value="tanh", value_loss="mse", mat_w=0.0, amp_dtype="fp16"):
+              scaler=None, mate_value="tanh", value_loss="mse", mat_w=0.0, amp_dtype="fp16",
+              value_w=0.15, wdl_w=0.0):
     m.train()
     dev = dev or next(m.parameters()).device
     n = len(T["X"])
@@ -535,10 +566,10 @@ def run_epoch(m, T, opt, batch, aware, ent_coef=0.0, dev=None, use_cand=False,
         B = batch_to(T, idx, dev)
         opt.zero_grad()
         if use_amp:
-            ac = torch.cuda.amp.autocast(dtype=torch.bfloat16 if use_bf16 else torch.float16)
+            ac = torch.amp.autocast("cuda", dtype=torch.bfloat16 if use_bf16 else torch.float16)
             with ac:
-                lpol_mean, lval, lmat = _forward_losses(m, B, aware, is_cond, use_cand, ent_coef, mate_value, value_loss, mat_w)
-                loss = lpol_mean + 0.15 * lval
+                lpol_mean, lval, lmat, lwdl = _forward_losses(m, B, aware, is_cond, use_cand, ent_coef, mate_value, value_loss, mat_w, wdl_w)
+                loss = lpol_mean + value_w * lval + wdl_w * lwdl
                 if lmat is not None:
                     loss = loss + mat_w * lmat
             if use_bf16:
@@ -553,8 +584,8 @@ def run_epoch(m, T, opt, batch, aware, ent_coef=0.0, dev=None, use_cand=False,
                 scaler.step(opt)
                 scaler.update()
         else:
-            lpol_mean, lval, lmat = _forward_losses(m, B, aware, is_cond, use_cand, ent_coef, mate_value, value_loss, mat_w)
-            loss = lpol_mean + 0.15 * lval
+            lpol_mean, lval, lmat, lwdl = _forward_losses(m, B, aware, is_cond, use_cand, ent_coef, mate_value, value_loss, mat_w, wdl_w)
+            loss = lpol_mean + value_w * lval + wdl_w * lwdl
             if lmat is not None:
                 loss = loss + mat_w * lmat
             loss.backward()
@@ -564,7 +595,7 @@ def run_epoch(m, T, opt, batch, aware, ent_coef=0.0, dev=None, use_cand=False,
     return tot / n
 
 
-def _forward_losses(m, B, aware, is_cond, use_cand, ent_coef, mate_value="tanh", value_loss="mse", mat_w=0.0):
+def _forward_losses(m, B, aware, is_cond, use_cand, ent_coef, mate_value="tanh", value_loss="mse", mat_w=0.0, wdl_w=0.0):
     """Shared forward+loss (AMP-safe: no .item(), no scaler ops inside)."""
     corr = mat = None
     if is_cond:
@@ -596,6 +627,14 @@ def _forward_losses(m, B, aware, is_cond, use_cand, ent_coef, mate_value="tanh",
         # Grounds piece values (bishop=3 vs pawn=1) as a durable fact instead
         # of hoping eval correlation teaches it.
         lmat = F.mse_loss(mat, B["MAT"] / 39.0)
+    if wdl_w > 0.0 and wdl is not None:
+        # WDL head was dead (unpacked, never in loss): train it on a soft
+        # cp-derived target (chains rows have no game results). Separates
+        # decisive vs drawish positions; 0=off/repro.
+        _wt = soft_wdl_from_cp(B["CP"])
+        lwdl = (-(_wt * wdl.log_softmax(1)).sum(1) * B["VW"]).mean()
+    else:
+        lwdl = v.new_zeros(())
     if ent_coef > 0.0:
         # Anti-collapse reg (league --ent-coef): entropy bonus over the
         # from/to heads keeps the policy spread on 3x data.
@@ -603,15 +642,7 @@ def _forward_losses(m, B, aware, is_cond, use_cand, ent_coef, mate_value="tanh",
         ent = (-(f_.softmax(1) * f_.log_softmax(1)).sum(1)
                - (t_.softmax(1) * t_.log_softmax(1)).sum(1))
         lpol = lpol - ent_coef * ent
-    return lpol.mean(), lval, lmat
-    if ent_coef > 0.0:
-        # Anti-collapse reg (league --ent-coef): entropy bonus over the
-        # from/to heads keeps the policy spread on 3x data.
-        f_, t_ = outs[0], outs[1]
-        ent = (-(f_.softmax(1) * f_.log_softmax(1)).sum(1)
-               - (t_.softmax(1) * t_.log_softmax(1)).sum(1))
-        lpol = lpol - ent_coef * ent
-    return lpol.mean(), lval
+    return lpol.mean(), lval, lmat, lwdl.mean()
 
 
 @torch.no_grad()
@@ -625,7 +656,7 @@ def per_depth_agree(m, T, aware, depths, prefix="", dev=None, chunk=4096, use_ca
         sel = (T["D"] == di).nonzero(as_tuple=True)[0]
         if len(sel) == 0:
             continue
-        agree_n = top3_n = kl_sum = err = cnt = err_cnt = mat_err = mat_cnt = 0
+        agree_n = top3_n = kl_sum = err = cnt = err_cnt = mat_err = mat_cnt = sgn_n = 0
         for i in range(0, len(sel), chunk):
             B = batch_to(T, sel[i:i + chunk], dev)
             corr = bmat = None
@@ -672,23 +703,29 @@ def per_depth_agree(m, T, aware, depths, prefix="", dev=None, chunk=4096, use_ca
                 keep = (B["CP"].abs() <= MATE_CP_FLOOR).float() * vwmask
                 err += (((v - vt).abs() * keep).sum().item())
                 err_cnt += int(keep.sum().item())
+                sgn_n += ((((v > 0) == (vt > 0)) * keep).sum().item())
             else:
                 err += (((v - vt).abs() * vwmask).sum().item())
                 err_cnt += int(vwmask.sum().item())
+                sgn_n += ((((v > 0) == (vt > 0)) * vwmask).sum().item())
             cnt += len(B["X"])
             if bmat is not None:
                 mat_err += ((bmat - B["MAT"] / 39.0).abs().sum().item())
                 mat_cnt += len(B["X"])
         out[d] = (agree_n / max(1, cnt) * 100, err / max(1, err_cnt) * 800,
                   top3_n / max(1, cnt) * 100, kl_sum / max(1, cnt),
-                  mat_err / max(1, mat_cnt) * 39.0)
+                  mat_err / max(1, mat_cnt) * 39.0,
+                  sgn_n / max(1, err_cnt) * 100)
     return out
 
 
 def fmt(agree):
     parts = []
     for d, vals in sorted(agree.items()):
-        if len(vals) == 5:
+        if len(vals) == 6:
+            a, e, t3, kl, mm, sg = vals
+            parts.append(f"d{d}: top1={a:.1f}% top3={t3:.1f}% kl={kl:.2f} cpmAE~{e:.0f} mat~{mm:.2f} sign={sg:.1f}%")
+        elif len(vals) == 5:
             a, e, t3, kl, mm = vals
             parts.append(f"d{d}: top1={a:.1f}% top3={t3:.1f}% kl={kl:.2f} cpmAE~{e:.0f} mat~{mm:.2f}")
         elif len(vals) == 4:
@@ -716,7 +753,8 @@ def fen_split(rows, val_frac=0.1, seed=7):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--chains", default="out/scale10k.jsonl")
-    ap.add_argument("--mode", default="staged", choices=["blind", "aware-mixed", "staged"])
+    ap.add_argument("--mode", default="aware-mixed", choices=["blind", "aware-mixed", "staged"],
+                    help="aware-mixed=default (staged leaves transient garbage value on unseen heads: cpmAE 500-800 pre-stage; blind=ablation only)")
     ap.add_argument("--epochs-per-stage", type=int, default=3)
     ap.add_argument("--batch", type=int, default=256)
     ap.add_argument("--lr", type=float, default=3e-3)
@@ -760,6 +798,10 @@ def main():
                     help="material aux weight on Micro m_mat head (stm diff/39, labels free from FEN; 0=off/repro). Grounds piece values explicitly.")
     ap.add_argument("--value-loss", default="mse", choices=["mse", "huber"],
                     help="mse=repro; huber(delta=1.0) caps single-batch damage on bounded tanh targets (late-training value explosions like micfix ep8 loss 2608)")
+    ap.add_argument("--value-w", type=float, default=0.15,
+                    help="weight on cp-distill value loss (0.15=repro; 0.5 recommended on remix: value cpmAE 100-400 is the PUCT bottleneck, policy already learns)")
+    ap.add_argument("--wdl-w", type=float, default=0.0,
+                    help="weight on soft-WDL CE (cp-derived target, no new labels; 0=off/repro; 0.5 recommended: wakes the dead WDL head, separates decisive vs drawish)")
     ap.add_argument("--encode-workers", type=int, default=0,
                     help="parallel CPU encode processes for threat/neg rows (0=serial repro path). Compose with --seq-chunks for big data.")
     ap.add_argument("--schedule", default="none", choices=["none", "cosine"],
@@ -782,7 +824,9 @@ def main():
     mv = a.mate_value
     vl = a.value_loss
     mw = a.mat_w
-    print(f"depths: {depths} mirror={a.mirror} ent={a.ent_coef} wd={a.weight_decay} seq_chunks={a.seq_chunks} head={a.head} tier={a.tier} neg={a.neg_mode}x{a.neg_n} threat={a.threat} cand_loss={use_cand} pv={a.pv_plies}", flush=True)
+    vw = a.value_w
+    ww = a.wdl_w
+    print(f"depths: {depths} mirror={a.mirror} ent={a.ent_coef} wd={a.weight_decay} seq_chunks={a.seq_chunks} head={a.head} tier={a.tier} neg={a.neg_mode}x{a.neg_n} threat={a.threat} cand_loss={use_cand} pv={a.pv_plies} value_w={vw} wdl_w={ww}", flush=True)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"dev={dev}", flush=True)
     rows = load_all(a.chains, depths, dmap, mirror=a.mirror, pv_plies=a.pv_plies)
@@ -899,7 +943,7 @@ def main():
         start_ep = maybe_resume()
         sched = make_sched(len(T["X"]) // a.batch + 1) if T is not None else None
         for ep in range(start_ep, a.epochs_per_stage):
-            loss = run_epoch(m, T, opt, a.batch, aware=False, ent_coef=a.ent_coef, use_cand=use_cand, scaler=scaler, mate_value=mv, value_loss=vl, mat_w=mw, amp_dtype=adt)
+            loss = run_epoch(m, T, opt, a.batch, aware=False, ent_coef=a.ent_coef, use_cand=use_cand, scaler=scaler, mate_value=mv, value_loss=vl, mat_w=mw, amp_dtype=adt, value_w=vw, wdl_w=ww)
             if sched is not None:
                 sched.step()
             val_tick(f"blind ep{ep+1}", False)
@@ -928,7 +972,7 @@ def main():
                     _rss(f"ep{ep+1} chunk{ci} encoded")
                     print(f"[ep{ep+1} chunk {ci+1}/{a.seq_chunks}] train {len(Tc['X'])} rows...", flush=True)
                     tot += run_epoch(m, Tc, opt, a.batch, aware=True,
-                                     ent_coef=a.ent_coef, use_cand=use_cand, scaler=scaler, mate_value=mv, value_loss=vl, mat_w=mw, amp_dtype=adt) * len(Tc["X"])
+                                     ent_coef=a.ent_coef, use_cand=use_cand, scaler=scaler, mate_value=mv, value_loss=vl, mat_w=mw, amp_dtype=adt, value_w=vw, wdl_w=ww) * len(Tc["X"])
                     del Tc
                     _gc.collect()
                     _rss(f"ep{ep+1} chunk{ci} trained")
@@ -940,7 +984,7 @@ def main():
         else:
             sched = make_sched(len(T["X"]) // a.batch + 1)
             for ep in range(start_ep, a.epochs_per_stage):
-                loss = run_epoch(m, T, opt, a.batch, aware=True, ent_coef=a.ent_coef, use_cand=use_cand, scaler=scaler, mate_value=mv, value_loss=vl, mat_w=mw, amp_dtype=adt)
+                loss = run_epoch(m, T, opt, a.batch, aware=True, ent_coef=a.ent_coef, use_cand=use_cand, scaler=scaler, mate_value=mv, value_loss=vl, mat_w=mw, amp_dtype=adt, value_w=vw, wdl_w=ww)
                 if sched is not None:
                     sched.step()
                 val_tick(f"aware-mixed ep{ep+1}", True)
@@ -962,7 +1006,7 @@ def main():
             del sel
             print(f"--- stage d{d} ({len(Ts['X'])} rows, depths {sorted(allowed)}) ---", flush=True)
             for ep in range(a.epochs_per_stage):
-                loss = run_epoch(m, Ts, opt, a.batch, aware=True, ent_coef=a.ent_coef, use_cand=use_cand, scaler=scaler, mate_value=mv, value_loss=vl, mat_w=mw, amp_dtype=adt)
+                loss = run_epoch(m, Ts, opt, a.batch, aware=True, ent_coef=a.ent_coef, use_cand=use_cand, scaler=scaler, mate_value=mv, value_loss=vl, mat_w=mw, amp_dtype=adt, value_w=vw, wdl_w=ww)
                 sched.step()
                 val_tick(f"stage-d{d} ep{ep+1}", True)
                 save_ckpt(f"stage-d{d} ep{ep+1}", ep + 1)

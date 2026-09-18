@@ -28,9 +28,11 @@ from depth_nano import make_depth_map
 
 
 def load_model(pt, dev):
-    sd = torch.load(pt, map_location=dev, weights_only=True)
+    ck = torch.load(pt, map_location=dev, weights_only=False)  # ckpt-style ok
+    sd = ck.get("model", ck) if isinstance(ck, dict) else ck
     ch = sd["stem.weight"].shape[0]
-    m = (CondMicroFiLM(n_depths=5) if ch == 128 else CondDepthNano(n_depths=4)).to(dev)
+    nd = sd["film.weight"].shape[0] if "film.weight" in sd else 5
+    m = (CondMicroFiLM(n_depths=nd) if ch == 128 else CondDepthNano(n_depths=nd)).to(dev)
     # Raw .pts store blocks.* natively (only the Rust export canonicalizes to
     # torso.*). Strict load: a silent partial load once invalidated every
     # probe number (random torso scores above chance — never again).

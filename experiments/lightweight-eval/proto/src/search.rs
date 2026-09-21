@@ -13,8 +13,15 @@ use crate::eval::{KING_CP, evaluate};
 pub const Q_MATE: i32 = 100_000;
 const INF: i32 = 1_000_000;
 const Q_MAX_PLY: u32 = 16;
+/// P2c: full (all-evasion) search in check only below this qply. Deeper
+/// in-check nodes search captures/promotions only (see `qsearch`).
+pub const Q_EVASION_FULL_PLY: u32 = 2;
 
 static NODES: AtomicU64 = AtomicU64::new(0);
+/// P2c: optional per-move node cap (u64::MAX = unlimited). Honored by
+/// `qsearch`, `negamax_p2`, and the `search_p2` roots via [`cap_exceeded`];
+/// set through [`search_p2_capped`], which restores unlimited on return.
+static NODE_CAP: AtomicU64 = AtomicU64::new(u64::MAX);
 
 pub fn reset_nodes() {
     NODES.store(0, Ordering::Relaxed);
@@ -22,6 +29,15 @@ pub fn reset_nodes() {
 
 pub fn node_count() -> u64 {
     NODES.load(Ordering::Relaxed)
+}
+
+/// True once the active node cap (if any) is reached. Node counts only grow,
+/// so an abort observed in a child still holds at every ancestor: checking
+/// this after each child (before negating its score) propagates the abort
+/// without ever negating the ABORT sentinel.
+#[inline]
+fn cap_exceeded() -> bool {
+    NODES.load(Ordering::Relaxed) >= NODE_CAP.load(Ordering::Relaxed)
 }
 
 fn piece_cp(p: Piece) -> i32 {
@@ -159,10 +175,27 @@ fn qsearch(board: &Board, mut alpha: i32, beta: i32, ply: u32) -> i32 {
             alpha = stand;
         }
     }
-    let mut tact: Vec<Move> = legal
-        .into_iter()
-        .filter(|&m| in_check || is_tactical(board, m))
-        .collect();
+    let mut tact: Vec<Move> = if in_check && ply >= Q_EVASION_FULL_PLY {
+        // P2c: deep in-check nodes search tactical evasions only
+        // (captures incl. en passant, promotions). Chained full-evasion
+        // search to Q_MAX_PLY=16 fans out ~10-30x per check ply in open
+        // queen endgames (measured 69-166M nodes for one d3/d4 move);
+        // quiet evasions this deep are horizon noise. No stand pat: still
+        // in check, so an empty noisy set is a static-eval leaf.
+        let noisy: Vec<Move> = legal
+            .into_iter()
+            .filter(|&m| is_noisy(board, m))
+            .collect();
+        if noisy.is_empty() {
+            return stand;
+        }
+        noisy
+    } else {
+        legal
+            .into_iter()
+            .filter(|&m| in_check || is_tactical(board, m))
+            .collect()
+    };
     if tact.is_empty() {
         return alpha; // quiet: static eval stands
     }
@@ -170,7 +203,11 @@ fn qsearch(board: &Board, mut alpha: i32, beta: i32, ply: u32) -> i32 {
     for m in tact {
         let mut nb = board.clone();
         nb.play_unchecked(m);
-        let s = -qsearch(&nb, -beta, -alpha, ply + 1);
+        let raw = qsearch(&nb, -beta, -alpha, ply + 1);
+        if cap_exceeded() {
+            return ABORT;
+        }
+        let s = -raw;
         if s >= beta {
             return beta;
         }
@@ -432,10 +469,24 @@ fn qsearch_t(board: &Board, mut alpha: i32, beta: i32, ply: u32, ctx: &Ctx) -> i
             alpha = stand;
         }
     }
-    let mut tact: Vec<Move> = legal
-        .into_iter()
-        .filter(|&m| in_check || is_tactical(board, m))
-        .collect();
+    let mut tact: Vec<Move> = if in_check && ply >= Q_EVASION_FULL_PLY {
+        // P2c: same deep-evasion cap as `qsearch` (captures/promotions only;
+        // static-eval leaf when none). Keeps clocked search from burning its
+        // whole budget inside one checking line.
+        let noisy: Vec<Move> = legal
+            .into_iter()
+            .filter(|&m| is_noisy(board, m))
+            .collect();
+        if noisy.is_empty() {
+            return stand;
+        }
+        noisy
+    } else {
+        legal
+            .into_iter()
+            .filter(|&m| in_check || is_tactical(board, m))
+            .collect()
+    };
     if tact.is_empty() {
         return alpha;
     }
@@ -1123,7 +1174,11 @@ fn negamax_p2(
         return t;
     }
     if depth == 0 {
-        return qsearch(board, alpha, beta, 0);
+        let qs = qsearch(board, alpha, beta, 0);
+        if cap_exceeded() {
+            return ABORT;
+        }
+        return qs;
     }
     let alpha_orig = alpha;
 
@@ -1162,7 +1217,11 @@ fn negamax_p2(
     if flags.use_nmp && depth >= 3 && !in_check && !is_pv && has_nmp_material(board) {
         let r = if depth >= 6 { 3 } else { 2 };
         if let Some(nb) = board.null_move() {
-            let s = -negamax_p2(&nb, depth - 1 - r, -beta, -beta + 1, ply + 1, false, flags, tt_down(&mut tt), killers);
+            let raw = negamax_p2(&nb, depth - 1 - r, -beta, -beta + 1, ply + 1, false, flags, tt_down(&mut tt), killers);
+            if cap_exceeded() {
+                return ABORT;
+            }
+            let s = -raw;
             if s >= beta {
                 return s;
             }
@@ -1182,7 +1241,11 @@ fn negamax_p2(
         nb.play_unchecked(sm.m);
         let gives_check = !nb.checkers().is_empty();
         let s = if i == 0 || !flags.use_pvs {
-            -negamax_p2(&nb, depth - 1, -beta, -alpha, ply + 1, is_pv && i == 0, flags, tt_down(&mut tt), killers)
+            let raw = negamax_p2(&nb, depth - 1, -beta, -alpha, ply + 1, is_pv && i == 0, flags, tt_down(&mut tt), killers);
+            if cap_exceeded() {
+                return ABORT;
+            }
+            -raw
         } else {
             // PVS null window, possibly LMR-reduced. The first (PV) move
             // structurally never reduces, satisfying the "not PV" exclusion;
@@ -1195,22 +1258,36 @@ fn negamax_p2(
                 && !kill.contains(&Some(sm.m))
                 && tt_move != Some(sm.m);
             let r = if can_lmr { if depth >= 6 { 2 } else { 1 } } else { 0 };
-            let mut s = -negamax_p2(
-                &nb,
-                depth - 1 - r,
-                -alpha - 1,
-                -alpha,
-                ply + 1,
-                false,
-                flags,
-                tt_down(&mut tt),
-                killers,
-            );
+            let mut s = {
+                let raw = negamax_p2(
+                    &nb,
+                    depth - 1 - r,
+                    -alpha - 1,
+                    -alpha,
+                    ply + 1,
+                    false,
+                    flags,
+                    tt_down(&mut tt),
+                    killers,
+                );
+                if cap_exceeded() {
+                    return ABORT;
+                }
+                -raw
+            };
             if s > alpha && r > 0 {
-                s = -negamax_p2(&nb, depth - 1, -alpha - 1, -alpha, ply + 1, false, flags, tt_down(&mut tt), killers);
+                let raw = negamax_p2(&nb, depth - 1, -alpha - 1, -alpha, ply + 1, false, flags, tt_down(&mut tt), killers);
+                if cap_exceeded() {
+                    return ABORT;
+                }
+                s = -raw;
             }
             if s > alpha && s < beta {
-                s = -negamax_p2(&nb, depth - 1, -beta, -alpha, ply + 1, true, flags, tt_down(&mut tt), killers);
+                let raw = negamax_p2(&nb, depth - 1, -beta, -alpha, ply + 1, true, flags, tt_down(&mut tt), killers);
+                if cap_exceeded() {
+                    return ABORT;
+                }
+                s = -raw;
             }
             s
         };
@@ -1229,6 +1306,12 @@ fn negamax_p2(
         }
     }
 
+    if cap_exceeded() {
+        // Partial search (cap hit somewhere in the subtree): the score is a
+        // mix of completed and aborted lines — never store it in the TT and
+        // never let the caller mistake it for an exact/bound value.
+        return ABORT;
+    }
     if flags.use_tt {
         if let Some(t) = tt.as_mut() {
             let bound = if best <= alpha_orig {
@@ -1253,10 +1336,41 @@ pub fn search_p2(
     flags: SearchFlags,
     tt: Option<&mut TranspositionTable>,
 ) -> Option<(Move, i32)> {
+    search_p2_capped(board, depth, flags, tt, u64::MAX).0
+}
+
+fn set_node_cap(max_nodes: u64) {
+    NODE_CAP.store(max_nodes, Ordering::Relaxed);
+}
+
+/// Capped P2 root: identical to [`search_p2`], but the search aborts past
+/// `max_nodes` nodes and returns the best fully-completed root move so far
+/// with `capped=true` (`u64::MAX` disables the cap). If the very first root
+/// move aborts, the fallback is the first ordered move with score 0.
+/// Resets the node counter on entry and restores the unlimited cap on return.
+pub fn search_p2_capped(
+    board: &Board,
+    depth: u32,
+    flags: SearchFlags,
+    tt: Option<&mut TranspositionTable>,
+    max_nodes: u64,
+) -> (Option<(Move, i32)>, bool) {
     reset_nodes();
+    set_node_cap(max_nodes);
+    let out = search_p2_root(board, depth, flags, tt);
+    set_node_cap(u64::MAX);
+    out
+}
+
+fn search_p2_root(
+    board: &Board,
+    depth: u32,
+    flags: SearchFlags,
+    tt: Option<&mut TranspositionTable>,
+) -> (Option<(Move, i32)>, bool) {
     let legal = legal_moves(board);
     if terminal_value(board, legal.is_empty()).is_some() {
-        return None;
+        return (None, false);
     }
     let mut killers = Killers::new();
     let mut tt = tt;
@@ -1269,8 +1383,7 @@ pub fn search_p2(
     };
     let kill0 = [None, None]; // no killers exist before the first move is searched
     let sms = order_moves_p2(board, &legal, root_tt_move, kill0);
-    let mut best_mv = sms[0].m;
-    let mut best_s = -INF;
+    let mut best: Option<(Move, i32)> = None;
     let mut alpha = -INF;
     for (i, sm) in sms.iter().enumerate() {
         let mut nb = board.clone();
@@ -1280,25 +1393,46 @@ pub fn search_p2(
             NODES.fetch_add(1, Ordering::Relaxed);
             match terminal_value(&nb, legal_moves(&nb).is_empty()) {
                 Some(t) => -t,
-                None => -qsearch(&nb, -INF, -alpha, 0),
+                None => {
+                    let raw = qsearch(&nb, -INF, -alpha, 0);
+                    if cap_exceeded() {
+                        return (Some(best.unwrap_or((sms[0].m, 0))), true);
+                    }
+                    -raw
+                }
             }
         } else if i == 0 || !flags.use_pvs {
-            -negamax_p2(&nb, depth - 1, -INF, -alpha, 1, true, flags, tt_down(&mut tt), &mut killers)
+            let raw = negamax_p2(&nb, depth - 1, -INF, -alpha, 1, true, flags, tt_down(&mut tt), &mut killers);
+            if cap_exceeded() {
+                return (Some(best.unwrap_or((sms[0].m, 0))), true);
+            }
+            -raw
         } else {
-            let mut s = -negamax_p2(&nb, depth - 1, -alpha - 1, -alpha, 1, false, flags, tt_down(&mut tt), &mut killers);
+            let raw = negamax_p2(&nb, depth - 1, -alpha - 1, -alpha, 1, false, flags, tt_down(&mut tt), &mut killers);
+            if cap_exceeded() {
+                return (Some(best.unwrap_or((sms[0].m, 0))), true);
+            }
+            let mut s = -raw;
             if s > alpha {
-                s = -negamax_p2(&nb, depth - 1, -INF, -alpha, 1, true, flags, tt_down(&mut tt), &mut killers);
+                let raw2 = negamax_p2(&nb, depth - 1, -INF, -alpha, 1, true, flags, tt_down(&mut tt), &mut killers);
+                if cap_exceeded() {
+                    return (Some(best.unwrap_or((sms[0].m, 0))), true);
+                }
+                s = -raw2;
             }
             s
         };
-        if s > best_s {
-            best_s = s;
-            best_mv = sm.m;
-            if s > alpha {
-                alpha = s;
+        match best {
+            Some((_, bs)) if s <= bs => {}
+            _ => {
+                best = Some((sm.m, s));
             }
         }
+        if s > alpha {
+            alpha = s;
+        }
     }
+    let (best_mv, best_s) = best.expect("non-terminal position has a legal move");
     // Root store only when the full-window root is exact (no NMP/LMR); the
     // value helps only on exact position repeats sharing this table.
     if flags.use_tt && !flags.use_nmp && !flags.use_lmr {
@@ -1306,7 +1440,7 @@ pub fn search_p2(
             t.store(board.hash(), depth, Bound::Exact, adjust_store(best_s, 0), Some(best_mv));
         }
     }
-    Some((best_mv, best_s))
+    (Some((best_mv, best_s)), cap_exceeded())
 }
 
 #[cfg(test)]
@@ -1407,8 +1541,42 @@ mod p2_tests {
     }
 
     #[test]
-    fn tt_hit_returns_same_value() {
+    fn node_cap_aborts_with_best_so_far() {
         let _serial = super::test_serial();
+        // Tiny cap on an expensive position: must abort (capped=true) yet
+        // still return a legal best-so-far move. Kiwipete d3 visits well
+        // over 10k nodes.
+        let b = Board::from_str(KIWIPETE_FEN).unwrap();
+        let mut tt = TranspositionTable::with_default_size();
+        let (r, capped) = search_p2_capped(&b, 3, SearchFlags::p2_full(), Some(&mut tt), 10_000);
+        assert!(capped, "10k cap must fire on kiwipete d3");
+        assert!(legal_moves(&b).contains(&r.unwrap().0));
+        // Same via the no-TT parity path.
+        let (r, capped) = search_p2_capped(&b, 3, SearchFlags::p1_parity(), None, 10_000);
+        assert!(capped, "10k cap must fire on parity path too");
+        assert!(legal_moves(&b).contains(&r.unwrap().0));
+    }
+
+    #[test]
+    fn unlimited_cap_matches_search_p2() {
+        let _serial = super::test_serial();
+        // u64::MAX cap == plain search_p2 (move, score, and node count).
+        for (fen, depth) in [(STARTPOS_FEN, 3), (KIWIPETE_FEN, 2)] {
+            let b = Board::from_str(fen).unwrap();
+            let plain = search_p2(&b, depth, SearchFlags::p2_full(), None).unwrap();
+            let plain_nodes = node_count();
+            let (got, capped) =
+                search_p2_capped(&b, depth, SearchFlags::p2_full(), None, u64::MAX);
+            assert!(!capped, "unlimited cap must never fire ({fen} d{depth})");
+            let got = got.unwrap();
+            assert_eq!(got.0, plain.0, "move {fen} d{depth}");
+            assert_eq!(got.1, plain.1, "score {fen} d{depth}");
+            assert_eq!(node_count(), plain_nodes, "nodes {fen} d{depth}");
+        }
+    }
+
+    #[test]
+    fn tt_hit_returns_same_value() {        let _serial = super::test_serial();
         // Warmed-table re-search returns the same move+score as the cold run.
         let b = Board::from_str(SICILIAN_FEN).unwrap();
         let mut tt = TranspositionTable::with_default_size();

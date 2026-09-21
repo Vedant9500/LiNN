@@ -20,16 +20,19 @@
 //! Prints per-game lines plus a summary: W/L/D (P2 perspective), score with
 //! standard error and 95% CI, Elo difference with error bars, average
 //! nodes/move per side, TT hit stats, and a GATE PASS/FAIL line (PASS iff
-//! P2 score >= 50%; exit code 1 on FAIL).
+//! P2 score >= 50%; exit code 1 on FAIL). Safety rails: per-move 2M node cap
+//! (abort + best-so-far, FORFEIT-flagged), per-game elapsed in each game line,
+//! 300-ply cap (see MAX_PLIES).
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::str::FromStr;
 use std::time::Instant;
 
 use cozy_chess::{Board, Color, GameStatus, Move, Piece};
 
 use ab_proto::eval::evaluate;
-use ab_proto::search::{SearchFlags, node_count, search_p2};
+use ab_proto::search::{SearchFlags, node_count, search_p2_capped};
 use ab_proto::tt::TranspositionTable;
 
 const HAND_OPENINGS: [(&str, &str); 5] = [
@@ -42,6 +45,10 @@ const HAND_OPENINGS: [(&str, &str); 5] = [
 
 const MAX_PLIES: u32 = 300;
 const ADJUD_CP: i32 = 200;
+// P2c safety rail: per-move node cap. A search passing this aborts and plays
+// its best fully-completed root move (FORFEIT-flagged), so one pathological
+// position can never stall the gate again.
+const MAX_NODES_PER_MOVE: u64 = 2_000_000;
 
 fn legal_moves(board: &Board) -> Vec<Move> {
     let mut legal = Vec::with_capacity(32);
@@ -119,6 +126,8 @@ struct GameOutcome {
     p1_moves: u64,
     p2_nodes: u64,
     p2_moves: u64,
+    forfeits: u32,
+    elapsed_s: f64,
 }
 
 fn play_game(
@@ -133,7 +142,9 @@ fn play_game(
     let mut reps: HashMap<u64, u32> = HashMap::new();
     reps.insert(board.hash(), 1);
     let (mut p1_nodes, mut p1_moves, mut p2_nodes, mut p2_moves) = (0u64, 0u64, 0u64, 0u64);
+    let mut forfeits = 0u32;
     let mut plies = 0u32;
+    let game_t0 = Instant::now();
     // White-relative result: +1 white wins, -1 black wins, 0 draw.
     let white_result = loop {
         let legal = legal_moves(&board);
@@ -165,16 +176,28 @@ fn play_game(
             };
         }
         let p2_turn = (board.side_to_move() == Color::White) == p2_white;
-        let mv = if p2_turn {
-            search_p2(&board, p2_depth, SearchFlags::p2_full(), Some(tt))
-                .expect("non-terminal position must have a move")
-                .0
+        let (mv, capped) = if p2_turn {
+            let (r, capped) =
+                search_p2_capped(&board, p2_depth, SearchFlags::p2_full(), Some(tt), MAX_NODES_PER_MOVE);
+            (r.expect("non-terminal position must have a move").0, capped)
         } else {
-            search_p2(&board, p1_depth, SearchFlags::p1_parity(), None)
-                .expect("non-terminal position must have a move")
-                .0
+            let (r, capped) =
+                search_p2_capped(&board, p1_depth, SearchFlags::p1_parity(), None, MAX_NODES_PER_MOVE);
+            (r.expect("non-terminal position must have a move").0, capped)
         };
         let nodes = node_count();
+        if capped {
+            // Safety rail fired: best-so-far played, flag the game line and
+            // leave a per-move marker with the position for diagnosis.
+            forfeits += 1;
+            println!(
+                "FORFEIT {} ply={plies} nodes={nodes} move={}{} fen={board}",
+                if p2_turn { "P2" } else { "P1" },
+                mv.from,
+                mv.to,
+            );
+            std::io::stdout().flush().ok();
+        }
         if p2_turn {
             p2_nodes += nodes;
             p2_moves += 1;
@@ -204,6 +227,8 @@ fn play_game(
         p1_moves,
         p2_nodes,
         p2_moves,
+        forfeits,
+        elapsed_s: game_t0.elapsed().as_secs_f64(),
     }
 }
 
@@ -222,7 +247,11 @@ fn main() {
     let p2_depth: u32 = arg_val(&args, "p2-depth", "4").parse().expect("--p2-depth D");
     let seed: u64 = arg_val(&args, "seed", "12648430").parse().expect("--seed S");
     let book_plies: u32 = arg_val(&args, "book-plies", "6").parse().expect("--book-plies K");
-    assert!(games > 0 && games % 2 == 0, "--games must be a positive even number");
+    // Series offset: game series index is `i + start_index` (opening pick and
+    // color alternation derive from it), so a 50-game series can be run in
+    // contiguous chunks across invocations with one seed.
+    let start_index: usize = arg_val(&args, "start-index", "0").parse().expect("--start-index N");
+    assert!(games > 0, "--games must be positive (color balance holds over a full even series)");
 
     let mut openings: Vec<(String, Board)> = HAND_OPENINGS
         .iter()
@@ -241,11 +270,13 @@ fn main() {
     let mut tt = TranspositionTable::with_default_size();
     let t0 = Instant::now();
     let (mut w, mut d, mut l) = (0u32, 0u32, 0u32);
+    let mut forfeits_total = 0u32;
     let mut scores: Vec<f64> = Vec::with_capacity(games);
     let (mut p1_nodes, mut p1_moves, mut p2_nodes, mut p2_moves) = (0u64, 0u64, 0u64, 0u64);
     for i in 0..games {
-        let (ref name, ref opening) = openings[(i / 2) % openings.len()];
-        let p2_white = i % 2 == 0;
+        let series_i = i + start_index;
+        let (ref name, ref opening) = openings[(series_i / 2) % openings.len()];
+        let p2_white = series_i % 2 == 0;
         let g = play_game(opening, p2_white, p1_depth, p2_depth, &mut tt);
         match g.p2_score {
             1.0 => w += 1,
@@ -257,9 +288,10 @@ fn main() {
         p1_moves += g.p1_moves;
         p2_nodes += g.p2_nodes;
         p2_moves += g.p2_moves;
+        forfeits_total += g.forfeits;
         println!(
-            "game {:>3}/{games}: {name:<9} P2({}) {:<4} {} plies (nodes P1 {} / P2 {})",
-            i + 1,
+            "game {:>3}: {name:<9} P2({}) {:<4} {} plies (nodes P1 {} / P2 {}) {:.1}s{}",
+            series_i + 1,
             if p2_white { "w" } else { "b" },
             if g.p2_score == 1.0 {
                 "1-0"
@@ -271,7 +303,14 @@ fn main() {
             g.plies,
             g.p1_nodes,
             g.p2_nodes,
+            g.elapsed_s,
+            if g.forfeits > 0 {
+                format!(" FORFEITx{}", g.forfeits)
+            } else {
+                String::new()
+            },
         );
+        std::io::stdout().flush().ok();
     }
     let n = games as f64;
     let score = w as f64 + d as f64 * 0.5;
@@ -295,6 +334,7 @@ fn main() {
         p2_nodes / p2_moves.max(1),
     );
     println!("TT: {hits} hits / {stores} stores");
+    println!("forfeits (2M node-cap aborts): {forfeits_total}");
     println!("wall {:.1}s", t0.elapsed().as_secs_f64());
     if mean >= 0.5 {
         println!("GATE: PASS (P2 {score} >= {games}/2)");

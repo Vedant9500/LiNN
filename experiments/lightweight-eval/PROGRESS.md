@@ -72,3 +72,32 @@
   (tt.rs/p2_tests) appeared concurrently in-tree; its p1_parity + nmp tests
   fail independent of this change (both sides of those comparisons use the
   same evaluate(), so eval cannot cause their node-count divergence).
+- 2026-09-21: P2c sparring-stall fix (branch `p2c-sparring-fix`; only
+  `proto/src/search.rs` + `proto/src/bin/sparring.rs` touched).
+  STALL: 50-game gate played games 1-5 in ~1-2 min then hung 10+ min on
+  game 6 (series 6, ruy P2-black). A temporary per-move tracer (removed
+  afterwards) showed game 6 reaching a queen endgame where single moves cost
+  60-112M nodes / 22-45s each: ply 74 P2-full d4
+  `7Q/8/3p4/1p3K2/6p1/3k2P1/8/8 b - - 0 40` = 69.0M nodes / 26.1s, ply 78
+  P2-full d4 `8/8/3p4/8/1pk3K1/6P1/1Q6/8 b - - 0 42` = 111.8M / 45.5s; same
+  FENs at P1-parity d3 = 44.8M / 15.1s, P1 d4 = 166.4M / 58.9s. No stall root
+  was itself in check: the fan-out is inside the tree — P2b qsearch searches
+  ALL evasions with no stand-pat cutoff to Q_MAX_PLY=16, so open queen
+  endgames chain checking evasions at ~10-30x fan-out per check ply.
+  FIX (`search.rs`): `Q_EVASION_FULL_PLY=2` — full evasion search only below
+  qply 2 in check; deeper in-check nodes search captures/promotions only
+  (static-eval leaf when none), applied to `qsearch` and `qsearch_t`. After:
+  9.8k/7.4k nodes (P1-d4/P2-d4) on the 69M FEN, <=4.7k on the 112M FEN
+  (~10,000x collapse; best move shifted b5b4 -> d3c4 at -827 vs -826,
+  horizon noise). All 40 pre-existing tests green with NO pin updates (the
+  cap never triggers on pinned positions); +2 new node-cap tests (42/42
+  debug and release).
+  RAILS (`sparring.rs`): per-move 2M node cap via new `search_p2_capped`
+  (aborts past the cap, plays best fully-completed root move; per-move
+  FORFEIT line + flag on the game line; aborted subtrees never touch the TT;
+  cap checks sit before every score negation so the ABORT sentinel is never
+  negated); per-game elapsed added to each game line; 300-ply cap kept.
+  VERIFY: reproducer `--games 2 --start-index 4` completes in 1.9s with 0
+  forfeits; 20-game gate completes in 11.6s wall with REAL score 13.5/20
+  (67.5%, +8 =11 -1, Elo +127 +/-52, GATE PASS), nodes/move P1 9427 vs
+  P2 16104.

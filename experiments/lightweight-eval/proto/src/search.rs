@@ -1093,6 +1093,11 @@ impl SearchFlags {
     pub fn p2_no_tt() -> Self {
         Self { use_tt: false, ..Self::p2_full() }
     }
+    /// Scaling ablation (b): full P2 with BOTH NMP and LMR off (PVS+TT kept).
+    /// Isolates whether depth-scaling pathology comes from the reductions.
+    pub fn p2_no_nmp_lmr() -> Self {
+        Self { use_nmp: false, use_lmr: false, ..Self::p2_full() }
+    }
 }
 
 /// Two killer moves per ply (quiet beta-cutoff moves). Active iff `use_lmr`.

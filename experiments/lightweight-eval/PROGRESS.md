@@ -313,3 +313,172 @@
   (c) white->stm label conversion to match tuner protocol (first attempt ran
   white-relative targets vs stm predictions: K slammed to 0.10 bound, corr
   0.03; fixed: corr 0.455, K interior).
+
+## 2026-09-22 — P3b-retry: un-break PST knobs + residual features + refit (branch `p3b-retry`; never touched `src/`, `training/`, `nets/`, root Cargo, GOAL.md/README/ROADMAP; `proto/` + `p3/` + this file only; same 200k chain labels, no new data)
+- KNOB FIX (audit bug): 6 PST anchors were unlearnable — `feats` +1-unit steps
+  vs integer `t*(100+s)/100` needs |t|>=100 (max table 80), gradient exactly 0
+  (confirmed: all-6 PST feature columns all-zero over 200k rows). Fix: each
+  unit is now 10% (`t*(100+10*s)/100`), bounds ±50 -> ±5 (same ±50%
+  amplitude); at s=0 the factor is exactly 100/100 so
+  `params_default_matches_legacy` still green. Post-fix all 6 move
+  `evaluate()` at ±1 (new `pst_knobs_perturb_at_unit_step` test); all 48
+  feature columns now carry signal (min 1406 queen_eg rows, PST-rook 3124).
+- FEATURES (`proto/src/eval.rs`, all in `EvalParams` LEN 30->48, defaults =
+  legacy behavior): (a) king safety — enemy attack units N/B=2,R=3,Q=5 on the
+  king zone + fixed S-curve `SAFETY_TABLE` 0..500cp (/8 amplitude) + storm-lite
+  (advanced enemy pawns on king files, cap 4), S-curve gated on >=2 attackers
+  or queen, tapered MG+EG (`king_safety_mg/eg`, `king_storm_mg/eg`);
+  (b) passer refinement — center-file ramp `PASSER_FILE_W` a..h 0,1,2,3,3,2,1,0
+  (mg+eg) + EG king proximity (own-king support 7-chebyshev, foe blockade of
+  the front square subtracted); (c) taper splits — tempo_eg, bishop_pair_eg,
+  rook_open/half_eg, mob_n/b/r/q_eg (def = legacy shared slope), isolated_eg,
+  doubled_eg (def 0). New tests: `taper_split_knobs_move_eval`,
+  `king_safety_terms_move_eval` (incl. gate-shut lone minor),
+  `passer_refinement_moves_eval`. Bins (`feats`/`score_with`/`agree`/
+  `gate_tuned`) + `tune.py` now dimension-generic (NPAR=48); `tune.py` also
+  writes `val_phase.txt`, `metrics_exact.py` reports OP/MG/EG clip-MAE.
+  DEVIATION: queen PST test FEN drops the black queen (symmetric ±1 truncation
+  steps cancelled exactly); storm-MG test uses e7->e4 (startpos king is e1).
+- REFIT (same pipeline, same files/split: train 170575 / val 29425): K refit
+  interior K=0.3701129165723377 (bit-identical to P3b). Tuned e.g. tempo 18,
+  pair 25, mob_mg 6/12/12/4, mob_eg 12/10/4/4, safety 3/2, ownking 1,
+  pst_pawn -2, isolated -28, doubled -16. EXACT val (`score_with`, rescore
+  second pass identical, PASS): sigma-MSE 0.026134 -> 0.024854 (-4.9%),
+  clip-MAE 129.03 -> 131.26cp (+2.2, REGRESSED); phase MAE deltas EG +6.46
+  (n=4059), MG +1.34 (n=2517), OP +1.57 (n=22849). Calibration ECE init
+  0.0058 vs tuned 0.0067. Stretch |tuned-init| median 30 / p90 85 / mean 39.4.
+  Agreement d2/2000: moves 63.30%, exact 3.35%, mean|ds| 34.29cp. GATE 200g d3
+  (seed 24680): +27 =132 -41, 93/200 (46.5%), se 0.0205, CI +/-4.0%,
+  Elo -24 +/-14, nodes DEF 12210 vs TUNED 13155, forfeits 1/2, wall 140.1s —
+  FAIL. NO promotion (needs MAE >5cp better AND >=50%; got +2.2 worse, 46.5%).
+  Honest read: features fixed the blindness (MSE -4.9%) but Texel sigma-MSE
+  still trades point-MAE; eval remains statistically tied with default.
+- ARTIFACTS: `p3/tuned_2026-09-22.json`, `p3/data/feats_chain_retry.tsv`,
+  `p3/data/full_out_retry/` (K, params, tune/rescore/metrics/calibrate/agree/
+  gate logs, val splits + phases). Tests: proto 47 lib + 1 calibrate green in
+  BOTH debug and release (43 pre-existing + 4 new).
+
+## 2026-09-21 — PGN exporter: P2-full self-play game for Lichess analysis (branch `p3b-retry`; `proto/src/bin/play_pgn.rs` + `pgn/` + this file only; never `src/`, `training/`, `nets/`, root Cargo, GOAL.md/README/ROADMAP)
+- NEW BIN `proto/src/bin/play_pgn.rs`: P2-full vs P2-full (`SearchFlags::p2_full()`,
+  one shared TT), seeded LCG book (`--book-plies`, default 6, `--seed`) from
+  startpos, fixed `--depth` (default 4); sparring.rs adjudication
+  (mate/stalemate/fifty/insufficient/threefold/300-ply + 200cp eval) + 2M
+  node-cap rail; progress to stderr. Writes `pgn/GAME_<seed>.uci` (book+game
+  UCI moves one per line, `# book:`/`# TERM`/`# RESULT` comments).
+- NEW SCRIPT `pgn/uci_to_pgn.py` (stdlib + python-chess, UCI-movetext fallback):
+  emits `GAME_<seed>.pgn` (Event/Site/Date/Round/White/Black/Result tags,
+  White=Black="LiNN-AB-P2", SAN movetext, result) next to the .uci.
+- RUN (seed 1790007791, depth 4): `pgn/GAME_1790007791.pgn`, 109 moves, 1-0
+  (white mates Re5#), book f2f4 f7f5 e2e3 h7h6 f1d3 e7e5, 0 forfeits, wall ~2s.
+  Verified: python-chess read-back 109 moves, Result 1-0, final position mate.
+- Tests: proto `cargo test` green (47 lib + 1 calibrate, 0 failed).
+
+## 2026-09-21 — Depth-6 sibling game + P2-full scaling study (branch `p3b-retry`; `proto/src/bin/scalebench.rs` + `pgn/` + this file only)
+- SIBLING GAME (same seed 1790007791, same 6-ply book f2f4 f7f5 e2e3 h7h6 f1d3 e5, depth 6):
+  `pgn/GAME_1790007791_d6.uci`/`.pgn`, 73 plies, 1-0 (mate Bg7#), 0 forfeits,
+  wall 4.4s (release). DIVERGENCE ply 9 (White 5th): d4 game 5.fxe5 (f4e5),
+  d6 game 5.Qh4+ (h5h4). D6 line: 4.Qh5+ Ke7 5.Qh4+ g5 6.fxg5 d5 ... 37.Bg7#.
+  Verified: python-chess read-back 73 plies, final position checkmate.
+  (Bin writes CWD-relative `experiments/lightweight-eval/pgn/` — run from repo
+  root; a stray CWD-relative run was moved to `GAME_*_d6` so the d4 files are
+  untouched, md5-verified.)
+- SCALING (new bin `proto/src/bin/scalebench.rs`, release, fresh TT per depth,
+  P2-full, no depth hit the 60s stop): nodes / ms per depth:
+  startpos d1-8: 50/0.1, 570/0.2, 2476/1.3, 9707/4.7, 28690/12.7, 80980/41.4,
+    255363/137.0, 548585/290.4 (~1.9M NPS).
+  kiwipete d1-8: 4412/4.0, 10536/8.4, 34025/24.9, 174531/128.5, 1092270/785.5,
+    2195341/2029.1, 5356292/7759.3, 12000260/17586.9 (~0.7M NPS, qsearch-heavy).
+- b_eff=(nodes_d/nodes_{d-2})^0.5: startpos 7.04/4.13/3.40/2.89/2.98/2.60
+  (d3-d8); kiwipete 2.78/4.07/5.67/3.55/2.21/2.34. Last-step b: 2.60 / 2.34.
+- EXTRAPOLATION (last-step b, measured NPS): startpos d10 ~3.7M nodes ~2s,
+  d12 ~25M ~13s, d14 ~170M ~90s; kiwipete d10 ~66M ~96s, d12 ~359M ~9min,
+  d14 ~2.0B ~50min.
+- SF19 COMPARISON: SF bench 16 4 13 = 6.1M NPS on this box and reaches d12-14
+  in ms because b_eff~1.5-2 via heavy pruning + NNUE ordering. Ours: ~1.9M NPS
+  (startpos) / ~0.7M (kiwipete) with b_eff~2.3-2.6. Honest read: our eval is
+  microseconds/node (cheap per node); we lose on nodes-per-depth (weak
+  pruning/ordering), secondarily on NPS — not on per-node eval cost.
+
+## 2026-09-21 — P2-full depth scaling: d6 vs d4 same-engine match (branch `p3b-retry`; `proto/src/bin/sparring.rs` + `proto/src/search.rs` + this file only)
+- FLAG (`sparring.rs`): `--both-full` fields the SAME `--p2-config` flag set on
+  both sides at `--p1-depth` vs `--p2-depth`, each side its own 16MB TT
+  (cleared per game, no cross-depth contamination), strict color alternation
+  (`p2_is_white(i)=i%2==0`). Default (flag absent) is move-for-move the old
+  gate (P1 side still `p1_parity`+no TT; unused second table contributes zero
+  hits/stores). Also adds `--p2-config no-nmp-lmr` (new
+  `SearchFlags::p2_no_nmp_lmr`: NMP+LMR off, PVS+TT kept) as the scaling
+  ablation (b); ablation (a) reuses existing `no-tt`.
+- TESTS: +2 in `sparring.rs` (`both_full_agrees_with_p2_full_on_fixture`:
+  same flags+depth+own fresh TT => same move on Kiwipete d3;
+  `colors_alternate_and_balance`: strict alternation, 50/50 over 100).
+  Proto `cargo test` green (47 lib + 1 calibrate + 2 sparring).
+- MATCH (release, seed 12648430 — same family as prior gates, 50 openings =
+  5 hand + 45 seeded 6-ply book, P2=d6 vs P1-side=d4 both P2-full):
+  `sparring -- --games 100 --p1-depth 4 --p2-depth 6 --both-full`:
+  P2(d6) +62 =35 -3, 79.5/100 (79.5%), 95% CI +/-5.4%, Elo +235 +/-29,
+  GATE PASS. Nodes/move: d4 21552 vs d6 216150 (~10.0x for +2 ply).
+  TT 9077989 hits / 31749118 stores. Forfeits: 65 (all d6 side, 2M cap).
+  Wall 588.2s.
+- VERDICT: HEALTHY. d6 beats d4 decisively (+235 Elo, far above the +100-ish
+  bar) — the d6-ACPL anecdote was line noise, not a scaling pathology.
+  NO ablation run (criteria: run only if d6 <= d4). Forfeits concentrate on
+  the d6 side as expected (deeper search hits the 2M rail first) without
+  costing it the match. If scaling is ever re-questioned, the single next
+  ablation is (a) `--p2-config no-tt` both-full 20 games (TT bug is the
+  cheaper suspect: shared-key collisions scale with depth).
+
+## 2026-09-22 — P4a SPSA loop infra + pilot (branch `p4a-spsa`; `proto/src/bin/spsa_match.rs` + `p4/` + this file only; never `src/`, `training/`, `nets/`, root Cargo, GOAL.md/README/ROADMAP)
+- PARAM VECTOR: float theta(48) in `PARAM_NAMES` order, engine files are
+  round+clamp to `PARAM_BOUNDS` (`p4/spsa.py`). Per-param base step
+  `c_base = max(1, round(0.05*max(|default|,(hi-lo)/2,20)))` =
+  [5,5,16,16,16,16,25,25,49,49,1,2,2,2,2,2,1x...] (material 5/16/25/49,
+  everything else 1-2). Floor 1 = perturbation-visibility floor: knob tests
+  prove all 48 knobs move `evaluate()` at +/-1, and the PST audit proved
+  sub-1 steps are dead in integer math. Gains Spall/report-02:
+  `a_k = 0.5/(k+1+10)^0.602`, `c_ik = c_base/(k+1)^0.101`.
+  DEVIATION (documented in code): update scaled by c_base (step in
+  normalized phi=theta/c_base units) — textbook `theta += a*g` would freeze
+  queen-scale params (c~49 moves 1/50th of pawn-scale per iter, rounding
+  kills them); with scaling every param moves ~a_k*y/2 of its own unit.
+- GAME PAIRS: new bin `proto/src/bin/spsa_match.rs` (gate_tuned pattern:
+  fixed d3 both sides, p1_parity, no TT, strict PLUS-white alternation,
+  2M rail, 300-ply cap adjudicated by DEFAULT eval, seeded LCG book from
+  the 24680 family, per-iter seed 24680+1000*(k+1)). PLUS=theta+c*delta vs
+  MINUS=theta-c*delta, Bernoulli +/-1 (rng seed 7); `SPSA_SCORE` line parsed
+  by driver; exit always 0 (lopsided split is data). +1 test
+  (`plus_colors_alternate_and_balance`).
+- PILOT 10 iters x 20 games = 200 games (spec's "400" double-counts: +vs-
+  played directly, each game IS the two-sided measurement), wall 123s.
+  Plus scores/20: 10, 9, 9.5, 10, 10.5, 10.5, 11, 10.5, 12.5, 8.5 (noise
+  around 50%, plus lean mid-run, iter 9 y=-3). Step norms (c-units)
+  0-1.84, drift 0 -> 2.99 c-units monotonic-ish, no param hit a bound
+  (final e.g. pawn 98, queen 1006/964, pair 49, safety 1/0) — STABLE, no
+  explosion. Log `p4/pilot/spsa.jsonl` (iter, a_k, c_decay, seed,
+  score+/-, y, delta, theta, step_norm, drift) + per-iter theta/plus/minus
+  .txt = drift-plot data. Best `p4/spsa_best.json` (p3-tuned schema).
+- VERIFICATION GATE (final vs DEFAULT, gate_tuned, 100 games d3, seed 97531,
+  fresh book): +13 =76 -11, 51/100 (51.0%), se 0.0246, CI +/-4.8%,
+  Elo +7 +/-17, nodes DEF 10597 vs TUNED 9868, forfeits 0/0, wall 56.5s —
+  nominal PASS (>=50%) but statistical wash (CI straddles 50%). Report only,
+  NO promotion (needs margin over 200+ games with CI clear of 50%).
+- LEAGUE-GATE FEASIBILITY (research, no code): VERDICT = NO-GO on direct
+  integration, adapted gate instead. (1) `training/league.py` members are
+  `{name, .pt torch weights, exported .bin, arch, PUCT hyper}`; games run
+  through `target/release/selfplay` + `training/eval_server.py` (torch GPU,
+  104-plane -> policy/value TCP protocol) and tactics through
+  `target/release/tactics` on EPD suites; promotion needs H2H +100 Elo
+  CI>0, tactics-no-regress, handicap>=40%, pareto, budget. (2) The AB proto
+  has no net to field: no .pt/.bin, doesn't speak the eval-server protocol,
+  runs alpha-beta not PUCT sims — and `nets/` is EMPTY (nothing to serve).
+  An adapter would mean a foreign-engine mode in `selfplay.rs` + `league.py`
+  (both `src/`+`training/`, out of scope and the wrong direction — league
+  measures net strength). ADAPTED GATE (justification: league philosophy is
+  "game results are the only strength signal; loss never promotes" — same
+  signal SPSA optimizes): (a) SPSA vector beats P2-default AB over 200+
+  games d3 with 95% CI clear of 50% (this pilot's 51.0% +/-4.8% does NOT
+  clear it); (b) zero forfeit/node regression vs default (this pilot:
+  0/0, 9868 vs 10597 nodes/move ✓); (c) agreement-vs-default sanity (no
+  tactical collapse, P3-style agree numbers). Tactics-suite half has no AB
+  runner yet (no EPD bin in proto) — deferred to P4b, not faked here.
+- Tests: proto `cargo test` green 47 lib + 2 sparring + 1 spsa_match + 1
+  calibrate (51 total, debug). Total wall ~3 min (123s pilot + 56.5s gate).

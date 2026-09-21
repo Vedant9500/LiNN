@@ -10,7 +10,7 @@ PARAM_BOUNDS + coordinate hill-climb polish on TRAIN (val stays clean).
 
 Inputs: feats TSV (game_id, fen, phase, q0, f0..f29 space-separated) +
         annotated TSV (fen, sf_cp, phase).
-Outputs: tuned_params.txt (30 ints), metrics printed (train/val sigma-MSE
+Outputs: tuned_params.txt (NPAR ints), metrics printed (train/val sigma-MSE
          + clip-MAE, linear model). Exact numbers via score_with binary.
 Usage: tune.py <feats> <annotated> <outdir> [--epochs N --lr X]
 """
@@ -22,16 +22,23 @@ import numpy as np
 
 DEFAULT = np.array(
     [100, 100, 325, 325, 325, 325, 500, 500, 975, 975, 12, 50,
-     0, 0, 0, 0, 6, 5, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0, -20, -15],
+     0, 0, 0, 0, 6, 5, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0, -20, -15,
+     0, 0, 0, 0, 6, 5, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     dtype=float)
 BOUNDS = np.array(
     [(80, 130), (80, 130), (280, 360), (280, 360), (280, 360),
      (280, 360), (450, 550), (450, 550), (900, 1050), (900, 1050),
      (0, 30), (0, 100), (0, 60), (0, 60), (-30, 60),
      (-30, 60), (0, 12), (0, 12), (0, 12), (0, 12), (0, 30),
-     (0, 6), (-50, 50), (-50, 50), (-50, 50),
-     (-50, 50), (-50, 50), (-50, 50), (-50, 0),
-     (-40, 0)], dtype=float)
+     (0, 6), (-5, 5), (-5, 5), (-5, 5),
+     (-5, 5), (-5, 5), (-5, 5), (-50, 0),
+     (-40, 0), (0, 30), (0, 100), (0, 60),
+     (0, 60), (0, 12), (0, 12), (0, 12),
+     (0, 12), (-50, 0), (-40, 0), (0, 8),
+     (0, 8), (0, 16), (0, 16), (0, 20),
+     (0, 20), (0, 16), (0, 16)], dtype=float)
+NPAR = len(DEFAULT)
+assert NPAR == 48 == len(BOUNDS)
 L10 = math.log(10)
 
 
@@ -48,7 +55,7 @@ def load(feats_path, ann_path):
                 continue
             fen, cp, phase = line.split("\t")
             sf[fen] = (float(cp), int(phase))
-    gids, fens, q0s, Fs = [], [], [], []
+    gids, fens, q0s, Fs, phases = [], [], [], [], []
     with open(feats_path) as f:
         for line in f:
             line = line.rstrip("\n")
@@ -60,9 +67,10 @@ def load(feats_path, ann_path):
             gids.append(int(g))
             fens.append(fen)
             q0s.append(float(q0))
+            phases.append(int(phase))
             Fs.append([float(x) for x in fs.split(" ")])
     return (np.array(gids), fens, np.array(q0s),
-            np.array(Fs), sf)
+            np.array(Fs), sf, np.array(phases))
 
 
 def main():
@@ -77,7 +85,7 @@ def main():
             lr = float(sys.argv[5 + i])
     os.makedirs(outdir, exist_ok=True)
 
-    gids, fens, q0, F, sf = load(feats_path, ann_path)
+    gids, fens, q0, F, sf, phases = load(feats_path, ann_path)
     n = len(fens)
     R = np.array([1.0 / (1.0 + 10.0 ** (-sf[fen][0] / 400.0)) for fen in fens])
     sfc = np.array([sf[fen][0] for fen in fens])
@@ -114,8 +122,8 @@ def main():
         return float(np.mean((R[tr] - s[tr]) ** 2) + 3e-4 * np.mean(d ** 2))
 
     # Full-batch Adam in normalized-delta space.
-    m = np.zeros(30)
-    v = np.zeros(30)
+    m = np.zeros(NPAR)
+    v = np.zeros(NPAR)
     b1, b2, eps = 0.9, 0.999, 1e-8
     c1 = K * L10 / 400.0
     for ep in range(1, epochs + 1):
@@ -127,7 +135,7 @@ def main():
         g_q[tr] = 2.0 * resid / tr.sum()
         g_th = F.T @ g_q
         d = (theta - DEFAULT) / scale
-        g_th = g_th + 3e-4 * 2.0 * d / (30.0 * scale)
+        g_th = g_th + 3e-4 * 2.0 * d / (float(NPAR) * scale)
         # Adam step on normalized deltas: theta = DEFAULT + scale*z
         g_z = g_th * scale
         m = b1 * m + (1 - b1) * g_z
@@ -152,7 +160,7 @@ def main():
     best = train_loss(theta_i)
     for sweep in range(3):
         moved = False
-        for j in range(30):
+        for j in range(NPAR):
             for step in (1, 2, -1, -2):
                 cand = theta_i.copy()
                 cand[j] = min(BOUNDS[j][1], max(BOUNDS[j][0], cand[j] + step))
@@ -194,6 +202,9 @@ def main():
     with open(os.path.join(outdir, "val_q0.txt"), "w") as f:
         for i in np.where(va)[0]:
             f.write(f"{int(q0[i])}\n")
+    with open(os.path.join(outdir, "val_phase.txt"), "w") as f:
+        for i in np.where(va)[0]:
+            f.write(f"{int(phases[i])}\n")
 
 
 main()

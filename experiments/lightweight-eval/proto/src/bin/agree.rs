@@ -34,8 +34,8 @@ fn main() {
         .split_whitespace()
         .map(|x| x.parse().expect("int param"))
         .collect();
-    assert_eq!(params.len(), 30, "want 30 tuned params");
-    let mut v = [0i32; 30];
+    assert_eq!(params.len(), EvalParams::LEN, "want LEN tuned params");
+    let mut v = [0i32; EvalParams::LEN];
     v.copy_from_slice(&params);
     let tuned = EvalParams::from_vec(&v);
     let depth: u32 = arg_val(&args, "depth", "2").parse().expect("--depth D");

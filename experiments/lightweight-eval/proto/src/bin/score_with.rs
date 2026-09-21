@@ -1,7 +1,8 @@
-//! P3a exact scorer: `score_with <30 ints...> < fens.txt` prints one exact
+//! P3a exact scorer: `score_with <N ints...> < fens.txt` prints one exact
 //! `evaluate_with_params` score per input FEN line (raw FEN or candidate-TSV
 //! row — the FEN is taken as the 2nd tab column if tabs are present).
 //! Used to report EXACT tuned errors (no linear approximation).
+//! N = `EvalParams::LEN`.
 
 use std::env;
 use std::io::{self, BufRead};
@@ -13,11 +14,11 @@ use ab_proto::eval::{EvalParams, evaluate_with_params};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.len() != 30 {
-        eprintln!("usage: score_with <30 ints>");
+    if args.len() != EvalParams::LEN {
+        eprintln!("usage: score_with <{} ints>", EvalParams::LEN);
         std::process::exit(2);
     }
-    let mut v = [0i32; 30];
+    let mut v = [0i32; EvalParams::LEN];
     for (i, a) in args.iter().enumerate() {
         v[i] = a.parse().unwrap();
     }

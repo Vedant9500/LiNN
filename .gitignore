@@ -2,6 +2,7 @@
 **/target/
 experiments/*/*.jsonl
 experiments/*/*.pgn
+experiments/*/*.uci
 experiments/*/out/
 training/*.tsv
 training/*.txt
@@ -29,3 +30,4 @@ perf.data*
 # P3a texel pilot: Stockfish binary + datasets are user-local / generated.
 experiments/lightweight-eval/p3/tools/
 experiments/lightweight-eval/p3/data/
+experiments/lightweight-eval/p4/pilot/*.txt

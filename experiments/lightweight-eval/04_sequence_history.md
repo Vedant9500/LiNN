@@ -1,0 +1,13 @@
+# Sequence/History in Static Eval, no NN (summary of sequence_draft.md)
+LiNN: encode_planes 104 stm (0-11 pieces, 12-17 threat 1-ply, 18-95 history ZERO, 102-103 rep ZERO); HistoryBoard HashMap rep + 50-move; qsearch tactical negamax + DAG draws. Eval Markov; chess not (rep, ep, tempo, threats).
+
+## Cheap captures
+Tempo: +10-20cp MG (~half EG, SF Eval::Tempo); null-move subtract 2x or path-dependent (SF f6981b1); LiNN: scalar in qsearch stand-pat. Rep/threat: need 3fold/50-move/ep-double-push/progress; AZ 8x14+7=119 planes, Lc0 112; ablations: history low value BUT rep + last-move + checkers matter; LiNN zeroes them. Minimum: REP1/REP2 planes + halfmove 101 + LM-from/to (fixes ep/rep class). Hanging mid-exchange (horizon, Kaindl): eval quiet only; captures/checks/promos + stand-pat + MVV-LVA/SEE + delta + capped checks; LiNN qsearch already cheap subset; planes 12-17 static 1-ply substitute, plane 16 signals recapture threat (TalkChess 2024). History heuristic (Schaeffer 1983/89, butterfly/counter/FUH; +99% AB gains w/ TT <=d8): SEARCH ordering (history[s][f][t]+=d*d on cutoff), NEVER eval term/net plane (unsound, path-leak, double-count). LiNN: tie-break equal-prior quiets / PUCT bias only. King danger sequential (SF king<>/threats<>): stateless ring maps miss check recency; cheap: checkers bitboard + gave-check flag + consec-check counter. Pawn-lever: irreversible; tension needs who-pushes-first; cheap: last-push from/to + ep-file + tension plane (mutual pawn attacks, ~free from attack scan); SF pawn-hash precedent. All O(1)/push: zhash, seen map, last_move, gave_check, attack maps; SF-style incremental psq + pawn/material hash.
+
+## Proposals (pick one)
+E1 AZ-micro (reco for retrain): +LM-from/to, REP1/REP2 (fill 102-103), gave-check scalar, tempo in stand-pat, T-1 pieces in 18-29. +6x64 (~1.5KB), +6ch first-conv. Covers rep/ep/check/tempo.
+E2 Threat-delta (cheapest, no retrain option): MOVER-HIT, RECAPTURE, HANG-VAL from existing attack scan + capture/check scalars in stand-pat. +3x64 writes. Covers hanging/ring; not rep/ep (use seen lookup).
+E3 Search-only, zero input (free, land now): (a) tempo in material_cp stand-pat (phase-tapered), (b) rep penalty in sim backup, (c) countermove-history [prevTo][piece][to] tie-break only. 64x64x2 ints (~32KB). Plan: E3 now + E1 REP/LM next retrain; wire plane-16/17 into stand-pat first.
+
+## Sources
+Silver et al. 2017 Table S1; Lc0 119->112; Schultz 2024 FX (+96 Elo); CPW Tempo/Eval/QS/Horizon/History; Schaeffer 1983/89; SF evaluate.cpp + f6981b1; TalkChess tempo + 2024 QS threads; LiNN net.rs:449-617, search.rs:387-487, board.rs:19-44, dataset.py:26, docs 01_GUARDED/02_TINY_ARCH.

@@ -1,5 +1,7 @@
 /target/
+**/target/
 experiments/*/*.jsonl
+experiments/*/*.pgn
 experiments/*/out/
 training/*.tsv
 training/*.txt
@@ -18,3 +20,9 @@ training/*.pt
 !nets/*.provenance.txt
 !nets/*.sha256
 __pycache__/
+**/__pycache__/
+*.pyc
+.venv/
+*.orig
+*.rej
+perf.data*

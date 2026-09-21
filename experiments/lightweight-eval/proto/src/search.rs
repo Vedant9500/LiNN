@@ -1038,12 +1038,17 @@ const KILLER_SCORE: i32 = 500_000;
 
 /// Feature flags for the P2 path. `p2_full` = everything on; `p1_parity` =
 /// everything off (plus no TT) = legacy P1 search, bit-for-bit.
+/// `lmr_extra` adds to the LMR reduction (0 = standard; used by the P2d
+/// node-parity calibration candidate `p2_full_lmr_plus1`). Parity is exact
+/// for ANY `lmr_extra` when `use_lmr` is off (the field is only read on the
+/// can_lmr path), and `p1_parity()` keeps 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SearchFlags {
     pub use_tt: bool,
     pub use_pvs: bool,
     pub use_nmp: bool,
     pub use_lmr: bool,
+    pub lmr_extra: u8,
 }
 
 impl SearchFlags {
@@ -1053,6 +1058,7 @@ impl SearchFlags {
             use_pvs: true,
             use_nmp: true,
             use_lmr: true,
+            lmr_extra: 0,
         }
     }
     pub fn p1_parity() -> Self {
@@ -1061,7 +1067,25 @@ impl SearchFlags {
             use_pvs: false,
             use_nmp: false,
             use_lmr: false,
+            lmr_extra: 0,
         }
+    }
+    /// P2d calibration candidate (b): full P2 with LMR reduction +1.
+    pub fn p2_full_lmr_plus1() -> Self {
+        Self { lmr_extra: 1, ..Self::p2_full() }
+    }
+    /// P2d calibration candidate (c): full P2 with NMP off (more nodes,
+    /// closer to P1-parity when full P2 undershoots).
+    pub fn p2_nmp_off() -> Self {
+        Self { use_nmp: false, ..Self::p2_full() }
+    }
+    /// P2d calibration candidate (d, added after measurement): full P2
+    /// pruning (PVS+NMP+LMR) with the TT off. At d3 NMP/LMR are dormant
+    /// below the root, so the (a)-(c) set is TT+PVS-only and lands at
+    /// ~0.43x of P1-parity — TT is the dominant saver there. Dropping the
+    /// table recovers parity-range nodes while keeping the P2 search shape.
+    pub fn p2_no_tt() -> Self {
+        Self { use_tt: false, ..Self::p2_full() }
     }
 }
 
@@ -1257,7 +1281,11 @@ fn negamax_p2(
                 && quiet
                 && !kill.contains(&Some(sm.m))
                 && tt_move != Some(sm.m);
-            let r = if can_lmr { if depth >= 6 { 2 } else { 1 } } else { 0 };
+            let r = if can_lmr {
+                (if depth >= 6 { 2 } else { 1 }) + flags.lmr_extra as u32
+            } else {
+                0
+            };
             let mut s = {
                 let raw = negamax_p2(
                     &nb,
@@ -1461,6 +1489,7 @@ mod p2_tests {
             use_pvs: true,
             use_nmp: false,
             use_lmr: false,
+            lmr_extra: 0,
         }
     }
 
@@ -1473,6 +1502,7 @@ mod p2_tests {
                 use_pvs: true,
                 use_nmp: true,
                 use_lmr: true,
+                lmr_extra: 0,
             }
         );
         assert_eq!(
@@ -1482,8 +1512,11 @@ mod p2_tests {
                 use_pvs: false,
                 use_nmp: false,
                 use_lmr: false,
+                lmr_extra: 0,
             }
         );
+        assert_eq!(SearchFlags::p2_full_lmr_plus1().lmr_extra, 1);
+        assert!(!SearchFlags::p2_nmp_off().use_nmp);
     }
 
     #[test]

@@ -101,3 +101,81 @@
   forfeits; 20-game gate completes in 11.6s wall with REAL score 13.5/20
   (67.5%, +8 =11 -1, Elo +127 +/-52, GATE PASS), nodes/move P1 9427 vs
   P2 16104.
+- 2026-09-21: P2b search upgrades done (`proto/src/tt.rs` new, `proto/src/search.rs`
+  P2 section, `lib.rs` +1 line `pub mod tt`, `proto/src/bin/sparring.rs` new;
+  eval.rs/bench/timeman untouched). TT: 16MB default fixed table (pow2 slots),
+  {key,depth,bound,value,best} entries, full-key probe, depth-preferred replace,
+  mate adjust by ply, negamax-only probe/store (qsearch excluded: shallow/
+  volatile, documented in tt.rs). PVS: full window first move, null window rest
+  + full-depth null re-search after reduced fail-high + full research in-window.
+  NMP: R=2 (R=3 depth>=6), guards depth>=3 + not-in-check (`null_move` None) +
+  non-PV + material (any pawn else 2+ minor/major; K-minor endgames exempt),
+  fail-soft, no verification. LMR: late (index>=3) quiets (not noisy/check),
+  depth>=3, not killer/TT-move; reduce 1 (2 depth>=6) + research on fail-high.
+  Killers (2/ply, quiet cutoffs) folded into `use_lmr`, so P1-parity (all flags
+  off, no TT) is bit-for-bit legacy (move+score+NODES pinned). Flags:
+  `SearchFlags::{p2_full,p1_parity}` gate TT/PVS/NMP/LMR. Tests 42/42 green
+  (debug 13.8s): +4 tt (16MB pow2 sizing, store/probe, mate roundtrip,
+  depth-preferred incl. collision) +6 p2 (parity==legacy move+score+nodes;
+  PVS==plain-AB move+score on 6 FENs x depths incl. Kiwipete/Sicilian/endgames
+  d4; TT-hit same move+score; warmed-TT startpos-d4 nodes < no-TT baseline;
+  P2-full startpos-d4 legal, |err|<=300cp vs exact, fewer nodes + mate-in-1
+  Qh4# intact) +2 node-cap; 30 pre-existing/P2a-eval untouched and green.
+  GATE (equal-nodes): single-invocation 50 games, P2-full(d4)+16MB TT vs
+  P1-parity(d3), 25 openings (5 hand + 20 seeded 6-ply book, seed 12648430),
+  strict color alternation (25/25): P2 +19 =30 -1, 34/50 = 68.0%, se 0.037,
+  95% CI +/-7.3%, Elo +131 +/-30, nodes/move P1 12000 vs P2 29430 (2.45x at
+  +1 ply: equal-ish), TT 364698 hits/1401802 stores, 3 forfeits (all P2,
+  game-40 QR endgame shuffle, drew), wall 42.3s, exit 0 GATE PASS. Consistent
+  with the sibling 20-game rail-shakedown (67.5%, Elo +127). Only loss: game 8
+  french P2(b) 0-1; no score fudging (FORFEIT lines + single loss in log).
+  DEVIATIONS (6): (a) killers live under `use_lmr` (no 5th flag; keeps parity
+  exact). (b) root TT store skipped when NMP/LMR on (inexact-risk values never
+  stored as Exact). (c) `TEST_SERIAL` mutex over all search-touching tests:
+  NODES is a shared global and libtest threads corrupted exact node asserts
+  (the flake the P2a entry saw). (d) per-FEN test depth caps (debug suite
+  76s -> 14s). (e) gate ran on the merged tree: 2M/move node cap (same both
+  sides, deterministic, FORFEIT-flagged) + deep-evasion limit (sibling rails;
+  required — uncapped monsters hit 300s+/game). (f) LMR "not PV" read as the
+  PV/first move (structural full-window path, never reduces); late moves in PV
+  nodes may reduce (research repairs).
+
+## 2026-09-21 — 100-game gate re-run (post-stall-fix, user-requested)
+- `sparring -- --games 100` release, 87.7s wall: P2 +38 =57 -5,
+  score 66.5/100 (66.5%), 95% CI +/-5.6%, Elo +119 +/-22. GATE PASS.
+- Nodes/move: P1 13635 (d3) vs P2 30756 (d4) — P2 used ~2.25x nodes, so
+  this is a fixed-depth gate, not strictly equal-node; equal-node
+  calibration still open. TT 708451 hits / 2766863 stores. Forfeits: 3
+  (2M node-cap aborts).
+
+## 2026-09-21 — P2d node-parity calibration + equal-depth gate (branch `p2d-calibration`; only `proto/` + this file touched)
+- CALIBRATION (`proto/src/bin/calibrate.rs` new): 15 positions (5 hand FENs
+  + 10 seeded 6-ply book, seed 12648430), one search per config at d3, fresh
+  TT per P2 search, no TT for P1. Baseline P1-parity(d3) mean 12453
+  nodes/move. Candidates: (a) full 5370 (0.431x), (b) lmr-plus1 5370
+  (0.431x), (c) nmp-off 5370 (0.431x) — all three IDENTICAL: at d3 NMP/LMR
+  are dormant (children searched at depth 2 < 3), so the (a)-(c) set is
+  TT+PVS-only. Added (d) no-tt 5592 (0.449x): TT is NOT the saver, PVS
+  null-windows are (legacy root/negamax use full window on every move).
+  RECOMMENDATION: NONE within +/-10% (closest no-tt 0.449x). +/-10% parity
+  is unreachable by flags at fixed depth: d3 spans 0.43-1.0x (1.0x = P1
+  itself) and d4 sits at ~2.3x — no integer depth or flag combo lands near
+  1.0x. Bit-for-bit reproducible (two release runs diff-clean).
+- FLAGS (`search.rs`, minimal): `SearchFlags.lmr_extra: u8` (0 in
+  `p2_full`/`p1_parity`, so parity stays bit-for-bit) + ctors
+  `p2_full_lmr_plus1`, `p2_nmp_off`, `p2_no_tt`; LMR reduction becomes
+  base+extra (no underflow: depth>=3 on the reduce path, extra<=1).
+  Sparring gains `--p2-config full|lmr-plus1|nmp-off|no-tt` (default full).
+  Tests 43/43 green (debug 14.0s): 42 pre-existing +1
+  `calibration_picks_same_winner_twice` (2 FENs, d2, winner+ratios equal
+  across two runs; fast 0.2s).
+- PARITY GATE (equal-depth, NOT equal-node — none exists): `sparring --
+  --games 100 --p1-depth 3 --p2-depth 3 --p2-config full` release, wall
+  28.8s, exit 0: P2 +22 =65 -13, 54.5/100 (54.5%), 95% CI +/-5.8%, Elo
+  +31 +/-21, GATE PASS (>=50% rule; CI touches 50%: 48.7-60.3%). Nodes/move
+  P1 9418 vs P2 5523 = 0.586x (game-level; calibration predicted 0.431x on
+  cold openings — middlegame mix + warmed TT shift it, still far outside
+  the band). TT 118226 hits / 614362 stores. Forfeits: 0. Reading: at the
+  same depth P2's search is ~equal strength (+31 Elo, marginal) while
+  visiting ~40% fewer nodes — the d4-vs-d3 Elo (+119) came from the extra
+  ply, which cost 2.25x nodes.

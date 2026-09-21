@@ -135,6 +135,7 @@ fn play_game(
     p2_white: bool,
     p1_depth: u32,
     p2_depth: u32,
+    p2_flags: SearchFlags,
     tt: &mut TranspositionTable,
 ) -> GameOutcome {
     tt.clear();
@@ -178,7 +179,7 @@ fn play_game(
         let p2_turn = (board.side_to_move() == Color::White) == p2_white;
         let (mv, capped) = if p2_turn {
             let (r, capped) =
-                search_p2_capped(&board, p2_depth, SearchFlags::p2_full(), Some(tt), MAX_NODES_PER_MOVE);
+                search_p2_capped(&board, p2_depth, p2_flags, Some(tt), MAX_NODES_PER_MOVE);
             (r.expect("non-terminal position must have a move").0, capped)
         } else {
             let (r, capped) =
@@ -251,6 +252,16 @@ fn main() {
     // color alternation derive from it), so a 50-game series can be run in
     // contiguous chunks across invocations with one seed.
     let start_index: usize = arg_val(&args, "start-index", "0").parse().expect("--start-index N");
+    // P2d parity gate: which P2 flag set to field. Must match a calibration
+    // candidate name (`calibrate --help`): full | lmr-plus1 | nmp-off.
+    let p2_config = arg_val(&args, "p2-config", "full");
+    let p2_flags = match p2_config.as_str() {
+        "full" => SearchFlags::p2_full(),
+        "lmr-plus1" => SearchFlags::p2_full_lmr_plus1(),
+        "nmp-off" => SearchFlags::p2_nmp_off(),
+        "no-tt" => SearchFlags::p2_no_tt(),
+        other => panic!("unknown --p2-config {other} (want full|lmr-plus1|nmp-off|no-tt)"),
+    };
     assert!(games > 0, "--games must be positive (color balance holds over a full even series)");
 
     let mut openings: Vec<(String, Board)> = HAND_OPENINGS
@@ -264,7 +275,7 @@ fn main() {
     openings.extend(gen_openings(seed, need, book_plies));
 
     println!(
-        "sparring: P2-full(d{p2_depth}) vs P1-parity(d{p1_depth}), {games} games, {} openings, seed {seed}",
+        "sparring: P2-{p2_config}(d{p2_depth}) vs P1-parity(d{p1_depth}), {games} games, {} openings, seed {seed}",
         openings.len()
     );
     let mut tt = TranspositionTable::with_default_size();
@@ -277,7 +288,7 @@ fn main() {
         let series_i = i + start_index;
         let (ref name, ref opening) = openings[(series_i / 2) % openings.len()];
         let p2_white = series_i % 2 == 0;
-        let g = play_game(opening, p2_white, p1_depth, p2_depth, &mut tt);
+        let g = play_game(opening, p2_white, p1_depth, p2_depth, p2_flags, &mut tt);
         match g.p2_score {
             1.0 => w += 1,
             0.5 => d += 1,

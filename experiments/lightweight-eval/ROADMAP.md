@@ -22,7 +22,10 @@
   Lesson: deep-search labels embed knowledge static linear eval can't fit;
   MSE (ranking) improves while point-MAE doesn't. Entry was P2 gate passed.
   Exit NOT met — closed, not promoted.
-- P4 SPSA/league-gate — NEXT (self-play SPSA on game results, not labels;
-  sidesteps the P3 label ceiling) + league qualification before any
-  default-engine swap. Entry: P3 closed (negative OK — SPSA needs no labels).
-  Exit: league gate green.
+- P4 SPSA/league-gate — CLOSED (verdict: keep defaults, 2026-09-22). Pilot
+  (10x20) + full run (100x60 = 6000 games): learning curve flat (30.4->30.9,
+  y-mean 0.18), 300-game fresh-seed gate 50.8% CI straddles 50%, Elo +6 +/-10.
+  NO promotion. Diagnosis: ~74% draw rate at d3 is the noise floor for
+  48-dim SPSA; both tuning paradigms (Texel labels, SPSA results) agree the
+  hand-set params are at the local optimum. Remaining Elo is in SEARCH
+  (selectivity/NPS/SMP per LILY_REBUILD_SPEC §6), not eval weights.

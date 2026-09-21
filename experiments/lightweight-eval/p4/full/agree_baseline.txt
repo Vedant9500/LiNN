@@ -1,0 +1,8 @@
+P4b pre-tune agreement baseline (2026-09-22, branch p4b-spsa-full)
+bin: proto/target/release/agree (deterministic, p1_parity, no TT)
+cmd: agree p4/pilot/theta_final.txt p3/data/full_out_chain/val_fens.txt --depth 2 --max 2000
+n=2000 depth=2
+move-agreement 1810/2000 (90.50%)
+exact-score 197/2000 (9.85%)
+mean|dscore| 6.56cp  P(<=25cp) 97.65%
+Gate (c) bar for full-tuned vector: agreement >= 85.50% (within 5pp of 90.50%).

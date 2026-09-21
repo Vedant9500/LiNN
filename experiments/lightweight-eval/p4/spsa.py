@@ -157,6 +157,107 @@ def pilot(iters, games, seed, depth=3):
     return jsonl
 
 
+# P4b full run: 100 iters x 60 games, fresh seeds, DEFAULT start.
+# Documented deviations from pilot: (1) theta0 = DEFAULT (pilot drift was
+# noise, per P4b spec); (2) delta RNG seed 99 (not 7) and game-seed base
+# FULL_SEED_BASE=54680 (not 24680) so no iter reuses a pilot matchup stream
+# (pilot used 25680..34680); (3) per-iter theta/plus/minus .txt NOT kept
+# (jsonl already carries full theta; 100x3 files add nothing) — jsonl schema
+# is identical to pilot; (4) best-so-far = max single-iter plus-share,
+# checkpointed to p4/spsa_best.json EVERY iter (with latest theta too, so a
+# kill loses nothing).
+FULL_ITERS, FULL_GAMES = 100, 60
+FULL_DELTA_SEED = 99
+FULL_SEED_BASE = 54680
+FULL_DIR = "full"
+BEST_JSON = os.path.join(P4, "spsa_best.json")
+
+
+def write_best(run_tag, best, latest, iters_done, wall_s):
+    doc = {"run": run_tag, "branch": "p4b-spsa-full",
+           "date": time.strftime("%Y-%m-%d"),
+           "teacher": "game results (self-play SPSA PLUS vs MINUS, d3 "
+                      "p1_parity no-TT, 2M rail)",
+           "gains": {"a": A_GAIN, "A": A_SHIFT, "alpha": ALPHA,
+                     "gamma": GAMMA},
+           "c_base": C_BASE, "param_names": PARAM_NAMES,
+           "theta0": "DEFAULT (pilot drift was noise)",
+           "best": best, "latest": latest,
+           "iters_done": iters_done, "wall_s": round(wall_s, 1)}
+    tmp = BEST_JSON + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(doc, f)
+    os.replace(tmp, BEST_JSON)
+
+
+def full(iters=FULL_ITERS, games=FULL_GAMES, seed=FULL_DELTA_SEED, depth=3):
+    outdir = os.path.join(P4, FULL_DIR)
+    os.makedirs(outdir, exist_ok=True)
+    spsa_bin = os.path.join(PROTO, "target", "release", "spsa_match")
+    if not os.path.exists(spsa_bin):
+        spsa_bin = os.path.join(REPO, "target", "release", "spsa_match")
+    rng = random.Random(seed)
+    theta = [float(x) for x in DEFAULT]  # DEFAULT start (pilot drift=noise)
+    t0 = time.time()
+    jsonl = os.path.join(outdir, "spsa_full.jsonl")
+    if os.path.exists(jsonl):
+        os.remove(jsonl)
+    best = {"plus_share": -1.0, "iter": -1, "theta_int": list(DEFAULT)}
+    print(f"c_base={C_BASE}", flush=True)
+    for k in range(iters):
+        a_k = A_GAIN / ((k + 1 + A_SHIFT) ** ALPHA)
+        c_decay = 1.0 / ((k + 1) ** GAMMA)
+        delta = [1 if rng.random() < 0.5 else -1 for _ in range(48)]
+        c_ik = [c * c_decay for c in C_BASE]
+        plus = [min(hi, max(lo, int(round(t + c * d))))
+                for t, c, d, (lo, hi) in zip(theta, c_ik, delta, BOUNDS)]
+        minus = [min(hi, max(lo, int(round(t - c * d))))
+                 for t, c, d, (lo, hi) in zip(theta, c_ik, delta, BOUNDS)]
+        pp = os.path.join(outdir, "_plus.txt")
+        pm = os.path.join(outdir, "_minus.txt")
+        write_params(pp, plus)
+        write_params(pm, minus)
+        gseed = FULL_SEED_BASE + 1000 * (k + 1)
+        s_plus, n, raw = run_match(spsa_bin, pp, pm, games, depth, gseed)
+        s_minus = n - s_plus
+        y = s_plus - s_minus
+        step_phi = [a_k * y / (2.0 * d * c_decay) for d in delta]
+        step = [s * c for s, c in zip(step_phi, C_BASE)]
+        theta = [min(hi, max(lo, t + s))
+                 for t, s, (lo, hi) in zip(theta, step, BOUNDS)]
+        step_norm = math.sqrt(sum(s * s for s in step_phi))
+        drift = math.sqrt(sum(((t - d0) / c) ** 2
+                              for t, d0, c in zip(theta, DEFAULT, C_BASE)))
+        share = s_plus / n
+        if share > best["plus_share"]:
+            best = {"plus_share": round(share, 4), "iter": k,
+                    "theta_int": [int(round(t)) for t in theta]}
+        rec = {"iter": k, "a_k": a_k, "c_decay": c_decay, "seed": gseed,
+               "games": n, "score_plus": s_plus, "score_minus": s_minus,
+               "y": y, "delta": delta,
+               "theta": [round(t, 3) for t in theta],
+               "theta_int": [int(round(t)) for t in theta],
+               "step_norm_cunits": round(step_norm, 4),
+               "drift_cunits": round(drift, 4),
+               "wall_s": round(time.time() - t0, 1)}
+        with open(jsonl, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+        write_best("P4b-full",
+                   best,
+                   {"iter": k,
+                    "theta_int": [int(round(t)) for t in theta]},
+                   k + 1, time.time() - t0)
+        print(f"iter {k}: plus {s_plus}/{n} y={y:+.1f} a={a_k:.4f} "
+              f"|step|={step_norm:.3} drift={drift:.3} "
+              f"best={best['plus_share']}@k{best['iter']} "
+              f"wall={time.time()-t0:.0f}s", flush=True)
+    write_params(os.path.join(outdir, "theta_final.txt"), theta)
+    write_params(os.path.join(outdir, "theta_best.txt"), best["theta_int"])
+    print(f"full done: {iters} iters x {games} games = {iters*games} games, "
+          f"wall {time.time()-t0:.0f}s", flush=True)
+    return jsonl
+
+
 def verify(params_txt, games, seed, depth=3):
     gate_bin = os.path.join(PROTO, "target", "release", "gate_tuned")
     if not os.path.exists(gate_bin):
@@ -182,6 +283,14 @@ if __name__ == "__main__":
         sd = int(sys.argv[sys.argv.index("--seed") + 1]) \
             if "--seed" in sys.argv else 7
         pilot(it, gm, sd)
+    elif mode == "full":
+        it = int(sys.argv[sys.argv.index("--iters") + 1]) \
+            if "--iters" in sys.argv else FULL_ITERS
+        gm = int(sys.argv[sys.argv.index("--games") + 1]) \
+            if "--games" in sys.argv else FULL_GAMES
+        sd = int(sys.argv[sys.argv.index("--seed") + 1]) \
+            if "--seed" in sys.argv else FULL_DELTA_SEED
+        full(it, gm, sd)
     elif mode == "verify":
         pt = sys.argv[2]
         gm = int(sys.argv[sys.argv.index("--games") + 1]) \
@@ -190,4 +299,4 @@ if __name__ == "__main__":
             if "--seed" in sys.argv else 97531
         verify(pt, gm, sd)
     else:
-        sys.exit("want pilot|verify")
+        sys.exit("want pilot|full|verify")

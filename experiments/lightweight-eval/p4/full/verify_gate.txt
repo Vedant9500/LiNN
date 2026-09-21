@@ -1,0 +1,14 @@
+P4b 300-game verification gate (2026-09-22, branch p4b-spsa-full)
+candidate: p4/full/theta_best.txt (best single-iter plus-share 35/60 @k17)
+cmd: spsa.py verify <abs path>/theta_best.txt --games 300 --seed 313377 (fresh; iter seeds 55680..154680, pilot seeds 25680..34680/97531)
+bin: gate_tuned, d3 both sides, 2M rail, TUNED vs P2-DEFAULT
+games 300: TUNED +41 =223 -36  score 152.5/300 (50.8%)
+error bars: se 0.0146  95% CI +/-2.9%  Elo +6 +/-10
+nodes/move: DEF 11361 vs TUNED 11012 (no regression)
+forfeits: TUNED 1 / DEF 2 (bar (b) PASS: tuned <= default)
+wall 175.2s.  Nominal GATE: PASS (152.5 >= 150).
+agree sanity: agree theta_best.txt val_fens --depth 2 --max 2000 =>
+move-agreement 1769/2000 (88.45%) vs pre-tune baseline 90.50%: delta -2.05pp,
+bar (c) PASS (within 5pp). mean|dscore| 12.22cp P(<=25cp) 87.30%.
+PROMOTION BARS: (a) CI [47.9%,53.7%] straddles 50% -> FAIL; (b) PASS; (c) PASS.
+DECISION: NO promotion (bar (a) fails: statistical wash, same as pilot).

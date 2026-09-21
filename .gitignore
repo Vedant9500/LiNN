@@ -26,3 +26,6 @@ __pycache__/
 *.orig
 *.rej
 perf.data*
+# P3a texel pilot: Stockfish binary + datasets are user-local / generated.
+experiments/lightweight-eval/p3/tools/
+experiments/lightweight-eval/p3/data/

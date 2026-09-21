@@ -148,6 +148,16 @@
   calibration still open. TT 708451 hits / 2766863 stores. Forfeits: 3
   (2M node-cap aborts).
 
+## 2026-09-21 — Equal-depth d4 gate: P1(d4) vs P2-full(d4), 100 games
+- 284.9s wall: P2 +16 =64 -20, score 48/100 (48.0%), 95% CI +/-5.9%
+  (42.1-53.9%), Elo -14 +/-21 (-35..+7). GATE: nominal FAIL (<50).
+- Reading: statistical wash (CI straddles 50% / 0 Elo) — P2 ~= P1
+  strength at equal depth, using ~4x fewer nodes (P1 116512 vs P2 28266
+  nodes/move). Confound: 22 FORFEITs (2M node-cap aborts, unattributed
+  by side; game 99 alone had FORFEITx5 with P1 at 25M game nodes).
+  Combined with d3 gate (+31 +/-21): P2 = same class, faster.
+  TT 860597 hits / 3343915 stores.
+
 ## 2026-09-21 — P2d node-parity calibration + equal-depth gate (branch `p2d-calibration`; only `proto/` + this file touched)
 - CALIBRATION (`proto/src/bin/calibrate.rs` new): 15 positions (5 hand FENs
   + 10 seeded 6-ply book, seed 12648430), one search per config at d3, fresh
@@ -179,3 +189,127 @@
   same depth P2's search is ~equal strength (+31 Elo, marginal) while
   visiting ~40% fewer nodes — the d4-vs-d3 Elo (+119) came from the extra
   ply, which cost 2.25x nodes.
+
+## 2026-09-21 — P3a texel pilot: infra + 10k pilot (branch `p3a-texel-pilot`; never touched `src/`, `training/`, `nets/`, root Cargo files; work under `experiments/lightweight-eval/p3/` + proto bins only)
+- STOCKFISH (`p3/tools/stockfish`, gitignored): official release build
+  Stockfish 17.1 (ubuntu x86-64-avx2). UCI handshake green; startpos
+  `go depth 10` -> bestmove a2a3; `bench 16 4 13` = 8123407 nodes /
+  1559ms / 5210652 NPS. NOTE: first download truncated (69MB partial,
+  segfault); re-download verified byte-exact vs release asset (80087040 B).
+- DATASET PILOT (`p3/data/`, gitignored): 10000 quiet positions from 323
+  seeded proto self-play games (seed 90210, 6-ply LCG book, both sides
+  fixed depth 2 as fast-TC proxy, plies>=8 stride 4, not-in-check,
+  |static-qsearch|<150cp, FEN-deduped). Annotated SF depth 10, 4x1-thread
+  workers, 14.6s wall (~677 pos/s): 9882 kept, 118 mates skipped.
+  Format FEN,SF_cp,phase TSV, clip +-1000 (0.3% clipped). Stats: 321 games,
+  phase 0..24 mean 21.1 (middlegame-heavy), |SF| mean 296cp, |q0| mean 314cp.
+  By-game 85/15 split: 272 games / 8406 train, 49 games / 1476 val.
+- TUNER SKELETON: `EvalParams` 30-vector in `proto/src/eval.rs`
+  (values mg+eg 10, tempo, bishop-pair, rook open/half, passer add mg/eg,
+  mobility slopes 4, king shield mg + king-center eg, PST scales 6,
+  isolated/doubled) with DEFAULTS pinned to legacy constants; new terms
+  default 0/0% so `evaluate()==evaluate_with_params(DEFAULT)` bit-identical
+  (new test `params_default_matches_legacy` pins 6 legacy scores
+  62/83/12/231/-310/183 + vec round-trip + bounds). Pawn cache extended
+  with passed-count; bypassed for non-DEFAULT params (no stale tuner reads).
+  New proto bins: `gen_quiet` (dataset), `feats` (one-hot features from the
+  REAL evaluate, q0 self-check clean), `score_with` (exact tuned scoring),
+  `qsearch_score` accessor in `search.rs`. Tuner `p3/tuner/` (python+numpy):
+  K fit once on init train (K=0.9570), full-batch Adam 500ep lr 0.01 in
+  normalized-delta space (loss=mean(R-sigma)^2+3e-4 L2) + int round/clamp +
+  coordinate hill-climb polish on TRAIN (val stays clean). Re-run
+  bit-deterministic (params + K identical).
+- PILOT RUN (EXACT `score_with` numbers, 1476 held-out): val sigma-MSE
+  0.037022 -> 0.032080, clip-MAE 159.72 -> 148.50cp. Train 0.021483 ->
+  0.018770. NO promotion claim (pilot scale). Success criterion met:
+  pipeline end-to-end + val error < init error. Tuned vector e.g. pawn
+  80/80 (floor), N 351/280, B 360/280, R 547/467, Q 1041/906, tempo 19,
+  pair 32, mob 3/11/7/3, isolated -10, doubled 0, PST/king/passer 0 —
+  several at bounds, expect movement at full scale.
+- P3b COST PROJECTION (200k positions, measured rates): generation ~60min
+  (10k/3min), SF annotation ~5min (677 pos/s x4 workers), feats ~3s,
+  tune ~1-2min (numpy full-batch; hill-climb is 30x4 cheap train-loss
+  evals). Total ~1.2h wall on this 16-core box, well under a day.
+- Tests: proto 43/43 green (debug 14.5s + release), incl. new params test.
+  DEVIATIONS (4): (a) fixed depth-2 self-play as fast-TC proxy (not clocked;
+  deterministic). (b) L2 on normalized deltas (raw 3e-4*||theta||^2 would
+  dwarf the MSE ~0.02 — documented in tune.py). (c) hill-climb polish on
+  TRAIN not VAL (keeps val clean). (d) val split by sorted game-id order
+  (first 85% train) rather than random — deterministic, no seed needed.
+
+## 2026-09-21 — P3a teacher upgrade: Stockfish 17.1 -> 19 (branch `p3a-texel-pilot`; `p3/tools/` + `p3/data/` + this file only; no refit, GOAL.md untouched)
+- SF19 (`p3/tools/stockfish`, gitignored; 17.1 kept as `p3/tools/stockfish-17.1`):
+  official sf_19 release 2026-09-05 (SFNNv16), linux x86-64 UNIVERSAL binary
+  (no avx2/bmi2 choice needed; auto-dispatch, AVX2+AVX512 present on this box),
+  tarball 81388977 B exact vs release asset, sha256 9defc0d4e55d49c65a6d042f3e571a39fcea499ade6dbe741b53b8c65e03611f
+  (no checksums in release notes; byte-size + UCI handshake as verification).
+  UCI handshake green (`id name Stockfish 19`, NNUE nn-1a298aa575a0 loaded);
+  startpos `go depth 10` -> cp 31 pv e2e4 (proper sequenced smoke; NOTE: piped
+  `quit` aborts search, single-depth-1 `bestmove` is a harness artifact, not an
+  engine fault). `bench 16 4 13` = 8387565 nodes / 1368ms / 6131260 NPS
+  (vs 17.1's 5210652 NPS on same box/spec, +18%).
+- RE-ANNOTATE same 10k candidates (`p3/data/annotated_sf19.tsv`), identical
+  settings (depth 10, Threads 1, Hash 16, 4 workers): in=10000 out=9863
+  skipped(mate)=137 (vs 17.1: 9882/118; net -19: 29 new mates @19, 10 resolved).
+  Label agreement on 9853 common: corr 0.9833, sign-agree 97.25%, bias
+  mean(19-17.1) +6.5cp, mean abs diff 101.8cp (median 59, p90 258, p99 389),
+  exact 1.8% / within-5cp 8.9% / within-25cp 32.1% / within-50cp 47.3%.
+  SF19 scores run hotter: mean|cp| 382.8 vs 294.4, clip(+-1000) 3.25% vs 0.25%.
+  Old `annotated.tsv` (17.1) left intact for comparison.
+- DECISION: P3b uses SF19 labels (stronger teacher, same protocol; tuner must
+  re-fit K/init on SF19 scale — NOT done here). No refit in this step.
+- Tests: proto untouched, 43/43 + calibrate 1/1 green (debug).
+
+## 2026-09-21 — P3b full run on CHAIN labels (course correction; branch `p3a-texel-pilot`; `proto/src/bin/` + `p3/` + this file only; never `src/`, `training/`, `nets/`, root Cargo, GOAL.md/README/ROADMAP)
+- COURSE CHANGE: killed the 200k self-play generator (~21k rows in, heat
+  stopped, partial deleted) — real-game deep-SF chain labels used instead:
+  `experiments/sf-chain-distill/out/lich1m.jsonl` fully + first 600k rows of
+  `/mnt/windows_d/lichess_data/lichS0.jsonl` (mount verified, nothing
+  downloaded). Grouped by normalized FEN keep-DEEPEST, deepest-mate FENs
+  skipped, rank-1 stm_cp -> stm-relative clip +-1000 (white-relative archived
+  only mid-pipeline). Pool: 791355 rows streamed, 104629 mate-rows skipped,
+  7525 clipped, 342966 unique non-mate (25.7% depth>=30, med 25).
+  Quiet-filter (proto `chain_prep`: not-in-check, |static-qsearch|<150cp,
+  4-field FENs get `0 1` clocks): 298843 kept / 26288 noisy / 17788 in-check
+  / 47 parsefail (13.8s). Selected 200k deep-first (seed 20260921): 39.6%
+  depth>=30, depth min/med/max 20/27/145, mean|label| 108.0cp, clip-boundary
+  1.58%, buckets train 170575 / val 29425 (85.3/14.7).
+- SIGN CHECK: 6/6 stm-sign agree chain-vs-SF19@depth10 (deltas
+  16/15/219/43/158/132cp; deep chain hotter in won positions, expected).
+  XCHECK 5k (SF19@depth10 re-annotation, 4 workers, 5000/5000/0):
+  sign-agree 87.04%, bias -3.4cp, MAE 44.6cp, corr 0.8652, P(<=25/50)
+  65.4/81.7% — unbiased, no block.
+- FIT: K re-fit interior optimum K=0.3701 (deterministic re-run
+  bit-identical). Tuned vector e.g. pawn 80/130, N 280/360, B 289/360, R
+  450/541, Q 909/1050, tempo 15, pair 28, mob 8/12/10/5, isol -27, doubl -15;
+  11 params at bounds (listed in `p3/tuned_2026-09-21.json`), expect movement
+  if bounds ever widen (NOT done here).
+- VALIDATE (held-out n=29425; EXACT `score_with` + stdlib-only `rescore.py`
+  second pass, identical): val sigma-MSE 0.026134 -> 0.025205 (-3.6%),
+  clip-MAE 129.03 -> 132.23cp (+2.5%). Nominally beats pilot 148.5cp, but
+  label scales differ (mean|108| vs 296) — honest read: MSE improved, point
+  MAE slightly regressed. MAE bands (tuned-init): 0-128cp bands +6..+12cp,
+  decisive 128-1000cp band -18cp. Calibration ECE init 0.0058 vs tuned
+  0.0067 (both sub-1%; full deciles in `full_out_chain/calibrate.log`).
+  Stretch |tuned-init| median 28cp (target <60 ✓), p90 71, mean 33.8.
+  Agreement d2/2000: moves 66.10%, exact-score 4.25%, mean|ds| 31.24cp.
+  GATE 200 games d3 (tuned vs default, p1-parity both, 2M rails, seed 24680,
+  deterministic re-run identical): +28 =131 -41, 93.5/200 (46.8%), se 0.0207,
+  95% CI +/-4.1%, Elo -23 +/-14, nodes DEF 11127 vs TUNED 12332, forfeits 0/0,
+  wall 113.9s — nominal FAIL, CI straddles 50%: statistical wash, no tactical
+  collapse. NO promotion to proto defaults (separately gated; this gate says
+  don't). NO league play (P4).
+- ARTIFACTS: `p3/tuned_2026-09-21.json` (params + all numbers + deviations);
+  `p3/data/full_out_chain/` (K, tuned_params, tune/rescore/calibrate/agree/
+  gate logs, val splits); new bins `agree`, `gate_tuned`, `chain_prep` + eval
+  `with_eval_params` override (additive; default path untouched); tuner
+  scripts `build_chain/select_chain/xcheck/rescore/calibrate`.
+- Tests: proto 44/44 green (43 + calibrate 1, debug). Wall ~15 min total vs
+  ~70 min self-play+annotation projection (~55 min + all annotation heat
+  saved; only cost was ~6 min killed-gen heat). DEVIATIONS (3): (a) FEN-hash-
+  bucket 85/15 split (gid=md5(structkey)%100, structkey pins same-pawn-
+  structure positions to one side) — by-game impossible, no game ids.
+  (b) chain labels direct + 5k xcheck instead of full annotation.
+  (c) white->stm label conversion to match tuner protocol (first attempt ran
+  white-relative targets vs stm predictions: K slammed to 0.10 bound, corr
+  0.03; fixed: corr 0.455, K interior).

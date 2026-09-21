@@ -69,6 +69,136 @@ pub const KNIGHT_PAWN_DEF_EG: i32 = 8;
 pub const MINOR_EXPOSED_MG: i32 = -12;
 pub const MINOR_EXPOSED_EG: i32 = -12;
 
+// ================= P3a: tunable parameter vector =================
+// Report 02 §5: 30 params (values mg+eg, tempo, bishop-pair, rook terms,
+// passer additive, mobility slopes, king terms, PST anchors, pawn structure).
+// DEFAULTS are pinned to the legacy constants above so
+// `evaluate_with_params(board, &EvalParams::DEFAULT) == evaluate(board)`
+// bit-for-bit (new terms default to 0 / 0%). Covered by
+// `params_default_matches_legacy`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvalParams {
+    pub pawn_mg: i32,
+    pub pawn_eg: i32,
+    pub knight_mg: i32,
+    pub knight_eg: i32,
+    pub bishop_mg: i32,
+    pub bishop_eg: i32,
+    pub rook_mg: i32,
+    pub rook_eg: i32,
+    pub queen_mg: i32,
+    pub queen_eg: i32,
+    pub tempo_mg: i32,
+    pub bishop_pair_mg: i32,
+    pub rook_open_mg: i32,
+    pub rook_half_mg: i32,
+    pub passer_add_mg: i32,
+    pub passer_add_eg: i32,
+    pub mob_n: i32,
+    pub mob_b: i32,
+    pub mob_r: i32,
+    pub mob_q: i32,
+    pub king_shield_mg: i32,
+    pub king_center_eg: i32,
+    pub pst_pawn_mg: i32,
+    pub pst_knight_mg: i32,
+    pub pst_bishop_mg: i32,
+    pub pst_rook_mg: i32,
+    pub pst_queen_mg: i32,
+    pub pst_king_eg: i32,
+    pub isolated_mg: i32,
+    pub doubled_mg: i32,
+}
+
+impl EvalParams {
+    pub const DEFAULT: EvalParams = EvalParams {
+        pawn_mg: PAWN_CP,
+        pawn_eg: PAWN_CP,
+        knight_mg: KNIGHT_CP,
+        knight_eg: KNIGHT_CP,
+        bishop_mg: BISHOP_CP,
+        bishop_eg: BISHOP_CP,
+        rook_mg: ROOK_CP,
+        rook_eg: ROOK_CP,
+        queen_mg: QUEEN_CP,
+        queen_eg: QUEEN_CP,
+        tempo_mg: TEMPO_MG,
+        bishop_pair_mg: BISHOP_PAIR_MG,
+        rook_open_mg: 0,
+        rook_half_mg: 0,
+        passer_add_mg: 0,
+        passer_add_eg: 0,
+        mob_n: MOB_N_MG,
+        mob_b: MOB_B_MG,
+        mob_r: MOB_R_MG,
+        mob_q: MOB_Q_MG,
+        king_shield_mg: 0,
+        king_center_eg: 0,
+        pst_pawn_mg: 0,
+        pst_knight_mg: 0,
+        pst_bishop_mg: 0,
+        pst_rook_mg: 0,
+        pst_queen_mg: 0,
+        pst_king_eg: 0,
+        isolated_mg: ISOLATED_PAWN_MG,
+        doubled_mg: DOUBLED_PAWN_MG,
+    };
+
+    pub const LEN: usize = 30;
+
+    /// Fixed tuner order (index-aligned with `PARAM_NAMES`/`PARAM_BOUNDS`).
+    pub fn to_vec(&self) -> [i32; 30] {
+        [
+            self.pawn_mg, self.pawn_eg, self.knight_mg, self.knight_eg,
+            self.bishop_mg, self.bishop_eg, self.rook_mg, self.rook_eg,
+            self.queen_mg, self.queen_eg, self.tempo_mg, self.bishop_pair_mg,
+            self.rook_open_mg, self.rook_half_mg, self.passer_add_mg,
+            self.passer_add_eg, self.mob_n, self.mob_b, self.mob_r, self.mob_q,
+            self.king_shield_mg, self.king_center_eg, self.pst_pawn_mg,
+            self.pst_knight_mg, self.pst_bishop_mg, self.pst_rook_mg,
+            self.pst_queen_mg, self.pst_king_eg, self.isolated_mg,
+            self.doubled_mg,
+        ]
+    }
+
+    pub fn from_vec(v: &[i32; 30]) -> EvalParams {
+        EvalParams {
+            pawn_mg: v[0], pawn_eg: v[1], knight_mg: v[2], knight_eg: v[3],
+            bishop_mg: v[4], bishop_eg: v[5], rook_mg: v[6], rook_eg: v[7],
+            queen_mg: v[8], queen_eg: v[9], tempo_mg: v[10],
+            bishop_pair_mg: v[11], rook_open_mg: v[12], rook_half_mg: v[13],
+            passer_add_mg: v[14], passer_add_eg: v[15], mob_n: v[16],
+            mob_b: v[17], mob_r: v[18], mob_q: v[19], king_shield_mg: v[20],
+            king_center_eg: v[21], pst_pawn_mg: v[22], pst_knight_mg: v[23],
+            pst_bishop_mg: v[24], pst_rook_mg: v[25], pst_queen_mg: v[26],
+            pst_king_eg: v[27], isolated_mg: v[28], doubled_mg: v[29],
+        }
+    }
+}
+
+/// Tuner index names (aligned with `EvalParams::to_vec`).
+pub const PARAM_NAMES: [&str; 30] = [
+    "pawn_mg", "pawn_eg", "knight_mg", "knight_eg", "bishop_mg",
+    "bishop_eg", "rook_mg", "rook_eg", "queen_mg", "queen_eg", "tempo_mg",
+    "bishop_pair_mg", "rook_open_mg", "rook_half_mg", "passer_add_mg",
+    "passer_add_eg", "mob_n", "mob_b", "mob_r", "mob_q", "king_shield_mg",
+    "king_center_eg", "pst_pawn_mg", "pst_knight_mg", "pst_bishop_mg",
+    "pst_rook_mg", "pst_queen_mg", "pst_king_eg", "isolated_mg",
+    "doubled_mg",
+];
+
+/// (lo, hi) clamp per tuner index. Piece values from report 02 §5
+/// (P 80-130, N/B 280-360, R 450-550, Q 900-1050); PST scales ±50%.
+pub const PARAM_BOUNDS: [(i32, i32); 30] = [
+    (80, 130), (80, 130), (280, 360), (280, 360), (280, 360),
+    (280, 360), (450, 550), (450, 550), (900, 1050), (900, 1050),
+    (0, 30), (0, 100), (0, 60), (0, 60), (-30, 60),
+    (-30, 60), (0, 12), (0, 12), (0, 12), (0, 12), (0, 30),
+    (0, 6), (-50, 50), (-50, 50), (-50, 50),
+    (-50, 50), (-50, 50), (-50, 50), (-50, 0),
+    (-40, 0),
+];
+
 /// Tables are white-perspective, rank 8 first (a8..h1).
 const MG_PAWN: [i32; 64] = [
     0, 0, 0, 0, 0, 0, 0, 0,
@@ -163,6 +293,38 @@ fn tables(p: Piece) -> (i32, &'static [i32; 64], &'static [i32; 64]) {
     }
 }
 
+/// Tunable piece values (mg, eg) from `prm`. King stays a fixed guard.
+fn param_values(p: Piece, prm: &EvalParams) -> (i32, i32) {
+    match p {
+        Piece::Pawn => (prm.pawn_mg, prm.pawn_eg),
+        Piece::Knight => (prm.knight_mg, prm.knight_eg),
+        Piece::Bishop => (prm.bishop_mg, prm.bishop_eg),
+        Piece::Rook => (prm.rook_mg, prm.rook_eg),
+        Piece::Queen => (prm.queen_mg, prm.queen_eg),
+        Piece::King => (KING_CP, KING_CP),
+    }
+}
+
+/// PST amplitude knob (percent delta, 0 = unchanged) for the MG table.
+fn pst_scale_mg(p: Piece, prm: &EvalParams) -> i32 {
+    match p {
+        Piece::Pawn => prm.pst_pawn_mg,
+        Piece::Knight => prm.pst_knight_mg,
+        Piece::Bishop => prm.pst_bishop_mg,
+        Piece::Rook => prm.pst_rook_mg,
+        Piece::Queen => prm.pst_queen_mg,
+        Piece::King => 0,
+    }
+}
+
+/// PST amplitude knob for the EG table (only the king EG shape is tuned).
+fn pst_scale_eg(p: Piece, prm: &EvalParams) -> i32 {
+    match p {
+        Piece::King => prm.pst_king_eg,
+        _ => 0,
+    }
+}
+
 /// White-perspective table index for `Square::index(i)` (i = rank*8+file,
 /// rank 0 = rank 1). Black mirrors vertically.
 fn pst_index(color: Color, i: usize) -> usize {
@@ -189,7 +351,41 @@ pub fn game_phase(board: &Board) -> i32 {
 
 /// Tapered eval, side-to-move-relative centipawns. Pure function of `&Board`
 /// (plus the pawn-hash cache, which is observationally transparent).
+/// Bit-identical to [`evaluate_with_params`] at [`EvalParams::DEFAULT`]
+/// unless a P3b scoped override is active (see [`with_eval_params`]).
 pub fn evaluate(board: &Board) -> i32 {
+    if let Some(p) = PARAM_OVERRIDE.with(|o| *o.borrow()) {
+        return evaluate_with_params(board, &p);
+    }
+    evaluate_with_params(board, &EvalParams::DEFAULT)
+}
+
+thread_local! {
+    static PARAM_OVERRIDE: RefCell<Option<EvalParams>> = const { RefCell::new(None) };
+}
+
+/// P3b search-neutral gate: run `f` with every `evaluate()` call inside
+/// (including qsearch/negamax leaves) using `p` instead of DEFAULT. Scoped
+/// (cleared on return or unwind); unset by default so all existing callers
+/// and node-count pins are unaffected. Non-DEFAULT params bypass the pawn
+/// cache (see `pawn_structure`), so tuner perturbations never read stale
+/// cached values.
+pub fn with_eval_params<R>(p: &EvalParams, f: impl FnOnce() -> R) -> R {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            PARAM_OVERRIDE.with(|o| *o.borrow_mut() = None);
+        }
+    }
+    PARAM_OVERRIDE.with(|o| *o.borrow_mut() = Some(*p));
+    let _g = Guard;
+    f()
+}
+
+/// P3a: tapered eval with an explicit parameter vector. At DEFAULT this
+/// follows the legacy code path exactly (new terms scale by 0, PST factors
+/// are `t*100/100 == t`, so output is bit-identical to legacy `evaluate`).
+pub fn evaluate_with_params(board: &Board, prm: &EvalParams) -> i32 {
     let stm = board.side_to_move();
     let mut mg = 0i32;
     let mut eg = 0i32;
@@ -200,27 +396,95 @@ pub fn evaluate(board: &Board) -> i32 {
             (Some(pc), Some(cc)) => (pc, cc),
             _ => continue,
         };
-        let (v, tmg, teg) = tables(pc);
+        let (vmg, veg) = param_values(pc, prm);
+        let (_, tmg, teg) = tables(pc);
         let t = pst_index(cc, i);
+        let smg = 100 + pst_scale_mg(pc, prm);
+        let seg = 100 + pst_scale_eg(pc, prm);
         let sign = if cc == stm { 1 } else { -1 };
-        mg += sign * (v + tmg[t]);
-        eg += sign * (v + teg[t]);
+        mg += sign * (vmg + tmg[t] * smg / 100);
+        eg += sign * (veg + teg[t] * seg / 100);
         if pc == Piece::Bishop && cc == stm {
             stm_bishops += 1;
         }
     }
     // P2a terms are white-minus-black differentials; sign them to stm.
-    let (pawn_mg, pawn_eg) = pawn_structure(board);
-    let (mob_mg, mob_eg) = mobility(board);
+    let (pawn_mg, pawn_eg, pass_wb) = pawn_structure(board, prm);
+    let (mob_mg, mob_eg) = mobility(board, prm);
+    let (rook_open_wb, rook_half_wb, shield_wb, center_wb) = rook_king_terms(board);
     let s = if stm == Color::White { 1 } else { -1 };
-    mg += s * (pawn_mg + mob_mg);
-    eg += s * (pawn_eg + mob_eg);
+    mg += s * (pawn_mg
+        + pass_wb * prm.passer_add_mg
+        + mob_mg
+        + rook_open_wb * prm.rook_open_mg
+        + rook_half_wb * prm.rook_half_mg
+        + shield_wb * prm.king_shield_mg);
+    eg += s * (pawn_eg
+        + pass_wb * prm.passer_add_eg
+        + mob_eg
+        + center_wb * prm.king_center_eg);
     let phase = game_phase(board);
-    mg += TEMPO_MG;
+    mg += prm.tempo_mg;
     if stm_bishops >= 2 {
-        mg += BISHOP_PAIR_MG;
+        mg += prm.bishop_pair_mg;
     }
     (mg * phase + eg * (24 - phase)) / 24
+}
+
+/// P3a raw differentials (white-minus-black): rooks on open files (no pawns
+/// of either color), rooks on half-open files (no own pawns, enemy pawns
+/// present), own-pawn king shield (pawns one rank ahead of the king on the
+/// king file ± 1), king centralization `14 - (|2f-7| + |2r-7|)`.
+fn rook_king_terms(board: &Board) -> (i32, i32, i32, i32) {
+    let mut w_file = [false; 8];
+    let mut b_file = [false; 8];
+    for sq in board.colored_pieces(Color::White, Piece::Pawn) {
+        w_file[sq as usize & 7] = true;
+    }
+    for sq in board.colored_pieces(Color::Black, Piece::Pawn) {
+        b_file[sq as usize & 7] = true;
+    }
+    let mut open = 0i32;
+    let mut half = 0i32;
+    for (c, sign) in [(Color::White, 1i32), (Color::Black, -1i32)] {
+        let (own_file, enemy_file) = if c == Color::White {
+            (w_file, b_file)
+        } else {
+            (b_file, w_file)
+        };
+        for sq in board.colored_pieces(c, Piece::Rook) {
+            let f = sq as usize & 7;
+            if !own_file[f] && !enemy_file[f] {
+                open += sign;
+            } else if !own_file[f] {
+                half += sign;
+            }
+        }
+    }
+    let mut shield = 0i32;
+    let mut center = 0i32;
+    for (c, sign) in [(Color::White, 1i32), (Color::Black, -1i32)] {
+        let mut king_sq = 0usize;
+        for sq in board.colored_pieces(c, Piece::King) {
+            king_sq = sq as usize;
+        }
+        let kf = (king_sq & 7) as i32;
+        let kr = (king_sq >> 3) as i32;
+        let ahead = if c == Color::White { kr + 1 } else { kr - 1 };
+        if (0..8).contains(&ahead) {
+            let pawns = board.colored_pieces(c, Piece::Pawn);
+            for df in [-1, 0, 1] {
+                let f = kf + df;
+                if (0..8).contains(&f)
+                    && pawns.has(Square::index((ahead as usize) * 8 + f as usize))
+                {
+                    shield += sign;
+                }
+            }
+        }
+        center += sign * (14 - ((2 * kf - 7).abs() + (2 * kr - 7).abs()));
+    }
+    (open, half, shield, center)
 }
 
 // ================= P2a: pawn structure + pawn-hash cache =================
@@ -233,6 +497,10 @@ struct PawnEntry {
     key: u64,
     mg: i32,
     eg: i32,
+    /// White-minus-black passed-pawn count (param-independent; the ramps
+    /// are fixed, only `passer_add_*` scales this and it defaults to 0, so
+    /// the cached triple is valid for DEFAULT callers only — see below).
+    passed: i32,
 }
 
 thread_local! {
@@ -241,6 +509,7 @@ thread_local! {
             key: PAWN_CACHE_EMPTY,
             mg: 0,
             eg: 0,
+            passed: 0,
         };
         PAWN_CACHE_SIZE
     ]);
@@ -286,41 +555,61 @@ fn pawn_key(w: BitBoard, b: BitBoard) -> u64 {
     k
 }
 
-/// Cached white-minus-black pawn-structure differential (mg, eg).
-fn pawn_structure(board: &Board) -> (i32, i32) {
+/// Cached white-minus-black pawn-structure differential (mg, eg) plus the
+/// white-minus-black passed-pawn count. The cache is only valid for DEFAULT
+/// params (isolated/doubled weights are tunable); non-DEFAULT callers use
+/// the uncached path so tuner perturbations can never read stale values.
+fn pawn_structure(board: &Board, prm: &EvalParams) -> (i32, i32, i32) {
     let w = board.colored_pieces(Color::White, Piece::Pawn);
     let b = board.colored_pieces(Color::Black, Piece::Pawn);
     let key = pawn_key(w, b);
-    let slot = (key as usize) & (PAWN_CACHE_SIZE - 1);
-    if let Some(hit) = PAWN_CACHE.with(|c| {
-        let t = c.borrow();
-        if t[slot].key == key {
-            Some((t[slot].mg, t[slot].eg))
-        } else {
-            None
+    if *prm == EvalParams::DEFAULT {
+        let slot = (key as usize) & (PAWN_CACHE_SIZE - 1);
+        if let Some(hit) = PAWN_CACHE.with(|c| {
+            let t = c.borrow();
+            if t[slot].key == key {
+                Some((t[slot].mg, t[slot].eg, t[slot].passed))
+            } else {
+                None
+            }
+        }) {
+            PAWN_HITS.fetch_add(1, Ordering::Relaxed);
+            return hit;
         }
-    }) {
-        PAWN_HITS.fetch_add(1, Ordering::Relaxed);
-        return hit;
+        PAWN_MISSES.fetch_add(1, Ordering::Relaxed);
+        let val = pawn_structure_uncached(
+            w,
+            b,
+            ISOLATED_PAWN_MG,
+            DOUBLED_PAWN_MG,
+        );
+        PAWN_CACHE.with(|c| {
+            c.borrow_mut()[slot] = PawnEntry {
+                key,
+                mg: val.0,
+                eg: val.1,
+                passed: val.2,
+            };
+        });
+        return val;
     }
     PAWN_MISSES.fetch_add(1, Ordering::Relaxed);
-    let val = pawn_structure_uncached(w, b);
-    PAWN_CACHE.with(|c| {
-        c.borrow_mut()[slot] = PawnEntry {
-            key,
-            mg: val.0,
-            eg: val.1,
-        };
-    });
-    val
+    pawn_structure_uncached(w, b, prm.isolated_mg, prm.doubled_mg)
 }
 
 /// Uncached differential. Isolated: no friendly pawn on adjacent files.
 /// Doubled: shares its file with another friendly pawn. Passed: no enemy
 /// pawn ahead on the same or adjacent files; bonus by own-relative rank.
-fn pawn_structure_uncached(w: BitBoard, b: BitBoard) -> (i32, i32) {
+/// Returns (mg, eg, white-minus-black passed count).
+fn pawn_structure_uncached(
+    w: BitBoard,
+    b: BitBoard,
+    isolated_mg: i32,
+    doubled_mg: i32,
+) -> (i32, i32, i32) {
     let mut mg = 0i32;
     let mut eg = 0i32;
+    let mut passed = 0i32;
     // (own pawns, enemy pawns, white-side?, sign to white-minus-black)
     for (own, enemy, white, sign) in [(w, b, true, 1i32), (b, w, false, -1i32)] {
         let mut count = [0u8; 8];
@@ -345,10 +634,10 @@ fn pawn_structure_uncached(w: BitBoard, b: BitBoard) -> (i32, i32) {
                 let mut sub_mg = 0i32;
                 let mut sub_eg = 0i32;
                 if (f == 0 || count[f - 1] == 0) && (f == 7 || count[f + 1] == 0) {
-                    sub_mg += ISOLATED_PAWN_MG;
+                    sub_mg += isolated_mg;
                 }
                 if count[f] > 1 {
-                    sub_mg += DOUBLED_PAWN_MG;
+                    sub_mg += doubled_mg;
                 }
                 // Enemy ahead: higher ranks (white) / lower ranks (black).
                 let mut ahead = 0u8;
@@ -373,13 +662,14 @@ fn pawn_structure_uncached(w: BitBoard, b: BitBoard) -> (i32, i32) {
                     } as usize;
                     sub_mg += PASSED_PAWN_MG[idx];
                     sub_eg += PASSED_PAWN_EG[idx];
+                    passed += sign;
                 }
                 mg += sign * sub_mg;
                 eg += sign * sub_eg;
             }
         }
     }
-    (mg, eg)
+    (mg, eg, passed)
 }
 
 // ================= P2a: mobility =================
@@ -395,8 +685,9 @@ fn pawn_attack_map(board: &Board, color: Color) -> BitBoard {
 
 /// White-minus-black mobility differential (mg, eg). Safe attacks exclude
 /// own-occupied and enemy-pawn-attacked squares; includes knight-by-pawn
-/// micro-bonus and exposed-minor penalty (see header).
-fn mobility(board: &Board) -> (i32, i32) {
+/// micro-bonus and exposed-minor penalty (see header). Slopes come from
+/// `prm` (tunable, taper-neutral).
+fn mobility(board: &Board, prm: &EvalParams) -> (i32, i32) {
     let occupied = board.occupied();
     let w_att = pawn_attack_map(board, Color::White);
     let b_att = pawn_attack_map(board, Color::Black);
@@ -411,8 +702,8 @@ fn mobility(board: &Board) -> (i32, i32) {
         };
         for sq in board.colored_pieces(c, Piece::Knight) {
             let n = (get_knight_moves(sq) & !own & !enemy_att).len() as i32;
-            mg += sign * n * MOB_N_MG;
-            eg += sign * n * MOB_N_EG;
+            mg += sign * n * prm.mob_n;
+            eg += sign * n * prm.mob_n;
             if own_att.has(sq) {
                 mg += sign * KNIGHT_PAWN_DEF_MG;
                 eg += sign * KNIGHT_PAWN_DEF_EG;
@@ -424,8 +715,8 @@ fn mobility(board: &Board) -> (i32, i32) {
         }
         for sq in board.colored_pieces(c, Piece::Bishop) {
             let n = (get_bishop_moves(sq, occupied) & !own & !enemy_att).len() as i32;
-            mg += sign * n * MOB_B_MG;
-            eg += sign * n * MOB_B_EG;
+            mg += sign * n * prm.mob_b;
+            eg += sign * n * prm.mob_b;
             if enemy_att.has(sq) && !own_att.has(sq) {
                 mg += sign * MINOR_EXPOSED_MG;
                 eg += sign * MINOR_EXPOSED_EG;
@@ -433,16 +724,16 @@ fn mobility(board: &Board) -> (i32, i32) {
         }
         for sq in board.colored_pieces(c, Piece::Rook) {
             let n = (get_rook_moves(sq, occupied) & !own & !enemy_att).len() as i32;
-            mg += sign * n * MOB_R_MG;
-            eg += sign * n * MOB_R_EG;
+            mg += sign * n * prm.mob_r;
+            eg += sign * n * prm.mob_r;
         }
         for sq in board.colored_pieces(c, Piece::Queen) {
             let n = ((get_rook_moves(sq, occupied) | get_bishop_moves(sq, occupied))
                 & !own
                 & !enemy_att)
                 .len() as i32;
-            mg += sign * n * MOB_Q_MG;
-            eg += sign * n * MOB_Q_EG;
+            mg += sign * n * prm.mob_q;
+            eg += sign * n * prm.mob_q;
         }
     }
     (mg, eg)
@@ -594,7 +885,55 @@ mod tests {
     // ================= P2a tests =================
 
     fn pawn_terms(fen: &str) -> (i32, i32) {
-        pawn_structure(&Board::from_str(fen).unwrap())
+        let (mg, eg, _) =
+            pawn_structure(&Board::from_str(fen).unwrap(), &EvalParams::DEFAULT);
+        (mg, eg)
+    }
+
+    /// P3a: params-struct refactor must not change defaults — DEFAULT must
+    /// reproduce the legacy scores bit-for-bit on 6 pinned FENs (scores
+    /// captured pre-refactor via `pinscore` bin: 62/83/12/231/-310/183).
+    #[test]
+    fn params_default_matches_legacy() {
+        for (fen, pinned) in [
+            (
+                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+                62,
+            ),
+            (
+                "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4",
+                83,
+            ),
+            (
+                "r2qk2r/ppp1bppp/2n2n2/3pp3/3PP3/2N2N2/PPP1BPPP/R2QK2R w KQkq - 0 1",
+                12,
+            ),
+            ("4k3/8/4P3/8/8/8/8/4K3 w - - 0 1", 231),
+            ("4k3/8/8/3N4/8/8/2p1p3/4K3 w - - 0 1", -310),
+            (
+                "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+                183,
+            ),
+        ] {
+            let b = Board::from_str(fen).unwrap();
+            assert_eq!(evaluate(&b), pinned, "legacy drift for {fen}");
+            assert_eq!(
+                evaluate_with_params(&b, &EvalParams::DEFAULT),
+                pinned,
+                "DEFAULT != legacy for {fen}"
+            );
+        }
+        // to_vec/from_vec round-trip + DEFAULT inside bounds.
+        let v = EvalParams::DEFAULT.to_vec();
+        assert_eq!(EvalParams::from_vec(&v), EvalParams::DEFAULT);
+        for (i, &x) in v.iter().enumerate() {
+            let (lo, hi) = PARAM_BOUNDS[i];
+            assert!(
+                (lo..=hi).contains(&x),
+                "{}={x} outside [{lo},{hi}]",
+                PARAM_NAMES[i]
+            );
+        }
     }
 
     #[test]
@@ -699,7 +1038,7 @@ mod tests {
         // Nd5: 8 safe targets x 6cp = 48 MG/EG. PST 20/20, tempo +12 MG,
         // phase 4: (405*4 + 393*20)/24 = 395.
         let b = Board::from_str("4k3/8/8/3N4/8/8/8/4K3 w - - 0 1").unwrap();
-        assert_eq!(mobility(&b), (48, 48));
+        assert_eq!(mobility(&b, &EvalParams::DEFAULT), (48, 48));
         assert_eq!(evaluate(&b), 395);
     }
 
@@ -708,7 +1047,7 @@ mod tests {
         // Black pawns c7/e7/c3/e3: b6+f6 excluded (2 squares), the other 6
         // targets still count (enemy-occupied c7/e7/c3/e3 are captures).
         let b = Board::from_str("4k3/2p1p3/8/3N4/8/8/2p1p3/4K3 w - - 0 1").unwrap();
-        assert_eq!(mobility(&b), (36, 36));
+        assert_eq!(mobility(&b, &EvalParams::DEFAULT), (36, 36));
     }
 
     #[test]
@@ -716,20 +1055,20 @@ mod tests {
         // White e4 defends Nd5 (+8); e4 is not a knight target, knights
         // jump, so the attack count stays 8: 48+8 = 56.
         let def = Board::from_str("4k3/8/8/3N4/4P3/8/8/4K3 w - - 0 1").unwrap();
-        assert_eq!(mobility(&def), (56, 56));
+        assert_eq!(mobility(&def, &EvalParams::DEFAULT), (56, 56));
         // Black e6 hits Nd5 with no own-pawn cover (-12); the knight's own
         // targets are untouched (e6 attacks d5/f5), so the count stays 8:
         // 48-12 = 36.
         let exp = Board::from_str("4k3/8/4p3/3N4/8/8/8/4K3 w - - 0 1").unwrap();
-        assert_eq!(mobility(&exp), (36, 36));
+        assert_eq!(mobility(&exp, &EvalParams::DEFAULT), (36, 36));
     }
 
     #[test]
     fn mobility_open_beats_blocked() {
         let open = Board::from_str("4k3/8/8/3N4/8/8/8/4K3 w - - 0 1").unwrap();
         let closed = Board::from_str("4k3/2p1p3/8/3N4/8/8/2p1p3/4K3 w - - 0 1").unwrap();
-        assert!(mobility(&open).0 > mobility(&closed).0);
-        assert!(mobility(&open).1 > mobility(&closed).1);
+        assert!(mobility(&open, &EvalParams::DEFAULT).0 > mobility(&closed, &EvalParams::DEFAULT).0);
+        assert!(mobility(&open, &EvalParams::DEFAULT).1 > mobility(&closed, &EvalParams::DEFAULT).1);
     }
 
     #[test]

@@ -218,6 +218,12 @@ fn qsearch(board: &Board, mut alpha: i32, beta: i32, ply: u32) -> i32 {
     alpha
 }
 
+/// P3a: full-window quiescence value (static eval + tactics), stm-relative.
+/// Used for the quiet-position filter (|static - qsearch| < threshold).
+pub fn qsearch_score(board: &Board) -> i32 {
+    qsearch(board, -INF, INF, 0)
+}
+
 fn negamax(board: &Board, depth: u32, mut alpha: i32, beta: i32) -> i32 {
     NODES.fetch_add(1, Ordering::Relaxed);
     let mut legal = legal_moves(board);

@@ -1,8 +1,8 @@
 /target/
 **/target/
-experiments/*/*.jsonl
-experiments/*/*.pgn
-experiments/*/*.uci
+experiments/**/*.jsonl
+experiments/**/*.pgn
+experiments/**/*.uci
 experiments/*/out/
 training/*.tsv
 training/*.txt

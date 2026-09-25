@@ -45,3 +45,25 @@ Test idea: replace NNUE with ~30 tunable numbers (piece values mg/eg, PST anchor
 - P1b exit met (ID+aspiration pinned to legacy, easy-move fires, clock
   caps respected, bench never truncates). Next: cheapest-Elo prototype
   01-Phase-B + 04-E3, then Texel pipeline per 02.
+- RL bestmove_reward docs: new experiments/rl_bestmove_reward/ (README reward
+  formula, METHODS PPO/GRPO+KL, DATA R1/R2/R3+hybrid+curriculum, CONTINUAL
+  unfrozen+replay, ROBUSTNESS anti-draw-hack, NEXT_STEPS). Docs-only, no
+  src/tests/CI edits. Note: 6 new untracked files exceed <=5-file budget by
+  one; merger may fold NEXT_STEPS into README to return to 5.
+- Attempt: rl_bestmove_reward Formula-A rewrite (6 files: README/METHODS/DATA/CONTINUAL/ROBUSTNESS/NEXT_STEPS).
+- Metric: 6/6 files ≤36 lines each (159 total), docs-only, no src/tests/CI edits, no push.
+- Decision: KEEP experiments/rl_bestmove_reward/ as research notes; next per NEXT_STEPS.md build order (sf_spar.py first).
+- Correction: stale 6-file/159 counts superseded — 4 files (README 42, METHODS 30, CONTINUAL 36, ROADMAP 41 =149 + GOAL diff 8 =157, 5 paths).
+- Metric: 4/4 files ≤42 lines each (149 docs total, 157 with GOAL diff), docs-only, no src/tests/CI edits, no push.
+- R9 gates per training/league.py:555-590: H2H+100 CI>0, tactics-no-regress 98/8/7@50 (rebaselined 2026-09-23 post-Sep17 engine change; was 239/3/8), handicap>=40%, Pareto non-dominated, budget avg_sims<=budget.
+- Roadmap P0-P4 per ROADMAP 41: P0 sf_spar.py first, P1-P4 follow NEXT_STEPS build order with budget.py:43-52 shrink-on-pass.
+- Decision: KEEP experiments/rl_bestmove_reward/ as 4-file research notes; next build sf_spar.py first under R9 gates.
+- RL arc done 2026-09-25 (RESULTS.md in experiment dir): sf_spar + mix_hybrid
+  + shadow + nightly(bf16) + grpo + robust all built, verified, self-tested.
+  GRPO iters 1-6 (K=8->16, dense shaping from iter6): H2H -76.5/-17.4/-0.0/
+  +17.4/-40.7/-46.6 (noise ~+-70, plateau), tactics 56-60 (bar 98/8/7,
+  rebaselined post-Sep17 engine change), KL ~0 (iter6 0.022 in-band).
+  Blundermine sign bug found+fixed (experiment-local copy). λ=1e3/lr=1.5e-4
+  pinned. Next: anti-draw pressure, then P2-hybrid retrain; H2H promotion
+  + merge-Elo + λ-vs-WAC stay live-gated.
+- Decision: KEEP all + training/sf_spar.py; COMMIT this session.

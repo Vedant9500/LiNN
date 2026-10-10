@@ -1,0 +1,153 @@
+# S1 results (2026-10-10)
+
+## Probe AB — mixed vs deep-only (`out/s1ab.log`)
+- d60 target: deep 17.6% top1 / KL 0.40 vs mixed 12.9% / 0.49 (26k vs 30k rows).
+- ECE ~0.24 both, mass-on-best ~0.40 (3-candidate set).
+- Caveats: top3=100% vacuous (no negatives); sign% = label skew (value untrained).
+
+## Sweep — temp x filter, all +random neg2 + candidate loss (`out/s1sweep.log`)
+Shared FEN-disjoint val, plain Nano, 3ep. Metric = candidate-rank (5-way),
+NOT comparable to probe-AB grid-exact numbers.
+
+| run | d60 top1 | d60 top3 | d60 KL | mean top1 | ECE | mass |
+|---|---|---|---|---|---|---|
+| mixed-t100 | 40.6% | 84.3% | 0.58 | 41.3% | 0.0221 | 0.304 |
+| deep-t100 | 42.9% | 86.2% | 0.53 | 39.6% | 0.0161 | 0.279 |
+| mixed-t200 | 41.5% | 83.5% | 0.50 | 41.9% | 0.0264 | 0.299 |
+| deep-t200 | 43.6% | 88.7% | 0.46 | 39.7% | 0.0197 | 0.279 |
+| mixed-t400 | 41.2% | 84.3% | 0.47 | 40.6% | 0.0243 | 0.294 |
+| deep-t400 | 42.2% | 87.9% | 0.43 | 39.4% | 0.0212 | 0.276 |
+
+- Filter effect (d60): deep beats mixed at every temp (+2.3/+2.1/+1.0 top1).
+- Temp effect: flat (±1.5%); t200 best top1/top3, t400 best KL.
+- Contrastive training fixed calibration: ECE 0.24 -> ~0.02 across the board.
+
+## Calibration (`out/s1-deep-t200-neg2.pt.T.json`)
+- Winner deep-t200: T=1.045, NLL 1.4032 -> 1.4030, ECE 0.0197 -> 0.0240.
+- Verdict: already calibrated; T=1.0 (identity) ships, no Rust change needed.
+
+## Decision (S1 ship recipe)
+Plain Nano + deep-teacher rows (raw>=50) + PI temp 200 + random neg2 +
+candidate-CE + no FiLM. Next lever is data scale (26k -> 191k+ rows), not
+temp/filter tuning. Value head stays blind (cpmAE ~230-320) — S2 work.
+
+## Hard negatives (`out/s1hard.log`, deep-t200 + capture/promo/check distractors)
+- Train cost: same 26k rows/3ep. Local `encode_hard()` — shared `--neg-mode bottom`
+  is DEAD CODE (pref moves already sit in the shuffled legal list, `not in`
+  guard never fires; proved byte-identical PIF/PIT on 20 rows). s1s2 works
+  around it locally; sf-chain-distill owns the bug (its runs used random/bottom-fallback-random, unaffected).
+- val-random d60: hard 40.3/81.0/0.52 vs random-trained 43.6/88.7/0.46 (loses).
+- val-hard d60: hard 43.8/88.4/0.40 — ties random-trained's home-turf score.
+- Cross tolerance matrix (all-bucket exact/t@50/neg%/tau):
+
+| train \ val | random | hard |
+|---|---|---|
+| random negs | 37.0 / 72.1 / 16.3 / 0.167 | 32.2 / 62.2 / 28.5 / 0.159 |
+| hard negs | 31.3 / 64.7 / 22.7 / 0.079 | 35.3 / 73.5 / 11.4 / 0.065 |
+
+- Verdict: tie on home turf, BOTH fragile cross (each fails the other's
+  distractors). Hard training buys distractor rejection (neg-pick on
+  attractive moves 28.5% -> 11.4%) but spends positive-ordering capacity
+  (tau 0.16 -> 0.07, cploss 40 -> 52). Real chess serves both distractor
+  types -> NEXT: mixed neg set (1 hard + 1 random).
+
+## Mixed negs 1+1 (`out/s1mixed.log`, deep-t200-h1r1)
+- d60 candidate-rank across all three vals: random-val 43.4/85.2/0.47,
+  hard-val 43.9/89.0/0.42, mix-val 43.6/87.9/0.43. Matches both specialists
+  on their home turf (random 43.6, hard 43.8) — did NOT split the difference.
+  ECE 0.0104, best calibration yet.
+- Tolerance (all-bucket): random-val 33.1/57.7/62.9/68.2/neg 19.3/tau 0.097;
+  hard-val 35.3/61.5/67.1/73.0/neg 13.5/tau 0.091. Positive ordering still
+  pays for hard exposure (tau 0.167 -> ~0.09), but S1's contract is
+  top-k inclusion + distractor rejection + calibration (ordering is S2's
+  job via verification), and on those mix wins or ties everywhere.
+- RECIPE LOCK (0.5M): deep rows + temp 200 + 1 hard + 1 random + candidate-CE.
+  NEXT: volume-vs-purity (full-data 172k mixed h1r1) then Micro capacity test.
+
+## Full-data mixed h1r1 (`out/s1full.log`, 172233 rows, 3ep)
+- d60: random-val 43.9/86.9/0.47, hard-val 44.4/89.2/0.41, mix-val 44.3/88.1.
+  d60 ties 30k-deep (43.4): deep-row count identical (26k) in both — deep rows
+  drive the target; shallow buckets jump +5-9 (d20 31.0->40.2, mean 36.3->41.8).
+- Tolerance: random-val 39.5/65.1/70.4/75.8/neg 12.7/cploss 41.1/tau 0.160;
+  hard-val 40.2/66.5/71.9/77.5/neg 10.7/cploss 40.0/tau 0.157. Volume DISSOLVED
+  the 30k capacity trade-off: tau back to 0.16 AND best distractor rejection
+  AND best t@50. Full-data mixed h1r1 dominates everything at 0.5M.
+- SHIP CANDIDATE (Nano). Remaining d60 ceiling (~44%) -> Micro capacity test.
+
+## Extends to 10ep-effective (`out/s1nano-ext7.log`, `out/s1micro-ext7.log`)
+- Nano-ext7 d60: random-val 44.5/87.4/0.49, hard-val 45.3/89.4/0.44,
+  mix-val 45.7/88.9/0.45. Mean 41.9 (was 41.8 at 3ep: shallow flat, d60 +0.6).
+- Micro-ext7 d60: random-val 44.1/86.7/0.53, hard-val 44.7/89.4/0.47,
+  mean 41.8. At-or-below Nano-10ep everywhere at 5x params.
+- VERDICT: capacity not binding at 191k rows; extra epochs flat on mean.
+  Per RESEARCH rule, next is MORE DATA, not size/epochs. S1 SHIPS AS NANO
+  (`out/s1-mixed-t200-neg2-h1r1-ext7.pt`). Next: Rust export + latency bench
+  + WAC@0 searchless gate, then S2 reject rule.
+
+## Micro 3ep (`out/s1micro.log`, 2.5M, same recipe/data)
+- d60: random-val 42.2/85.3/0.47, hard-val 42.0/88.2/0.42, mean 40.6.
+  Tolerance: 38.5/64.3/69.6/75.4/neg 12.3/tau 0.141 (random),
+  39.6/66.1/71.6/77.6/neg 9.8/tau 0.138 (hard). At-or-below Nano-3ep
+  everywhere, curves still rising -> capacity NOT binding at 3ep, optimization
+  time is. NEXT: warm-start extends (Kev init lesson), Nano 3+7ep then Micro
+  3+7ep, constant LR, watch val for the flat-while-train-climbs signal.
+
+## Tolerance rescoring (`eval_tol.py`, 3-move rows only, n=18258)
+Exact-top1 understates: SF #1 vs #2 often <=15cp (both "best" tier).
+
+| run | exact | t@15 | t@25 | t@50 | neg% | cploss* | tau |
+|---|---|---|---|---|---|---|---|
+| mixed-t100 | 40.5% | 66.0% | 70.8% | 76.1% | 12.5% | 42.2 | 0.177 |
+| deep-t100 | 37.3% | 62.8% | 67.7% | 72.8% | 15.8% | 42.2 | 0.152 |
+| mixed-t200 | 40.7% | 65.8% | 70.7% | 76.1% | 12.5% | 42.4 | 0.179 |
+| deep-t200 | 37.0% | 62.0% | 66.9% | 72.1% | 16.3% | 43.2 | 0.147 |
+| mixed-t400 | 39.5% | 65.0% | 70.1% | 75.6% | 12.7% | 42.3 | 0.163 |
+| deep-t400 | 36.9% | 61.9% | 66.8% | 72.1% | 16.2% | 44.1 | 0.149 |
+
+*cploss = mean(best-pred) clipped at 1000cp (mate scores distort raw mean),
+conditional on teacher-move picks. tau = Kendall over the 3 positives
+(0.18 ~= bimodal: nails best ~40% or scrambles — consistent, not a bug).
+Tol numbers are all-bucket (val is shallow-heavy); deep's edge is d60-only.
+Honest headline: picks within 50cp ~3/4 of the time, exact-best ~2/5.
+
+## Paper survey (2026-10-10, via subagents) -> ranked S1 upgrades
+Sources: Kev (pointer head, CE-only, init-from-checkpoint, soft>hard),
+Clef (label-smooth CE + Brier, RLCD), Nimble (contrastive minimal pairs),
+CLM-8B (InfoNCE dual-encoder, 30M hard-neg stage), Laya (PPO/proper scoring,
+fine-tune beats teacher ceiling), ChessBench (AV > SV > BC, HL-Gauss,
+ranking over full legal set), Maia-3/Chessformer (GAB, from-to head),
+Gigafish (loss never flattens to 1B rows), Microsoft-D1 (flip-rate protocol).
+1. Hard negatives (near-miss moves, not random) — CLM + Laya-neighbor collapse agree. No new SF: high-prior legal moves (captures/checks).
+2. AV-auxiliary / ranking loss over the 3 cps (ChessBench mechanism) — free labels, zero inference cost.
+3. Contrastive minimal-pair positions (Nimble-style one-piece flips best move).
+4. Tolerance/ordinal training targets (stop optimizing coin-flips between tied moves).
+5. Scale 191k -> 1M+ rows, new labels fixed-node MultiPV5 (only lever that never saturates).
+Also: warm-start ship runs from best checkpoint (Kev 0.33-collapse lesson);
+stolen transformer bits (relative from-to bias, global context) within CNN.
+
+## Ship verdict (10ep-effective final tolerance, n=18258)
+
+| model | val | exact | t@15 | t@25 | t@50 | neg% | cploss | tau |
+|---|---|---|---|---|---|---|---|---|
+| nano-ext7 | random | 39.1 | 64.9 | 69.8 | 75.0 | 13.7 | 40.6 | 0.171 |
+| nano-ext7 | hard | 40.1 | 66.8 | 71.8 | 77.2 | 11.3 | 39.7 | 0.170 |
+| micro-ext7 | random | 39.8 | 65.9 | 71.1 | 76.2 | 12.5 | 39.9 | 0.166 |
+| micro-ext7 | hard | 40.7 | 67.1 | 72.5 | 77.8 | 10.6 | 40.0 | 0.166 |
+
+Micro marginally ahead on tolerance, Nano ahead on d60 candidate-rank
+(44.5 vs 44.1); wash at 5x size -> NANO SHIPS (hard constraint <10ms/<15MB).
+Ship file: `out/s1-mixed-t200-neg2-h1r1-ext7.pt`. S1 gates next: Rust export
++ latency bench + WAC@0 searchless, then S2 reject rule.
+
+## Puzzle finetune: memorization, not learning (retracted 58.7%)
+- Training on all 300 WAC + testing same 300 scored 58.7% top1 / 97.3%@16 —
+  CONTAMINATED (train-on-test), retracted as evidence.
+- Honest 150/150 split (seed 7): puz2 (train-half x8 + deep replay) scores
+  68.0% top1 / 98.7%@16 on the TRAINED half but 8.7% / 60.7%@16 on HELD-OUT
+  (ship baseline 11.3% / 52.7%). Zero transfer: 150 puzzles memorize positions,
+  teach no motifs. Lichess-mean unaffected (d60 43.2 vs 44.5, noise).
+- S1 SHIPS WITHOUT PUZZLES. Tactics stay S2's job (quiescence +
+  never-prune-tactics search the forcing moves S1 under-ranks — the same
+  mechanism behind league WAC@50 with weak priors). Real puzzle-mix needs
+  1k+ varied puzzles (lichess DB gone with /mnt/games; re-download is a
+  data task, deferred). `out/wac-puzzle*.jsonl` + split EPDs kept for then.

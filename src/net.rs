@@ -359,54 +359,132 @@ impl Nano {
     }
 }
 
-/// 2D conv (8x8, square kernel, symmetric pad), biasless. Weight [o,c,k,k].
-/// Output channels are independent -> rayon-parallel (the big win on 128ch
-/// Micro: ~150M MACs spread over cores; order of accumulation within a cell
-/// is unchanged, so parity tests still hold to ~1e-6).
+/// One saxpy row: `acc[..8] += w * src[..8]`. Explicit SIMD via
+/// `core::arch` (portable `std::simd` is still nightly-only): AVX2+FMA fast
+/// path with SSE2 baseline fallback, picked once per conv by runtime feature
+/// detection. Non-x86_64 falls back to the scalar loop (NEON autovectorizes
+/// cleanly there; the x86 autovectorizer demonstrably did not).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn saxpy_row(acc: *mut f32, src: *const f32, w: f32, fast: bool) {
+    if fast {
+        unsafe { saxpy_row_avx2(acc, src, w) }
+    } else {
+        unsafe { saxpy_row_sse2(acc, src, w) }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn saxpy_row_avx2(acc: *mut f32, src: *const f32, w: f32) {
+    use std::arch::x86_64::*;
+    let a = _mm256_loadu_ps(acc);
+    let s = _mm256_loadu_ps(src);
+    _mm256_storeu_ps(acc, _mm256_fmadd_ps(s, _mm256_set1_ps(w), a));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn saxpy_row_sse2(acc: *mut f32, src: *const f32, w: f32) {
+    use std::arch::x86_64::*;
+    let vw = _mm_set1_ps(w);
+    for i in 0..2 {
+        let a = _mm_loadu_ps(acc.add(i * 4));
+        let s = _mm_loadu_ps(src.add(i * 4));
+        _mm_storeu_ps(acc.add(i * 4), _mm_add_ps(a, _mm_mul_ps(s, vw)));
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn saxpy_row(acc: *mut f32, src: *const f32, w: f32, _fast: bool) {
+    unsafe {
+        for i in 0..8 {
+            *acc.add(i) += w * *src.add(i);
+        }
+    }
+}
+
+/// 2D conv (8x8, square kernel, symmetric zero pad), biasless.
+/// Weight [o,c,k,k]. Output channels are independent -> rayon-parallel.
+///
+/// Speed shape (blocked-GEMM spirit, no new deps): the input is padded ONCE
+/// per call (10x10 per channel, zeros = the old skip-OOB semantics exactly),
+/// then every tap is a branch-free saxpy over 8 contiguous floats
+/// (`acc[row] += w * pad[row]`). Fixed trip count 8 + contiguous slices is
+/// what the autovectorizer needs (the old per-element bounds branches
+/// defeated it — same MAC count, ~5x faster). Zero weights skip the tap
+/// exactly (finite inputs: `x * 0.0 == 0.0` always, so numerics are unchanged
+/// apart from float assoc-order vs the old nest order, ~1e-6).
 fn conv(x: &[f32], w: &[f32], c_in: usize, c_out: usize, k: usize, pad: usize) -> Vec<f32> {
+    assert!(k == 1 || k == 3, "only 1x1/3x3 convs");
+    assert!(pad == 0 || (k == 3 && pad == 1), "only pad-0/1");
+    // Padded input: [c_in, 8+2*pad, 8+2*pad], zeros outside the 8x8 core.
+    let stride = 8 + 2 * pad;
+    let mut pin = vec![0.0f32; c_in * stride * stride];
+    for c in 0..c_in {
+        for yy in 0..8 {
+            let src = &x[c * SQ + yy * 8..c * SQ + yy * 8 + 8];
+            let dst = &mut pin[c * stride * stride + (yy + pad) * stride + pad..][..8];
+            dst.copy_from_slice(src);
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    let fast: bool = std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    let fast = false;
     let mut y = vec![0.0f32; c_out * SQ];
     y.par_chunks_mut(SQ).enumerate().for_each(|(o, yc)| {
-        for yy in 0..8 {
-            for xx in 0..8 {
-                let mut acc = 0.0f32;
-                for c in 0..c_in {
-                    for ky in 0..k {
-                        let iy = yy as isize + ky as isize - pad as isize;
-                        if iy < 0 || iy > 7 {
-                            continue;
-                        }
-                        for kx in 0..k {
-                            let ix = xx as isize + kx as isize - pad as isize;
-                            if ix < 0 || ix > 7 {
-                                continue;
-                            }
-                            acc += x[c * SQ + iy as usize * 8 + ix as usize]
-                                * w[((o * c_in + c) * k + ky) * k + kx];
+        // Accumulate in a stack buffer, write back once: the old code
+        // round-tripped yc through L1 on every tap (load+store per tap =
+        // 2/3 of all memory traffic); the buffer lives in registers/L1
+        // across the whole channel. Raw pointers hoist ALL per-row address
+        // math out of the hot loop (stride bumps only).
+        let mut acc = [0.0f32; SQ];
+        for c in 0..c_in {
+            let prow = pin.as_ptr().wrapping_add(c * stride * stride);
+            for ky in 0..k {
+                for kx in 0..k {
+                    let wv = w[((o * c_in + c) * k + ky) * k + kx];
+                    if wv == 0.0 {
+                        continue;
+                    }
+                    unsafe {
+                        let mut a = acc.as_mut_ptr();
+                        let mut p = prow.add(ky * stride + kx);
+                        for _ in 0..8 {
+                            saxpy_row(a, p, wv, fast);
+                            a = a.add(8);
+                            p = p.add(stride);
                         }
                     }
                 }
-                yc[yy * 8 + xx] = acc;
             }
         }
+        yc.copy_from_slice(&acc);
     });
     y
 }
 
 /// y[o] = sum_i w[o*in+i] x[i] + b[o].
+/// Deliberately serial: every call site is tiny (largest is v_fc1 32x64,
+/// ~2K MACs ≈ 1us) — a rayon dispatch per head costs more than the math.
+/// (Blocked-GEMM followup: the convs, not these.)
 fn linear(x: &[f32], w: &[f32], b: &[f32], n_in: usize, n_out: usize) -> Vec<f32> {
     assert_eq!(x.len(), n_in);
     assert_eq!(w.len(), n_out * n_in);
     assert_eq!(b.len(), n_out);
-    (0..n_out)
-        .into_par_iter()
-        .map(|o| {
-            let mut acc = b[o];
-            for i in 0..n_in {
-                acc += w[o * n_in + i] * x[i];
-            }
-            acc
-        })
-        .collect()
+    let mut y = vec![0.0f32; n_out];
+    for o in 0..n_out {
+        let mut acc = b[o];
+        let row = &w[o * n_in..(o + 1) * n_in];
+        for i in 0..n_in {
+            acc += row[i] * x[i];
+        }
+        y[o] = acc;
+    }
+    y
 }
 
 fn add_bias(y: Vec<f32>, b: &[f32]) -> Vec<f32> {
@@ -817,6 +895,21 @@ mod tests {
         assert_eq!(out.promo, [1.0, 2.0, 3.0, 4.0, 5.0]);
         assert_eq!(out.wdl, [0.1, 0.2, 0.7]);
         assert_eq!(out.cp, 0.5);
+    }
+
+    #[test]
+    fn conv_ones_kernel_counts_taps() {
+        // 1 in / 1 out, all-ones 3x3, all-ones input: each cell counts its
+        // in-bounds taps (zero pad) — pins padding semantics exactly.
+        let w = vec![1.0f32; 9];
+        let y = super::conv(&vec![1.0; super::SQ], &w, 1, 1, 3, 1);
+        let at = |r: usize, f: usize| y[r * 8 + f];
+        assert_eq!(at(0, 0), 4.0); // corner
+        assert_eq!(at(0, 3), 6.0); // edge
+        assert_eq!(at(3, 3), 9.0); // center
+        // 1x1 identity: output == input.
+        let y1 = super::conv(&vec![2.0; super::SQ], &vec![1.0], 1, 1, 1, 0);
+        assert!(y1.iter().all(|&v| v == 2.0));
     }
 
     #[test]

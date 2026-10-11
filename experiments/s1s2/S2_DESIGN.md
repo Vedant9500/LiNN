@@ -71,11 +71,13 @@ back to #1. Added cost over S1: one python-chess scan, zero net forwards.
   `encode_planes_threat(board, false)`. Train/infer parity is load-bearing.
 - Parity: 300/300 identical S1 picks AND 300/300 identical audit picks vs
   `wac0.py` (`--dump-picks` both sides). WAC: S1 38, audit+guard 44.
-- Latency (release, 16-core laptop): fwd median 6.0-6.7ms (p95 ~8),
-  audit median 19us (p95 90us). S1+audit = 6.7ms < 10ms budget, but torch CPU
-  does the same forward in 0.8ms — the pure-Rust direct conv is ~8x off the
-  pace (scalar arithmetic, target-cpu=native: no gain). Fits today, no headroom
-  for search on top; blocked-GEMM forward is the known next optimization.
+- Latency (release, 16-core laptop): fwd median 0.97ms (p95 1.2ms),
+  audit median 17us (p95 86us). S1+audit ≈ 1.0ms = 10x under budget, at torch
+  CPU parity (0.8ms). Path: 6.7ms naive direct conv -> 2.1ms pad-once saxpy
+  (branch-free rows) -> 0.95ms explicit AVX2+FMA rows (`core::arch`, runtime
+  dispatch, SSE2 fallback) + stack-buffer accumulation (no per-tap writeback)
+  + serial micro-linears. Single-thread 4.7ms still fits budget serially.
+  Remaining headroom (not chased): o-blocked packed-weight micro-kernel.
 - `nets/ship-s1.bin` (gitignored, local): `python3 training/export_nano.py
   experiments/s1s2/out/s1-mixed-t200-neg2-h1r1-ext7.pt nets/ship-s1.bin`.
 s1: 31.1/50.3t50. m25: 26.7/44.3 ovr 10.7%. m50: 27.7/46.0 ovr 8.0%.

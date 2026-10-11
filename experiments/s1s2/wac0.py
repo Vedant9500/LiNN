@@ -20,8 +20,10 @@ import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "training"))
+sys.path.insert(0, HERE)
 from dataset import encode_line  # noqa: E402
 from model_nano import Nano  # noqa: E402
+from s2_audit import audit_pick  # noqa: E402
 
 PROMO = {None: 0, chess.KNIGHT: 1, chess.BISHOP: 2, chess.ROOK: 3, chess.QUEEN: 4}
 
@@ -51,6 +53,10 @@ def main():
     ap.add_argument("--model", default="out/s1-mixed-t200-neg2-h1r1-ext7.pt")
     ap.add_argument("--epd", default="/mnt/data/lily/tactics/wac.epd")
     ap.add_argument("--misses-out", default="out/wac0-miss.txt")
+    ap.add_argument("--audit", type=float, default=0.0,
+                    help="forced-evidence veto threshold (cp); 0=off, 300=ship")
+    ap.add_argument("--guard", action="store_true",
+                    help="skip material veto when candidate gives check")
     a = ap.parse_args()
 
     m = Nano()
@@ -61,6 +67,7 @@ def main():
     print(f"{len(rows)} positions, model {a.model}", flush=True)
 
     t1 = top3 = 0
+    at1 = aovr = 0  # audit top1 / audit overrides of S1 #1
     cov = {1: 0, 3: 0, 5: 0, 8: 0, 16: 0}
     w1 = wn = b1 = bn = 0
     misses = []
@@ -98,6 +105,17 @@ def main():
             scored.append((s, u))
         scored.sort(reverse=True)
         ranked = [u for _, u in scored]
+        pick = ranked[0]
+        if a.audit > 0:
+            # veto chain in ORIGINAL coords (audit is frame-agnostic material truth)
+            b0 = chess.Board(fen)
+            cands = [(mirror_uci(u) if mirrored else u) for _, u in scored[:8]]
+            pick0, _ = audit_pick(b0, cands, a.audit, guard_checks=a.guard)
+            pick = mirror_uci(pick0) if mirrored else pick0
+            if pick != ranked[0]:
+                aovr += 1
+            if pick in want_u:
+                at1 += 1
         if ranked[0] in want_u:
             t1 += 1
         if any(u in want_u for u in ranked[:3]):
@@ -115,6 +133,10 @@ def main():
             w1 += (ranked[0] in want_u)
     n = len(rows)
     print(f"WAC@0: top1={t1}/{n} ({t1/n*100:.1f}%) top3={top3}/{n} ({top3/n*100:.1f}%)", flush=True)
+    if a.audit > 0:
+        print(f"AUDIT@{a.audit:.0f}{'+guard' if a.guard else ''}: top1={at1}/{n} "
+              f"({at1/n*100:.1f}%) override={aovr}/{n} ({aovr/max(1,n)*100:.1f}%)",
+              flush=True)
     print("coverage@k: " + " ".join(f"@{k}={v/n*100:.1f}%" for k, v in sorted(cov.items())), flush=True)
     print(f"side split: white-stm {w1}/{wn} ({w1/max(1,wn)*100:.1f}%) black-stm {b1}/{bn} ({b1/max(1,bn)*100:.1f}%)", flush=True)
     print(f"cpu fwd latency: median={float(np.median(lat)):.2f}ms p95={float(np.percentile(lat,95)):.2f}ms (torch, {n} fwd)", flush=True)

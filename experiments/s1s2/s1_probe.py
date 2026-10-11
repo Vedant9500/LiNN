@@ -79,8 +79,15 @@ def hard_pseudo_bottom(fen, exclude, n=6):
     return ded[:n]
 
 
-def load_temp(path, depths, dmap, temp=200.0, hard_negs=False, min_moves=2, vw=1.0):
-    """load_all clone with tunable PI softmax temp (shared file hardcodes 200)."""
+def load_temp(path, depths, dmap, temp=200.0, hard_negs=False, min_moves=2, vw=1.0,
+               tol_cp=0.0):
+    """load_all clone with tunable PI softmax temp (shared file hardcodes 200).
+
+    tol_cp: ordinal-noise threshold — positives within tol_cp of the best get
+    the BEST's mass (tie), so CE stops spending capacity on teacher coin-flips
+    (SF #1 vs #2 is often <=15cp). 0.0 = legacy exact-PI behavior.
+    Row tuple carries the raw cp triple (r[6], NaN-padded) for RankNet.
+    """
     rows = []
     for p in path.split(","):
         for line in open(p.strip()):
@@ -93,7 +100,7 @@ def load_temp(path, depths, dmap, temp=200.0, hard_negs=False, min_moves=2, vw=1
                 continue
             cps = [m["stm_cp"] for m in ms]
             mx = max(cps)
-            w = [math.exp((c - mx) / temp) for c in cps]
+            w = [(1.0 if mx - c <= tol_cp else math.exp((c - mx) / temp)) for c in cps]
             s = sum(w)
             pi = " ".join(f"{m['move']}:{max(1, int(w[i] / s * 1000))}" for i, m in enumerate(ms))
             top1 = ms[0]
@@ -102,7 +109,8 @@ def load_temp(path, depths, dmap, temp=200.0, hard_negs=False, min_moves=2, vw=1
                 bottom = hard_pseudo_bottom(r["fen"], {m["move"] for m in ms})
             else:
                 bottom = [m["move"] for m in r["moves"][3:5]]
-            rows.append((enc, depth_to_idx(bd, depths, dmap), r["depth"], r["fen"], vw, bottom))
+            cps3 = [float(c) for c in cps] + [float("nan")] * (3 - len(cps))
+            rows.append((enc, depth_to_idx(bd, depths, dmap), r["depth"], r["fen"], vw, bottom, cps3))
     return rows
 
 
@@ -160,6 +168,7 @@ def encode_hard(enc_rows, neg_n=2, hard_n=None):
     CP = np.empty(n, np.float32)
     PIF = np.full((n, 32), 255, np.uint8); PIT = np.full((n, 32), 255, np.uint8)
     PIP = np.full((n, 32), 255, np.uint8); PIW = np.zeros((n, 32), np.float32)
+    CPC = np.full((n, 3), np.nan, np.float32)  # raw teacher cp triple (NaN-pad)
     DD = np.empty(n, np.int64); DRAW = np.empty(n, np.int64)
     MAT = np.empty(n, np.float32); VW = np.empty(n, np.float32)
     kept = 0
@@ -208,6 +217,7 @@ def encode_hard(enc_rows, neg_n=2, hard_n=None):
         PIF[kept] = np.asarray(pif, np.uint8); PIT[kept] = np.asarray(pit, np.uint8)
         PIP[kept] = np.asarray(pip, np.uint8); PIW[kept] = np.asarray(piw, np.float32)
         DD[kept] = r[1]; DRAW[kept] = r[2]
+        CPC[kept] = np.asarray(r[6] if len(r) > 6 else [float("nan")] * 3, np.float32)
         kept += 1
     print(f"encode_hard {kept}/{n}", flush=True)
     return {"X": torch.from_numpy(X[:kept]), "F": torch.from_numpy(F[:kept]),
@@ -218,10 +228,62 @@ def encode_hard(enc_rows, neg_n=2, hard_n=None):
             "PIW": torch.from_numpy(PIW[:kept]),
             "CP": torch.from_numpy(CP[:kept]), "MAT": torch.from_numpy(MAT[:kept]),
             "VW": torch.from_numpy(VW[:kept]), "D": torch.from_numpy(DD[:kept]),
+            "CPC": torch.from_numpy(CPC[:kept]),
             "Draw": DRAW[:kept], "RawDepth": DRAW[:kept]}
 
 
-def train_run(tr_rows, V, depths, args, dev, tag, extra_V=None):
+def run_epoch_rank(m, T, opt, batch, dev, rank_w, tol_gap):
+    """Local epoch: candidate-CE + RankNet over the positive slots.
+
+    Positives sit at candidate slots 0..np-1 in cp-desc order (asserted once
+    in train_run: PIW mass lives exactly there). For pairs with teacher gap >
+    tol_gap, logistic loss -log σ(li-lj) enforces the confident order only —
+    tied moves (gap <= tol) get no ordering pressure (CE target ties them too).
+    rank_w scales the per-enforced-pair mean; rank_w=0 == pure candidate-CE.
+    """
+    from train_depth import candidate_ce_loss, candidate_logits
+    m.train()
+    n = len(T["X"])
+    perm = torch.randperm(n)
+    tot = 0.0
+    for i in range(0, n, batch):
+        idx = perm[i:i + batch]
+        B = batch_to(T, idx, dev)
+        cpc = T["CPC"][idx].to(dev)
+        opt.zero_grad()
+        f, t, p, _, _ = m(B["X"])[:5]
+        lpol = candidate_ce_loss(f, t, p, None, B["PIF"], B["PIT"], B["PIP"], B["PIW"])
+        l = candidate_logits(f, t, p, None, B["PIF"], B["PIT"], B["PIP"])
+        rank = torch.zeros((), device=dev)
+        npairs = 0
+        for a in range(3):
+            for b in range(a + 1, 3):
+                va, vb = cpc[:, a], cpc[:, b]
+                ok = ~(torch.isnan(va) | torch.isnan(vb)) & ((va - vb) > tol_gap)
+                if ok.any():
+                    rank = rank + torch.nn.functional.softplus(-(l[:, a] - l[:, b])[ok]).sum()
+                    npairs += int(ok.sum().item())
+        loss = lpol.mean() + (rank_w * rank / max(1, npairs) if npairs else 0.0)
+        loss.backward()
+        opt.step()
+        tot += float(loss.item()) * len(idx)
+    return tot / max(1, n)
+
+
+def assert_pos_slots(T, n=512):
+    """Positives (PIW mass) must occupy candidate slots 0..np-1 exactly."""
+    piw = T["PIW"][:n]
+    cpc = T["CPC"][:n]
+    np_ = (~torch.isnan(cpc)).sum(1)
+    mass = (piw > 0)
+    for i in range(len(piw)):
+        want = torch.zeros(32, dtype=torch.bool)
+        want[:np_[i]] = True
+        assert torch.equal(mass[i], want), f"row {i}: mass slots != 0..{np_[i]}"
+    print(f"pos-slot alignment ok ({len(piw)} rows)", flush=True)
+
+
+def train_run(tr_rows, V, depths, args, dev, tag, extra_V=None, rank_w=0.0, tol_gap=15.0):
     uc = bool(args.use_cand or args.neg_mode != "none")
     if args.neg_mode == "hard":
         T = encode_hard(tr_rows, neg_n=args.neg_n, hard_n=args.hard_n)
@@ -239,8 +301,15 @@ def train_run(tr_rows, V, depths, args, dev, tag, extra_V=None):
         m.load_state_dict(sd, strict=True)
         print(f"init-from {args.init_from}", flush=True)
     opt = torch.optim.AdamW(m.parameters(), lr=args.lr, weight_decay=1e-4)
+    use_rank = rank_w > 0
+    if use_rank:
+        assert args.neg_mode == "hard" and "CPC" in T, "RankNet needs encode_hard CPC"
+        assert_pos_slots(T)
     for ep in range(args.epochs):
-        loss = run_epoch(m, T, opt, args.batch, aware=False, use_cand=uc, dev=dev)
+        if use_rank:
+            loss = run_epoch_rank(m, T, opt, args.batch, dev, rank_w, tol_gap)
+        else:
+            loss = run_epoch(m, T, opt, args.batch, aware=False, use_cand=uc, dev=dev)
         ag = per_depth_agree(m, V, False, depths, use_cand=uc)
         print(f"{tag} ep{ep+1}/{args.epochs}: loss={loss:.4f} || va {fmt(ag)}", flush=True)
     ag = per_depth_agree(m, V, False, depths, use_cand=uc)
@@ -277,6 +346,10 @@ def main():
                     help="candidate-CE loss (negatives in denominator) + inference-faithful ranking; makes top3 real")
     ap.add_argument("--temps", default="200",
                     help="comma-separated PI softmax temps, one row-load per temp (weights bake temp)")
+    ap.add_argument("--tol-cp", type=float, default=0.0,
+                    help="positives within tol-cp of best share best's PI mass (0=legacy)")
+    ap.add_argument("--rank-ws", default="0",
+                    help="comma-separated RankNet weights (loss-only; 0=plain candidate-CE)")
     ap.add_argument("--filters", default="mixed,deep",
                     help="comma-separated subset of {mixed,deep}")
     ap.add_argument("--batch", type=int, default=256)
@@ -312,7 +385,8 @@ def main():
     for temp in temps:
         # Same chains + same seed => identical FEN partition every temp,
         # so val sets stay comparable across the sweep.
-        rows = load_temp(chain_path, depths, dmap, temp=temp, hard_negs=a.hard_negs)
+        rows = load_temp(chain_path, depths, dmap, temp=temp, hard_negs=a.hard_negs,
+                          tol_cp=a.tol_cp)
         tr_all, va_rows = fen_split(rows, 0.1, a.seed)
         del rows
         val_neg = a.val_neg_mode or a.neg_mode
@@ -358,14 +432,19 @@ def main():
         results = {}
         for name, sub in subsets.items():
             tier_pfx = "s1m" if a.tier == "micro" else "s1"
-            tag = f"{tier_pfx}-{name}-t{int(temp)}-neg{a.neg_n if a.neg_mode != 'none' else 0}"
+            base = f"{tier_pfx}-{name}-t{int(temp)}-neg{a.neg_n if a.neg_mode != 'none' else 0}"
             if a.neg_mode == "hard":
                 hn = a.neg_n if a.hard_n is None else min(a.hard_n, a.neg_n)
-                tag += f"-h{hn}r{a.neg_n - hn}"
+                base += f"-h{hn}r{a.neg_n - hn}"
+            if a.tol_cp:
+                base += f"-tol{int(a.tol_cp)}"
             if a.tag_extra:
-                tag += f"-{a.tag_extra}"
-            ag, ece, mass = train_run(sub, V, depths, a, dev, tag=tag, extra_V=extra)
-            results[name] = (ag, ece, mass)
+                base += f"-{a.tag_extra}"
+            for rw in [float(x) for x in a.rank_ws.split(",")]:
+                tag = base + (f"-rk{rw}" if rw else "")
+                ag, ece, mass = train_run(sub, V, depths, a, dev, tag=tag,
+                                          extra_V=extra, rank_w=rw, tol_gap=a.tol_cp or 15.0)
+                results[name + (f"/rk{rw}" if rw else "")] = (ag, ece, mass)
             del sub
         del tr_all, V, extra
         import gc as _gc

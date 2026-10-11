@@ -19,6 +19,26 @@
 - Data rules: FEN-disjoint splits only (mirror leakage lesson), stratify opening/mid/end, cap pos/game, dedup. Single-PV rows → value-only, not dropped.
 - Export: existing `export_nano.py` → Rust `src/net.rs`; latency bench before any arch talk.
 
+## Ship v2 (2026-10-11): tol15 + RankNet-0.3
+Recipe: mixed full-volume (172k) + PI temp 200 + 1 hard + 1 random +
+candidate-CE + **tol-cp 15** (positives within 15cp of best share best's mass)
++ **RankNet-0.3** (logistic ordering on confident pairs only, `s1_probe.py`
+local loop, shared files untouched; CPC triple rides encode_hard).
+File: `out/s1-mixed-t200-neg2-h1r1-tol15-tol15full-rk0.3.pt` (3ep).
+- Chains (n=18258, hard): 41.1/67.0/72.0/77.5/neg 11.3/tau 0.176 vs v1-ship
+  ext7 40.1/77.2/11.3/0.170 — exact +1.0 (sig), t@50 +0.3, at 3ep vs 10ep.
+- WAC: S1 34 / audit+guard 38 (v1: 38/44 — within noise, n=300); coverage
+  @8/@16 BETTER (37.3/53.7 vs 36.0/51.7) — S1's contract (audit window) holds.
+- ECE 0.038 (v1 ~0.01); T=1.085 available but ranking-invariant — unscaled.
+- ext7 (+7ep) kept as chains-specialist ONLY (42.3/78.1/10.7/0.191) — NOT
+  shipped: WAC collapses to 29/31. More epochs on quiet chains overfit away
+  tactics (same lesson as puzzle-mix: optimize one distribution, pay on the
+  other). tol15 alone (no rank) also costs WAC (27) — RankNet recovers it (34).
+- RankNet at 30k paid distractor-rejection for ordering (neg +2.3); at 172k
+  the trade dissolved (t@50 net positive) — same curve hard negs traced.
+- `nets/ship-s1.bin` = v2 file; Rust parity 300/300 semantic (one row differs
+  only in castle UCI encoding e1a1/e1c1 — same move).
+
 ## Out of scope (S2/memory)
 - Reject rule, rescore quota, quiescence, explicit chunk store — separate docs.
 

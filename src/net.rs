@@ -715,17 +715,20 @@ fn promo_idx(mv: &Move) -> usize {
 }
 
 /// Shared per-move gather coords: stm-oriented (from, to) + promo index.
-/// Castle moves arrive king-captures-rook (`e1h1`) from cozy movegen but were
-/// labeled king-destination (`e1g1`) in training — normalize before gathering
-/// or the castle prior mass is lost.
+/// Castle moves arrive king-captures-rook (`e1h1`/`e1a1`) from cozy movegen
+/// but were labeled king-destination (`e1g1`/`e1c1`) in training — normalize
+/// before gathering or the castle prior mass is lost. Detection is
+/// king-takes-own-rook (NOT file distance: cozy's deltas are 3 and 4, and a
+/// ==2 check never fires — shipped dead from the start, caught by a WAC
+/// parity row where O-O outscored O-O-O on h1-square mass).
 fn move_slots(black_stm: bool, board: &Board, m: &Move) -> (usize, usize, usize) {
     let (mut f, mut t) = (sq_idx(m.from), sq_idx(m.to));
-    if board.piece_on(m.from) == Some(Piece::King) {
-        let (ff, tf) = (f % 8, t % 8);
-        if f / 8 == t / 8 && tf.abs_diff(ff) == 2 {
-            let dest = if tf > ff { 6 } else { 2 }; // g- / c-file
-            t = f / 8 * 8 + dest;
-        }
+    if board.piece_on(m.from) == Some(Piece::King)
+        && board.piece_on(m.to) == Some(Piece::Rook)
+        && board.color_on(m.to) == Some(board.side_to_move())
+    {
+        let dest = if t % 8 > f % 8 { 6 } else { 2 }; // g- / c-file
+        t = f / 8 * 8 + dest;
     }
     if black_stm {
         f = mirror_idx(f);
@@ -1237,6 +1240,14 @@ mod tests {
         out.from[sq("e1")] = 10.0;
         out.to[sq("g1")] = 10.0;
         let logits = legal_logits(&out, false, &b, &legal);
+        let at = |u: &str| {
+            logits[legal.iter().position(|&m| m == u.parse().unwrap()).unwrap()]
+        };
+        // cozy short/long castles are e1h1/e1a1; both must gather via the
+        // training squares g1/c1. Exact values (a tie-break pass would hide
+        // a dead normalization — which is how the ==2 version shipped).
+        assert_eq!(at("e1h1"), 20.0, "O-O must gather to[g1]");
+        assert_eq!(at("e1a1"), 10.0, "O-O-O gathers to[c1]=0 + from[e1]=10");
         // cozy short castle is e1h1; it must win via the g1 mass.
         let oo: Move = "e1h1".parse().unwrap();
         let i = legal.iter().position(|&m| m == oo).unwrap();

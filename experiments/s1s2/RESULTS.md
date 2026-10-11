@@ -139,6 +139,19 @@ Micro marginally ahead on tolerance, Nano ahead on d60 candidate-rank
 Ship file: `out/s1-mixed-t200-neg2-h1r1-ext7.pt`. S1 gates next: Rust export
 + latency bench + WAC@0 searchless, then S2 reject rule.
 
+## Tolerance + RankNet probe (2026-10-11, s1_probe.py --tol-cp/--rank-ws)
+Loss-only changes, shared files untouched (local run_epoch_rank; CPC triple
+rides encode_hard; pos-slot alignment asserted once per run).
+30k deep: tol15/rk0 35.7/73.4/13.1/0.094 vs base 35.3/73.0/13.5/0.091 (free win);
+rk0.3: exact 36.3/tau 0.123 BUT neg 15.8/t@50 71.9 (ordering bought with
+rejection); rk1.0 destructive (t@50 69.2, neg 19.3).
+172k mixed: rk0.3 exact 41.1/t@50 77.5/tau 0.176 vs rk0 39.1/77.0/0.141 —
+trade dissolved with volume (same curve as hard negs).
+ext7 (rk0.3 +7ep): chains 42.3/78.1/10.7/0.191 but WAC 29/31 (was 34/38 at 3ep;
+v1-ship 38/44) — quiet-epoch overfit, NOT shipped. tol15 alone costs WAC (27).
+Ship = 3ep rk0.3 (above). Lesson: S1 accuracy is multi-objective (chains
+tolerance × tactics coverage); single-distribution optimization pays elsewhere.
+
 ## Puzzle finetune: memorization, not learning (retracted 58.7%)
 - Training on all 300 WAC + testing same 300 scored 58.7% top1 / 97.3%@16 —
   CONTAMINATED (train-on-test), retracted as evidence.

@@ -80,22 +80,24 @@ def hard_pseudo_bottom(fen, exclude, n=6):
 
 
 def load_temp(path, depths, dmap, temp=200.0, hard_negs=False, min_moves=2, vw=1.0,
-               tol_cp=0.0):
+               tol_cp=0.0, defer_hard=False):
     """load_all clone with tunable PI softmax temp (shared file hardcodes 200).
 
     tol_cp: ordinal-noise threshold — positives within tol_cp of the best get
     the BEST's mass (tie), so CE stops spending capacity on teacher coin-flips
     (SF #1 vs #2 is often <=15cp). 0.0 = legacy exact-PI behavior.
-    Row tuple carries the raw cp triple (r[6], NaN-padded) for RankNet.
+    Row tuple carries the raw cp 5-tuple (r[6], NaN-padded) for RankNet.
+    defer_hard: skip hard-neg chess (r[5]=[]); synthesis moves to the parallel
+    encode workers (2M scale: serial board-per-row load is hours).
     """
     rows = []
     for p in path.split(","):
-        for line in open(p.strip()):
+        for i, line in enumerate(open(p.strip())):
             r = json.loads(line)
             if not (r["depth"] >= 20):
                 continue
             bd = bucket_depth(r["depth"], depths)
-            ms = r["moves"][:3]
+            ms = r["moves"][:5]
             if len(ms) < min_moves:
                 continue
             cps = [m["stm_cp"] for m in ms]
@@ -105,12 +107,16 @@ def load_temp(path, depths, dmap, temp=200.0, hard_negs=False, min_moves=2, vw=1
             pi = " ".join(f"{m['move']}:{max(1, int(w[i] / s * 1000))}" for i, m in enumerate(ms))
             top1 = ms[0]
             enc = f"{r['fen']}|{top1['move']}|{top1['stm_cp']}|0.5|game|PI={pi}"
-            if hard_negs:
+            if defer_hard:
+                bottom = []
+            elif hard_negs:
                 bottom = hard_pseudo_bottom(r["fen"], {m["move"] for m in ms})
             else:
-                bottom = [m["move"] for m in r["moves"][3:5]]
-            cps3 = [float(c) for c in cps] + [float("nan")] * (3 - len(cps))
-            rows.append((enc, depth_to_idx(bd, depths, dmap), r["depth"], r["fen"], vw, bottom, cps3))
+                bottom = [m["move"] for m in r["moves"][5:7]]
+            cps5 = [float(c) for c in cps] + [float("nan")] * (5 - len(cps))
+            rows.append((enc, depth_to_idx(bd, depths, dmap), r["depth"], r["fen"], vw, bottom, cps5))
+            if len(rows) % 500000 == 0:
+                print(f"load_temp: {len(rows)} rows ({p.strip().split('/')[-1]})", flush=True)
     return rows
 
 
@@ -168,7 +174,7 @@ def encode_hard(enc_rows, neg_n=2, hard_n=None):
     CP = np.empty(n, np.float32)
     PIF = np.full((n, 32), 255, np.uint8); PIT = np.full((n, 32), 255, np.uint8)
     PIP = np.full((n, 32), 255, np.uint8); PIW = np.zeros((n, 32), np.float32)
-    CPC = np.full((n, 3), np.nan, np.float32)  # raw teacher cp triple (NaN-pad)
+    CPC = np.full((n, 5), np.nan, np.float32)  # raw teacher cp 5-tuple (NaN-pad)
     DD = np.empty(n, np.int64); DRAW = np.empty(n, np.int64)
     MAT = np.empty(n, np.float32); VW = np.empty(n, np.float32)
     kept = 0
@@ -217,7 +223,7 @@ def encode_hard(enc_rows, neg_n=2, hard_n=None):
         PIF[kept] = np.asarray(pif, np.uint8); PIT[kept] = np.asarray(pit, np.uint8)
         PIP[kept] = np.asarray(pip, np.uint8); PIW[kept] = np.asarray(piw, np.float32)
         DD[kept] = r[1]; DRAW[kept] = r[2]
-        CPC[kept] = np.asarray(r[6] if len(r) > 6 else [float("nan")] * 3, np.float32)
+        CPC[kept] = np.asarray(list(r[6][:5]) + [float("nan")] * 5, np.float32)[:5]
         kept += 1
     print(f"encode_hard {kept}/{n}", flush=True)
     return {"X": torch.from_numpy(X[:kept]), "F": torch.from_numpy(F[:kept]),
@@ -256,8 +262,9 @@ def run_epoch_rank(m, T, opt, batch, dev, rank_w, tol_gap):
         l = candidate_logits(f, t, p, None, B["PIF"], B["PIT"], B["PIP"])
         rank = torch.zeros((), device=dev)
         npairs = 0
-        for a in range(3):
-            for b in range(a + 1, 3):
+        npos = cpc.shape[1]
+        for a in range(npos):
+            for b in range(a + 1, npos):
                 va, vb = cpc[:, a], cpc[:, b]
                 ok = ~(torch.isnan(va) | torch.isnan(vb)) & ((va - vb) > tol_gap)
                 if ok.any():
@@ -281,6 +288,158 @@ def assert_pos_slots(T, n=512):
         want[:np_[i]] = True
         assert torch.equal(mass[i], want), f"row {i}: mass slots != 0..{np_[i]}"
     print(f"pos-slot alignment ok ({len(piw)} rows)", flush=True)
+
+
+def _encode_job(job):
+    """Pool worker: synthesize deferred hard negs (needs fen+PI only), encode,
+    save shard. Returns (path, n_kept). All imports lazy (spawn-safe)."""
+    import torch as _t  # noqa
+    import os as _o  # noqa
+    import sys as _s
+    _s.path.insert(0, HERE)
+    _s.path.insert(0, os.path.join(HERE, "..", "..", "training"))
+    _s.path.insert(0, os.path.join(HERE, "..", "sf-chain-distill"))
+    from s1_probe import hard_pseudo_bottom, encode_hard
+    chunk, neg_n, hard_n, synth, path = job
+    if synth:
+        filled = []
+        for r in chunk:
+            pi = r[0].split("PI=")[1].split()
+            excl = {t.split(":")[0] for t in pi}
+            filled.append((r[0], r[1], r[2], r[3], r[4],
+                           hard_pseudo_bottom(r[3], excl), r[6]))
+        chunk = filled
+    T = encode_hard(chunk, neg_n=neg_n, hard_n=hard_n)
+    # npz-compressed: X is sparse uint8 (382MB torch-zip -> ~5MB npz, 76x);
+    # the 2M corpus streams ~225MB from disk instead of 17GB.
+    import numpy as _np
+    arrs = {k: (v.numpy() if isinstance(v, _t.Tensor) else v) for k, v in T.items()}
+    # NOTE: np.savez* appends ".npz" unless the name already ends with it —
+    # the temp name must keep the suffix (".tmp.npz"), else the rename misses.
+    tmp = path[:-4] + ".tmp.npz" if path.endswith(".npz") else path + ".tmp"
+    _np.savez_compressed(tmp, **arrs)  # atomic, see below
+    _o.replace(tmp, path)
+    return path, len(T["X"])
+
+
+def load_shard(path):
+    """Load a shard (.npz or legacy .pt) -> tensor dict on CPU."""
+    import torch as _t
+    import numpy as _np
+    if path.endswith(".npz"):
+        z = _np.load(path, allow_pickle=False)
+        T = {}
+        for k in z.files:
+            v = z[k]
+            T[k] = _t.from_numpy(v) if isinstance(v, _np.ndarray) else v
+        return T
+    return _t.load(path, map_location="cpu", weights_only=False)
+
+
+def par_encode_shards(enc_rows, prefix, neg_n=2, hard_n=None, synth=False,
+                       workers=16, shard_rows=200000, reuse=False, have=()):
+    """Encode rows to per-shard .pt files (2M scale: merged dict is ~17GB,
+    streams from disk instead). Returns [paths] in row order.
+    reuse: skip indices whose .pt already exists (crash/OOM resume — row
+    order is deterministic, so missing indices map to exact row ranges).
+    have: index strings (e.g. {"007"}) already encoded elsewhere (spillover
+    dir) — skipped here, appended by the caller via --corpus-extra."""
+    import multiprocessing as mp
+    paths, jobs = [], []
+    for i in range(0, len(enc_rows), shard_rows):
+        idx = f"{i // shard_rows:03d}"
+        if idx in have:
+            continue  # encoded in spillover dir; caller appends via --corpus-extra
+        p = f"{prefix}-{idx}.npz"
+        paths.append(p)
+        # size guard: a dead worker's partial save must re-encode, not "reuse"
+        # (valid shards are ~5MB; partials are KBs)
+        if reuse and os.path.exists(p) and os.path.getsize(p) > 1000000:
+            continue
+        jobs.append((enc_rows[i:i + shard_rows], neg_n, hard_n, synth, p))
+    if jobs:
+        print(f"encode_shards: {len(jobs)}/{len(paths)} missing, {workers} workers",
+              flush=True)
+        with mp.Pool(workers) as pool:
+            pool.map(_encode_job, jobs)
+    else:
+        print(f"encode_shards: all {len(paths)} present, reuse", flush=True)
+    return paths
+
+
+def par_encode_merge(enc_rows, neg_n=2, hard_n=None, synth=False, workers=16):
+    """Parallel encode merged to ONE dict (val scale only: ~250k rows)."""
+    import multiprocessing as mp
+    import torch
+    ch = max(1, len(enc_rows) // workers)
+    jobs = [(enc_rows[i:i + ch], neg_n, hard_n, synth,
+             f"/tmp/opencode/enc-tmp-{os.getpid()}-{i}.npz")
+            for i in range(0, len(enc_rows), ch)]
+    with mp.Pool(workers) as pool:
+        paths = [p for p, _ in pool.map(_encode_job, jobs)]
+    Ts = [load_shard(p) for p in paths]
+    for p in paths:
+        os.remove(p)
+    out = {}
+    for k in Ts[0]:
+        v = Ts[0][k]
+        if isinstance(v, torch.Tensor):
+            out[k] = torch.cat([t[k] for t in Ts])
+        else:
+            import numpy as _np
+            out[k] = _np.concatenate([t[k] for t in Ts])
+    return out
+
+
+def train_run_shards(shard_paths, V, depths, args, dev, tag, extra_V=None,
+                     rank_w=0.0, tol_gap=15.0):
+    """Corpus-scale train_run: streams per-shard .pt (2M rows never in RAM).
+    Same model/opt/eval as train_run; per epoch shuffles shard order."""
+    import torch
+    uc = bool(args.use_cand or args.neg_mode != "none")
+    torch.manual_seed(7)
+    if args.tier == "micro":
+        from model_micro import Micro
+        m = Micro().to(dev)
+    else:
+        m = Nano().to(dev)
+    if args.init_from:
+        sd = torch.load(args.init_from, map_location=dev, weights_only=True)
+        m.load_state_dict(sd, strict=True)
+        print(f"init-from {args.init_from}", flush=True)
+    opt = torch.optim.AdamW(m.parameters(), lr=args.lr, weight_decay=1e-4)
+    use_rank = rank_w > 0
+    if use_rank:
+        T0 = load_shard(shard_paths[0])
+        assert "CPC" in T0, "RankNet needs encode_hard CPC"
+        assert_pos_slots(T0, n=min(512, len(T0["X"])))
+        del T0
+    order = list(range(len(shard_paths)))
+    for ep in range(args.epochs):
+        random.Random(7 + ep).shuffle(order)
+        tot, n = 0.0, 0
+        for si in order:
+            T = load_shard(shard_paths[si])
+            if use_rank:
+                loss = run_epoch_rank(m, T, opt, args.batch, dev, rank_w, tol_gap)
+            else:
+                loss = run_epoch(m, T, opt, args.batch, aware=False, use_cand=uc, dev=dev)
+            tot += loss * len(T["X"])
+            n += len(T["X"])
+            del T
+        ag = per_depth_agree(m, V, False, depths, use_cand=uc)
+        print(f"{tag} ep{ep+1}/{args.epochs}: loss={tot/max(1,n):.4f} || va {fmt(ag)}", flush=True)
+    ag = per_depth_agree(m, V, False, depths, use_cand=uc)
+    ece, mass = calibration(m, V, dev)
+    print(f"{tag} FINAL: {fmt(ag)} | ECE={ece:.4f} mass-on-best={mass:.3f}", flush=True)
+    if extra_V:
+        for label, VV in extra_V:
+            ag2 = per_depth_agree(m, VV, False, depths, use_cand=uc)
+            ece2, mass2 = calibration(m, VV, dev)
+            print(f"{tag} [{label}]: {fmt(ag2)} | ECE={ece2:.4f} mass={mass2:.3f}", flush=True)
+    torch.save(m.state_dict(), os.path.join(HERE, "out", f"{tag}.pt"))
+    print(f"saved out/{tag}.pt", flush=True)
+    return ag, ece, mass
 
 
 def train_run(tr_rows, V, depths, args, dev, tag, extra_V=None, rank_w=0.0, tol_gap=15.0):
@@ -330,6 +489,9 @@ def main():
     ap.add_argument("--chains", default="../sf-chain-distill/out/lich1m.jsonl")
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--max-rows", type=int, default=30000)
+    ap.add_argument("--max-val-rows", type=int, default=60000,
+                    help="cap val rows (FEN-disjoint subsample; 60k is ample for "
+                         "per-depth stats and keeps the merged val dict ~420MB)")
     ap.add_argument("--temp", type=float, default=200.0)
     ap.add_argument("--min-raw-deep", type=int, default=50)
     ap.add_argument("--neg-mode", default="none", choices=["none", "random", "bottom", "hard"],
@@ -366,6 +528,16 @@ def main():
     ap.add_argument("--puzzle-reps", type=int, default=4,
                     help="repeat factor for puzzle rows")
     ap.add_argument("--encode-workers", type=int, default=8)
+    ap.add_argument("--corpus", default="",
+                    help="shard prefix for corpus-scale encode (streams 2M rows from "
+                         "disk; e.g. out/corp2m). Empty = legacy in-RAM path.")
+    ap.add_argument("--reuse-tensors", action="store_true",
+                    help="skip encode when shard .pt files already exist")
+    ap.add_argument("--corpus-extra", default="",
+                    help="extra shard globs (spillover dir, e.g. /tmp/...) appended "
+                         "to the shard list for streaming train")
+    ap.add_argument("--shard-rows", type=int, default=200000)
+    ap.add_argument("--par-workers", type=int, default=16)
     a = ap.parse_args()
 
     depths = list(LICH_DEPTHS)
@@ -373,7 +545,9 @@ def main():
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     temps = [float(x) for x in a.temps.split(",")]
     filters = [x.strip() for x in a.filters.split(",")]
-    chain_path = os.path.join(HERE, a.chains) if not os.path.isabs(a.chains) else a.chains
+    chain_paths = [os.path.join(HERE, p) if not os.path.isabs(p) else p
+                   for p in a.chains.split(",")]
+    chain_paths = ",".join(chain_paths)
     print(f"dev={dev} temps={temps} filters={filters} epochs={a.epochs} "
           f"max_rows={a.max_rows} neg={a.neg_mode}x{a.neg_n} use_cand={a.use_cand} "
           f"hard_negs={a.hard_negs} val_neg={a.val_neg_mode or a.neg_mode}", flush=True)
@@ -385,16 +559,19 @@ def main():
     for temp in temps:
         # Same chains + same seed => identical FEN partition every temp,
         # so val sets stay comparable across the sweep.
-        rows = load_temp(chain_path, depths, dmap, temp=temp, hard_negs=a.hard_negs,
-                          tol_cp=a.tol_cp)
+        rows = load_temp(chain_paths, depths, dmap, temp=temp, hard_negs=a.hard_negs,
+                          tol_cp=a.tol_cp, defer_hard=bool(a.corpus))
         tr_all, va_rows = fen_split(rows, 0.1, a.seed)
         del rows
         val_neg = a.val_neg_mode or a.neg_mode
-        if val_neg == "hard":
-            V = encode_hard(va_rows, neg_n=a.neg_n)
-        else:
-            V = to_tensors(va_rows, neg_mode=val_neg, neg_n=a.neg_n, threat_on=False,
-                           workers=a.encode_workers)
+        synth = bool(a.corpus)  # deferred hard negs synthesized in workers
+        V = None
+        if not a.corpus:
+            if val_neg == "hard":
+                V = encode_hard(va_rows, neg_n=a.neg_n)
+            else:
+                V = to_tensors(va_rows, neg_mode=val_neg, neg_n=a.neg_n, threat_on=False,
+                               workers=a.encode_workers)
         extra = []
         if a.hard_negs and val_neg != "hard":
             # Hard-distractor val (all-hard) + mixed val (mirrors 1+1 train mix).
@@ -404,8 +581,16 @@ def main():
             if hn != a.neg_n:
                 extra.append(("val-mix", encode_hard(va_rows, neg_n=a.neg_n, hard_n=hn)))
         val_fens = {r[3] for r in va_rows}
-        del va_rows
-        print(f"temp={temp}: train {len(tr_all)} / val {len(V['X'])} (FEN-disjoint, shared)", flush=True)
+        # Corpus mode: val encodes AFTER train shards (OOM order: rows list +
+        # workers must never coexist with the merged val dict). Cap val rows.
+        if not a.corpus:
+            del va_rows
+        else:
+            if a.max_val_rows and len(va_rows) > a.max_val_rows:
+                va_rows = random.Random(a.seed).sample(va_rows, a.max_val_rows)
+        n_val = 0 if a.corpus else len(V["X"])
+        print(f"temp={temp}: train {len(tr_all)} / val {n_val or len(va_rows)} "
+              f"(FEN-disjoint, shared)", flush=True)
 
         rng = random.Random(a.seed)
         subsets = {}
@@ -430,6 +615,7 @@ def main():
         print(" | ".join(f"{k}: {len(v)} rows" for k, v in subsets.items()), flush=True)
 
         results = {}
+        corp_jobs = []  # corpus mode: (name, base, shards) — rank loop after val
         for name, sub in subsets.items():
             tier_pfx = "s1m" if a.tier == "micro" else "s1"
             base = f"{tier_pfx}-{name}-t{int(temp)}-neg{a.neg_n if a.neg_mode != 'none' else 0}"
@@ -440,13 +626,52 @@ def main():
                 base += f"-tol{int(a.tol_cp)}"
             if a.tag_extra:
                 base += f"-{a.tag_extra}"
+            if a.corpus:
+                cpre = os.path.join(HERE, f"{a.corpus}-{name}-{base}")
+                hn = a.neg_n if a.hard_n is None else min(a.hard_n, a.neg_n)
+                have = set()
+                if a.corpus_extra and a.reuse_tensors:
+                    import glob as _glob3
+                    for pat in a.corpus_extra.split(","):
+                        for q in _glob3.glob(pat.strip()):
+                            have.add(os.path.basename(q).split("-")[-1].split(".")[0])
+                shards = par_encode_shards(sub, cpre, neg_n=a.neg_n,
+                                           hard_n=hn, synth=synth,
+                                           workers=a.par_workers,
+                                           shard_rows=a.shard_rows,
+                                           reuse=a.reuse_tensors, have=have)
+                if a.corpus_extra:
+                    import glob as _glob2
+                    for pat in a.corpus_extra.split(","):
+                        shards += sorted(_glob2.glob(pat.strip()))
+                corp_jobs.append((name, base, shards))
+                del sub
+                continue
             for rw in [float(x) for x in a.rank_ws.split(",")]:
                 tag = base + (f"-rk{rw}" if rw else "")
                 ag, ece, mass = train_run(sub, V, depths, a, dev, tag=tag,
                                           extra_V=extra, rank_w=rw, tol_gap=a.tol_cp or 15.0)
                 results[name + (f"/rk{rw}" if rw else "")] = (ag, ece, mass)
             del sub
-        del tr_all, V, extra
+        del tr_all
+        if a.corpus:
+            # OOM order: rows list freed above; val merges only now (capped).
+            import gc as _gc
+            _gc.collect()
+            V = par_encode_merge(va_rows, neg_n=a.neg_n, synth=synth,
+                                 workers=a.par_workers)
+            del va_rows
+            _gc.collect()
+            print(f"val merged: {len(V['X'])} rows", flush=True)
+            for name, base, shards in corp_jobs:
+                for rw in [float(x) for x in a.rank_ws.split(",")]:
+                    tag = base + (f"-rk{rw}" if rw else "")
+                    ag, ece, mass = train_run_shards(shards, V, depths, a, dev,
+                                                     tag=tag, extra_V=extra,
+                                                     rank_w=rw,
+                                                     tol_gap=a.tol_cp or 15.0)
+                    results[name + (f"/rk{rw}" if rw else "")] = (ag, ece, mass)
+        del V, extra
         import gc as _gc
         _gc.collect()
 

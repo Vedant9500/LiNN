@@ -152,6 +152,19 @@ v1-ship 38/44) — quiet-epoch overfit, NOT shipped. tol15 alone costs WAC (27).
 Ship = 3ep rk0.3 (above). Lesson: S1 accuracy is multi-objective (chains
 tolerance × tactics coverage); single-distribution optimization pays elsewhere.
 
+## 2.3M-row MultiPV5 (2026-10-11, lichB-mpv5 + --corpus pipeline)
+- HF shard-0001 (2.2GB, bulk 3.3MB/s; datasets-streaming is latency-bound and
+  flaky — retries burned 40 min). make_1m.py: local pyarrow + imported
+  convert(), min-PVs 5, lich1m-FEN dedup (overlap EXACTLY 0 — shards are
+  position-disjoint), 2.30M kept of 42.5M rows.
+- 5-PV training extension (load_temp ms[:5], CPC (n,5), RankNet 10 pairs) —
+  verified on synthetic + legacy rows before the corpus landed.
+- Fixed-node rejected with data: knodes uniform-ish spread, no band.
+- OOM (16×1.4GB workers) + disk-full (torch-zip 17GB) saga -> npz shards
+  (76x), val cap, order-swap, resume. Full notes in S1_DESIGN ship v3.
+- Third val-regime lesson: probe-val said WORSE (d60 38.0), fixed judge said
+  +3.3 exact. The anchor held; the mirage didn't.
+
 ## Puzzle finetune: memorization, not learning (retracted 58.7%)
 - Training on all 300 WAC + testing same 300 scored 58.7% top1 / 97.3%@16 —
   CONTAMINATED (train-on-test), retracted as evidence.

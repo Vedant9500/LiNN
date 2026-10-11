@@ -39,6 +39,26 @@ File: `out/s1-mixed-t200-neg2-h1r1-tol15-tol15full-rk0.3.pt` (3ep).
 - `nets/ship-s1.bin` = v2 file; Rust parity 300/300 semantic (one row differs
   only in castle UCI encoding e1a1/e1c1 — same move).
 
+## Ship v3 (2026-10-11): 2.3M-row MultiPV5 corpus (mpv5-2m)
+Corpus: lich1m (191k, 3-PV) + lichB-mpv5 (2.30M novel rows, 5-PV groups from
+HF shard-0001, lich1m-FEN-deduped, depth>=20, knodes unfiltered: spread 7..178M
+median 26k — no dominant band, fixed-node banding rejected). Recipe unchanged
+(t200 + h1r1 + tol15 + rk0.3, 3ep). File: `out/...-tol15-mpv5-2m-rk0.3.pt`.
+- Chains (n=18258, hard, FIXED judge): 44.4/70.7/75.5/80.4/neg 10.3/tau 0.226
+  vs v2 41.1/77.5/0.176 — exact +3.3 (sig), t@50 +2.9. Quantity wins despite
+  lower per-row quality (median 26k nodes vs lich1m's ~4M).
+- WAC: S1 64/300 (21.3%, was 34!) / audit 60; coverage @8/@16 58.7/70.7
+  (was 37.3/53.7). Tactical breadth transferred; audit WAC-neutral (-4, noise).
+- Probe-val numbers (d60 38.0, ECE 0.09) are REGIME ARTIFACTS (7-way val,
+  harder mix) — the fixed judge is the only cross-scale comparator. Lesson:
+  never conclude across val regimes (third instance: candidate-rank, PIW-tol).
+- Infra: sharded parallel encode (`--corpus`, streams 45×~5MB npz shards;
+  torch-zip was 76x bigger uncompressed — storage format was the binding
+  constraint, not RAM/GPU); 60k val cap; OOM order (rows freed before val
+  merge); crash resume (per-index skip, atomic saves, size guard caught 10
+  silent corrupt shards). `out/corp2m-*.npz` (45 shards, 2.24M rows) kept.
+- `nets/ship-s1.bin` = v3 file; Rust parity 300/300 semantic; fwd 0.91ms.
+
 ## Out of scope (S2/memory)
 - Reject rule, rescore quota, quiescence, explicit chunk store — separate docs.
 

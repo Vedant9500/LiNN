@@ -5,6 +5,7 @@
 //! mapping arrives with the first weights (Phase 1); until then every op is
 //! over `Vec<Move>` legal lists, so an illegal move is unrepresentable.
 
+pub mod audit;
 pub mod board;
 pub mod net;
 pub mod openings;

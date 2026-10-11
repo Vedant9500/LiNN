@@ -454,6 +454,14 @@ fn piece_plane(p: Piece) -> usize {
 /// and reps (102-103) are zero in v1 (isolated positions, same bootstrap as
 /// Lc0-T60 supervised).
 pub fn encode_planes(board: &Board) -> Vec<f32> {
+    encode_planes_threat(board, true)
+}
+
+/// Board -> 104 planes with optional threat/capture lookahead (planes 12-17).
+/// Pass `false` for nets trained on zeroed history slots (all S1 probe nets:
+/// `training/dataset.encode_line` leaves 12-95 at zero) — train/infer parity
+/// requires the same zeros at inference. Threat-trained nets pass `true`.
+pub fn encode_planes_threat(board: &Board, threats: bool) -> Vec<f32> {
     let mut p = vec![0.0f32; PLANES * SQ];
     let stm = board.side_to_move();
     let flip = stm == Color::Black;
@@ -492,7 +500,9 @@ pub fn encode_planes(board: &Board) -> Vec<f32> {
     // Must run for every position threat-trained nets score — they learned
     // non-zero weights on these planes (unlike v1 factorized nets, where the
     // weights are random but the inputs were always zero).
-    fill_threat_planes(board, stm, flip, &mut p);
+    if threats {
+        fill_threat_planes(board, stm, flip, &mut p);
+    }
     p
 }
 
@@ -656,11 +666,25 @@ pub fn legal_logits(
     board: &Board,
     legal: &[Move],
 ) -> Vec<f32> {
+    legal_logits_scaled(out, black_stm, board, legal, 1.0)
+}
+
+/// Gather with an explicit promo-head scale. The S1 candidate spec trains the
+/// promo term at 0.2x (`train_depth.candidate_logits`); inference callers
+/// that need probe-parity (audit gate) pass 0.2 here. The pre-existing 1.0x
+/// path above is untouched (search.rs behavior identical).
+pub fn legal_logits_scaled(
+    out: &NanoOutput,
+    black_stm: bool,
+    board: &Board,
+    legal: &[Move],
+    promo_scale: f32,
+) -> Vec<f32> {
     legal
         .iter()
         .map(|m| {
             let (f, t, pr) = move_slots(black_stm, board, m);
-            out.from[f] + out.to[t] + out.promo[pr]
+            out.from[f] + out.to[t] + promo_scale * out.promo[pr]
         })
         .collect()
 }

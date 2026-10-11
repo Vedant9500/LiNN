@@ -60,6 +60,24 @@ unconditional, shared `audit_pick()` in s2_audit.py, both gates same code):
 SHIP RULE: S1 ranks top-8, veto chain on forced evidence (mate-in-1 allowed,
 decisive material loss), checks exempt from material veto, all-vetoed falls
 back to #1. Added cost over S1: one python-chess scan, zero net forwards.
+
+## Rust port (src/audit.rs + tactics --s1/--audit/--guard): BIT-EXACT, SHIPPED
+- `audit_pick()` + `material_stm()` in new `src/audit.rs` (6 unit tests:
+  startpos-quiet, delivered-mate accept, fool's-mate veto, Qxh7 guard split).
+- `tactics --s1` / `--audit=300 --guard`: S1 rank via `encode_planes_threat
+  (false)` + 0.2x promo gather (frame-coords tiebreak, top-8 window).
+- PORT BUG FOUND+FIXED: Rust filled live threat planes 12-17, Python
+  `encode_line` trains/infers zeros — S1 scored 27 vs 38 until
+  `encode_planes_threat(board, false)`. Train/infer parity is load-bearing.
+- Parity: 300/300 identical S1 picks AND 300/300 identical audit picks vs
+  `wac0.py` (`--dump-picks` both sides). WAC: S1 38, audit+guard 44.
+- Latency (release, 16-core laptop): fwd median 6.0-6.7ms (p95 ~8),
+  audit median 19us (p95 90us). S1+audit = 6.7ms < 10ms budget, but torch CPU
+  does the same forward in 0.8ms — the pure-Rust direct conv is ~8x off the
+  pace (scalar arithmetic, target-cpu=native: no gain). Fits today, no headroom
+  for search on top; blocked-GEMM forward is the known next optimization.
+- `nets/ship-s1.bin` (gitignored, local): `python3 training/export_nano.py
+  experiments/s1s2/out/s1-mixed-t200-neg2-h1r1-ext7.pt nets/ship-s1.bin`.
 s1: 31.1/50.3t50. m25: 26.7/44.3 ovr 10.7%. m50: 27.7/46.0 ovr 8.0%.
 m100: 29.0/47.5 ovr 5.7%. m200: 30.4/49.4 ovr 2.3%. Graceful degradation to
 S1 confirmed (downside bounded as designed), miss rate improves (45.5->40.8),

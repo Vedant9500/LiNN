@@ -9,7 +9,26 @@
 //! Usage: `tactics <net.bin> <suite.epd> [--sims=50] [--server=..]`
 //!   `[--top-k=16] [--n-min=20] [--c-puct=1.5] [--max=0] [--misses-out=path]`
 
-use linn::{net, search};
+use linn::{audit, net, search};
+
+/// Frame-coords UCI string (rank-flipped when black is stm), matching the
+/// Python gate's sort keys (`wac0.py` ranks mirrored UCI strings).
+fn frame_uci(m: &cozy_chess::Move, black_stm: bool) -> String {
+    let s = m.to_string();
+    if !black_stm {
+        return s;
+    }
+    s.bytes()
+        .map(|c| {
+            if (b'1'..=b'8').contains(&c) {
+                b'1' + b'8' - c
+            } else {
+                c
+            }
+        })
+        .map(char::from)
+        .collect()
+}
 
 /// Parsed EPD row: FEN, expected UCI moves, avoid-mode, id tag.
 #[derive(Debug, PartialEq)]
@@ -84,6 +103,10 @@ fn main() {
     let mut qweight = 0.5f32;
     let mut local = false;
     let mut value_head = search::ValueHead::Wdl;
+    let mut s1_only = false;
+    let mut audit_thr = 0i32;
+    let mut guard = false;
+    let mut dump_picks: Option<String> = None;
     for a in &args[3..] {
         if let Some(v) = a.strip_prefix("--sims=") {
             sims = v.parse().expect("bad sims");
@@ -105,6 +128,14 @@ fn main() {
             qweight = v.parse().expect("bad qweight");
         } else if a == "--local" {
             local = true;
+        } else if a == "--s1" {
+            s1_only = true; // searchless S1 argmax gate (no search, no audit)
+        } else if let Some(v) = a.strip_prefix("--audit=") {
+            audit_thr = v.parse().expect("bad audit"); // veto threshold cp (300=ship)
+        } else if a == "--guard" {
+            guard = true; // skip material veto when candidate gives check
+        } else if let Some(v) = a.strip_prefix("--dump-picks=") {
+            dump_picks = Some(v.to_string());
         } else if let Some(v) = a.strip_prefix("--value-head=") {
             value_head = match v {
                 "cptanh" => search::ValueHead::CpTanh,
@@ -117,6 +148,87 @@ fn main() {
     let rows: Vec<Row> = text.lines().filter_map(parse_epd).collect();
     let rows = if max > 0 { &rows[..rows.len().min(max)] } else { &rows[..] };
     let nn = net::Nano::load(&netp).expect("load net");
+    if s1_only || audit_thr > 0 {
+        // S1 searchless gate (+ optional forced-evidence audit): one net
+        // forward per row, zero search. Parity target: `wac0.py` (0.2x promo
+        // gather, frame-coords tiebreak, top-8 audit window).
+        use std::time::Instant;
+        let (mut s1_ok, mut au_ok, mut ovr) = (0usize, 0usize, 0usize);
+        let mut fwd_ms: Vec<f64> = Vec::new();
+        let mut au_us: Vec<f64> = Vec::new();
+        let mut dump = dump_picks.map(|p| std::fs::File::create(p).expect("dump"));
+        for row in rows {
+            let board: cozy_chess::Board = row.fen.parse().expect("bad fen");
+            let mut legal = Vec::new();
+            board.generate_moves(|pm| {
+                legal.extend(pm);
+                false
+            });
+            let want: Vec<cozy_chess::Move> =
+                row.want.iter().filter_map(|t| resolve(&board, t)).collect();
+            if legal.is_empty() {
+                continue; // stalemate/mate position: no pick (counts as miss)
+            }
+            let black_stm = board.side_to_move() == cozy_chess::Color::Black;
+            // Ship S1 trained on zeroed threat slots (dataset.encode_line) —
+            // parity demands zeros here too, not live threat planes.
+            let x = net::encode_planes_threat(&board, false);
+            let t = Instant::now();
+            let out = nn.forward(&x);
+            fwd_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            let logits = net::legal_logits_scaled(&out, black_stm, &board, &legal, 0.2);
+            let mut idx: Vec<usize> = (0..legal.len()).collect();
+            idx.sort_by(|&a, &b| {
+                logits[b]
+                    .partial_cmp(&logits[a])
+                    .unwrap()
+                    .then(frame_uci(&legal[b], black_stm).cmp(&frame_uci(&legal[a], black_stm)))
+            });
+            let s1pick = legal[idx[0]];
+            let aupick = if audit_thr > 0 {
+                let cands: Vec<cozy_chess::Move> =
+                    idx.iter().take(8).map(|&i| legal[i]).collect();
+                let t = Instant::now();
+                let (p, _) = audit::audit_pick(&board, &cands, audit_thr, guard);
+                au_us.push(t.elapsed().as_secs_f64() * 1e6);
+                p
+            } else {
+                s1pick
+            };
+            if want.contains(&s1pick) {
+                s1_ok += 1;
+            }
+            if audit_thr > 0 {
+                if aupick != s1pick {
+                    ovr += 1;
+                }
+                if want.contains(&aupick) {
+                    au_ok += 1;
+                }
+            }
+            if let Some(f) = dump.as_mut() {
+                use std::io::Write;
+                writeln!(f, "{}\t{}\t{}", row.fen, s1pick,
+                    if audit_thr > 0 { aupick.to_string() } else { "-".to_string() })
+                    .expect("dump write");
+            }
+        }
+        let n = rows.len();
+        fwd_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let med = |v: &[f64]| v[v.len() / 2];
+        println!("s1 {epdp}: top1={s1_ok}/{n} ({}%)", 100 * s1_ok / n.max(1));
+        if audit_thr > 0 {
+            println!("audit@{audit_thr}{}: top1={au_ok}/{n} ({}%) override={ovr}/{n} ({}%)",
+                if guard { "+guard" } else { "" },
+                100 * au_ok / n.max(1), 100 * ovr / n.max(1));
+            au_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("audit latency: median={:.1}us p95={:.1}us ({} audits)",
+                med(&au_us), au_us[(au_us.len() * 95 / 100).min(au_us.len() - 1)], au_us.len());
+        }
+        println!("fwd latency: median={:.2}ms p95={:.2}ms ({} fwd, cpu)",
+            med(&fwd_ms), fwd_ms[(fwd_ms.len() * 95 / 100).min(fwd_ms.len() - 1)], fwd_ms.len());
+        return;
+    }
     // --local serves the FiLM deepest head + cond gather on this net
     // (required for distill nets: the GPU server loads plain archs only).
     // Remote keeps the factorized protocol.

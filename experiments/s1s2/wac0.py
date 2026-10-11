@@ -53,6 +53,8 @@ def main():
     ap.add_argument("--model", default="out/s1-mixed-t200-neg2-h1r1-ext7.pt")
     ap.add_argument("--epd", default="/mnt/data/lily/tactics/wac.epd")
     ap.add_argument("--misses-out", default="out/wac0-miss.txt")
+    ap.add_argument("--dump-picks", default=None,
+                    help="tsv dump: fen, s1 pick, audit pick (orig coords) per row")
     ap.add_argument("--audit", type=float, default=0.0,
                     help="forced-evidence veto threshold (cp); 0=off, 300=ship")
     ap.add_argument("--guard", action="store_true",
@@ -65,6 +67,7 @@ def main():
     m.eval()
     rows = parse_epd(a.epd)
     print(f"{len(rows)} positions, model {a.model}", flush=True)
+    dump_lines = []
 
     t1 = top3 = 0
     at1 = aovr = 0  # audit top1 / audit overrides of S1 #1
@@ -116,6 +119,11 @@ def main():
                 aovr += 1
             if pick in want_u:
                 at1 += 1
+        if a.dump_picks:
+            au = pick if a.audit > 0 else "-"
+            s1orig = mirror_uci(ranked[0]) if mirrored else ranked[0]
+            auorig = (mirror_uci(au) if mirrored else au) if a.audit > 0 else "-"
+            dump_lines.append(f"{fen}\t{s1orig}\t{auorig}")
         if ranked[0] in want_u:
             t1 += 1
         if any(u in want_u for u in ranked[:3]):
@@ -143,6 +151,10 @@ def main():
     mp = os.path.join(HERE, a.misses_out)
     open(mp, "w").write("\n".join(misses) + ("\n" if misses else ""))
     print(f"misses -> {a.misses_out} ({len(misses)})", flush=True)
+    if a.dump_picks:
+        dp = os.path.join(HERE, a.dump_picks) if not os.path.isabs(a.dump_picks) else a.dump_picks
+        open(dp, "w").write("\n".join(dump_lines) + "\n")
+        print(f"picks -> {a.dump_picks} ({len(dump_lines)})", flush=True)
 
 
 if __name__ == "__main__":

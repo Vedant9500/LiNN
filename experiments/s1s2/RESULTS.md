@@ -152,6 +152,17 @@ v1-ship 38/44) — quiet-epoch overfit, NOT shipped. tol15 alone costs WAC (27).
 Ship = 3ep rk0.3 (above). Lesson: S1 accuracy is multi-objective (chains
 tolerance × tactics coverage); single-distribution optimization pays elsewhere.
 
+## S0 volume probe: quality floor found (2026-10-12, +2M novel 300-node rows)
+Corpus 2.24M -> 4.06M (+2.02M S0, hash-spread, FEN-deduped). Fresh 3ep.
+Fixed judge ep3: 45.3/81.4/neg 8.8/tau 0.229 vs v3 44.4/80.4/10.3 — chains
+win on all four. BUT WAC: S1 61/audit 61/@16 70.3 vs v4 64/72/80.7, and audit
+adds ZERO (override 27%, net zero). 300-node volume trades tactics for
+tolerance — 4th instance of optimize-X-pay-tactics (tol15-alone, ext7, ep5).
+NOT shipped; v4 stands. Floor verdict: 300-node labels clear chains but fail
+the joint gate. Full-14M scaling rejected on evidence (trade steepens with
+noise; chains gains already diminishing: +0.9 for 2x rows vs +3.3 for 13x).
+`out/lichC-s0.jsonl` + `out/corpS0-*.npz` kept for remix ablations.
+
 ## v3 extend + best-epoch ship v4 (2026-10-12)
 - ex7 (+7ep, no per-epoch saves): diverged ep7, file deleted. Cause: ~90k
   updates const-LR; v2-ext7 survived same LR at ~7k updates.

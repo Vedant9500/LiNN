@@ -151,7 +151,7 @@ def calibration(m, V, dev, chunk=4096):
     return ece, float(mass / max(1, n))
 
 
-def encode_hard(enc_rows, neg_n=2, hard_n=None):
+def encode_hard(enc_rows, neg_n=2, hard_n=None, threat_fens=False):
     """Local hard-negative encoder (shared bottom path is dead code: pref moves
     are already in the shuffled legal list, so its `not in` guard never fires
     and bottom == random — verified by byte-identical PIF/PIT on 20 rows).
@@ -159,6 +159,8 @@ def encode_hard(enc_rows, neg_n=2, hard_n=None):
     Candidate set = SF top-3 positives + hard UCI list in r[5] (captures/
     promos/checks from load_temp hard_negs=True), random seeded fill when
     short. Same output dict as train_depth.to_tensors; deterministic.
+    threat_fens: fill planes 12-17 live via threat.threat_planes_stm (for
+    judging threat-trained nets; zeros otherwise = their training regime).
     """
     import hashlib
     import random as _random
@@ -175,6 +177,7 @@ def encode_hard(enc_rows, neg_n=2, hard_n=None):
     PIF = np.full((n, 32), 255, np.uint8); PIT = np.full((n, 32), 255, np.uint8)
     PIP = np.full((n, 32), 255, np.uint8); PIW = np.zeros((n, 32), np.float32)
     CPC = np.full((n, 5), np.nan, np.float32)  # raw teacher cp 5-tuple (NaN-pad)
+    kept_fens = []
     DD = np.empty(n, np.int64); DRAW = np.empty(n, np.int64)
     MAT = np.empty(n, np.float32); VW = np.empty(n, np.float32)
     kept = 0
@@ -224,8 +227,18 @@ def encode_hard(enc_rows, neg_n=2, hard_n=None):
         PIP[kept] = np.asarray(pip, np.uint8); PIW[kept] = np.asarray(piw, np.float32)
         DD[kept] = r[1]; DRAW[kept] = r[2]
         CPC[kept] = np.asarray(list(r[6][:5]) + [float("nan")] * 5, np.float32)[:5]
+        if threat_fens:
+            kept_fens.append(fen_s)
         kept += 1
     print(f"encode_hard {kept}/{n}", flush=True)
+    if threat_fens:
+        import sys as _s2
+        _s2.path.insert(0, os.path.join(HERE, "..", "sf-chain-distill"))
+        from threat import threat_planes_stm
+        Xk = X[:kept]
+        for i, fs in enumerate(kept_fens):
+            Xk[i, 12:18] = threat_planes_stm(fs)
+        print(f"threat planes filled ({len(kept_fens)} rows)", flush=True)
     return {"X": torch.from_numpy(X[:kept]), "F": torch.from_numpy(F[:kept]),
             "T": torch.from_numpy(TT[:kept]), "P": torch.from_numpy(P[:kept]),
             "PIF": torch.from_numpy(PIF[:kept]).long(),

@@ -47,7 +47,7 @@ def tau3(pred_order):
 
 
 @torch.no_grad()
-def score_model(m, V, gaps, dev, chunk=4096):
+def score_model(m, V, gaps, dev, chunk=4096, use_cond=False):
     """gaps: [n,3] cp gaps of rank1/2/3 vs best (gap[:,0]==0)."""
     m.eval()
     n = len(V["X"])
@@ -57,8 +57,13 @@ def score_model(m, V, gaps, dev, chunk=4096):
     for i in range(0, n, chunk):
         j = torch.arange(i, min(i + chunk, n))
         B = batch_to(V, j, dev)
-        f, t, p, _, _ = m(B["X"])[:5]
-        L = candidate_logits(f, t, p, None, B["PIF"], B["PIT"], B["PIP"])
+        if use_cond and hasattr(m, "forward_candidates"):
+            f, t, p, _, _, corr, _ = m.forward_candidates(
+                B["X"], B["D"], B["PIF"], B["PIT"])
+        else:
+            f, t, p, _, _ = m(B["X"])[:5]
+            corr = None
+        L = candidate_logits(f, t, p, corr, B["PIF"], B["PIT"], B["PIP"])
         piw = B["PIW"]
         pos = (piw > 0)
         pred = L.argmax(1)
@@ -104,7 +109,15 @@ def main():
     ap.add_argument("--chains", default="../sf-chain-distill/out/lich1m.jsonl")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--neg-mode", default="random", choices=["random", "hard"])
-    ap.add_argument("--tier", default="nano", choices=["nano", "micro"])
+    ap.add_argument("--tier", default="nano", choices=["nano", "micro", "condmicro"])
+    ap.add_argument("--model-path", default="",
+                    help="explicit .pt file (overrides out/{name}.pt; for cross-"
+                         "experiment models like sf-chain-distill/out/endfin.pt)")
+    ap.add_argument("--threat", action="store_true",
+                    help="encode live threat planes (models trained threat-on; "
+                         "judging them on zeros is a train/infer mismatch)")
+    ap.add_argument("--cond", action="store_true",
+                    help="score with the cond correction (forward_candidates)")
     ap.add_argument("--hard-negs", action="store_true")
     ap.add_argument("--encode-workers", type=int, default=8)
     a = ap.parse_args()
@@ -136,24 +149,33 @@ def main():
                           cps[r[3]][0] - cps[r[3]][2]] for r in va_rows], dtype=np.float32)
         if a.neg_mode == "hard":
             from s1_probe import encode_hard as _eh
-            V = _eh(va_rows, neg_n=2)
+            V = _eh(va_rows, neg_n=2, threat_fens=a.threat)
         else:
-            V = to_tensors(va_rows, neg_mode="random", neg_n=2, threat_on=False,
+            V = to_tensors(va_rows, neg_mode="random", neg_n=2, threat_on=a.threat,
                            workers=a.encode_workers)
         del va_rows
         assert len(V["X"]) == len(gaps), (len(V["X"]), len(gaps))
         names = a.models.split(",") if a.models else [f"s1-{n}-t{int(temp)}-neg2" for n in ("mixed", "deep")]
         for name in names:
-            tag = f"out/{name}.pt"
+            if a.model_path:
+                tag = a.model_path
+                label = os.path.basename(tag)
+            else:
+                tag = f"out/{name}.pt"
+                label = name
             if a.tier == "micro":
                 from model_micro import Micro as _M
                 m = _M().to(dev)
+            elif a.tier == "condmicro":
+                sys.path.insert(0, os.path.join(HERE, "..", "sf-chain-distill"))
+                from cond_micro import CondMicroFiLM as _M
+                m = _M().to(dev)
             else:
                 m = Nano().to(dev)
-            m.load_state_dict(torch.load(os.path.join(HERE, tag), map_location=dev,
-                                         weights_only=True))
-            s = score_model(m, V, gaps, dev)
-            print(name.ljust(28) +
+            mp = tag if os.path.isabs(tag) else os.path.join(HERE, tag)
+            m.load_state_dict(torch.load(mp, map_location=dev, weights_only=True))
+            s = score_model(m, V, gaps, dev, use_cond=a.cond)
+            print(label.ljust(28) +
                   f" {s['exact']:6.1f} {s['t15']:6.1f} {s['t25']:6.1f} {s['t50']:6.1f}"
                   f" {s['neg']:6.1f} {s['cploss']:7.1f} {s['tau']:6.3f}", flush=True)
         del V

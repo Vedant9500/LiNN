@@ -152,6 +152,24 @@ v1-ship 38/44) — quiet-epoch overfit, NOT shipped. tol15 alone costs WAC (27).
 Ship = 3ep rk0.3 (above). Lesson: S1 accuracy is multi-objective (chains
 tolerance × tactics coverage); single-distribution optimization pays elsewhere.
 
+## endfin cross-exam: 50/90 claim decomposed, NOT shipped (2026-10-12)
+sf-chain-distill's endfin (CondMicroFiLM 2.5M, threat+mirror+cond+cosine) reported
+d60 54.8/top3 94.4. Cross-examined on our fixed judge (eval_tol + --model-path/
+--tier condmicro/--threat/--cond, threat_fens fill added to encode_hard):
+- 50.0/86.9/neg 5.4 WITHOUT --hard-negs (load_temp silently used random fill)
+  vs 46.0/80.1/neg 13.1 WITH --hard-negs. ~4pp exact + halved neg% = NEGATIVE
+  REGIME, not model. Their pipeline also used neg=randomx2 (log header).
+- Train contamination: 21.7% of judge FENs in endfin.train.jsonl. Split-half
+  control (v4 flat across halves after difficulty adjustment): leakage lift
+  ≈ +2pp exact, concentrated; t50/neg worse on contaminated (harder positions).
+- Equalized vs v4-ship (45.9/81.0/neg 10.2/tau 0.242): endfin 46.0/80.1/13.1/
+  tau 0.275. Exact tied, tolerance/rejection WORSE, ordering better (RankNet
+  already banks that). No ship case; no distillable ingredient (threat planes
+  don't transfer rejection: 13.1 > 10.2). v4 stands.
+- Standing rule: cross-experiment numbers are inadmissible until re-judged on
+  the fixed judge in the native regime of EACH model (zeros for zero-trained,
+  live-threat for threat-trained). neg-mode flag audits now mandatory.
+
 ## S0 volume probe: quality floor found (2026-10-12, +2M novel 300-node rows)
 Corpus 2.24M -> 4.06M (+2.02M S0, hash-spread, FEN-deduped). Fresh 3ep.
 Fixed judge ep3: 45.3/81.4/neg 8.8/tau 0.229 vs v3 44.4/80.4/10.3 — chains

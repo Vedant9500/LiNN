@@ -59,6 +59,21 @@ median 26k — no dominant band, fixed-node banding rejected). Recipe unchanged
   silent corrupt shards). `out/corp2m-*.npz` (45 shards, 2.24M rows) kept.
 - `nets/ship-s1.bin` = v3 file; Rust parity 300/300 semantic; fwd 0.91ms.
 
+## Ship v4 (2026-10-12): best-epoch selection (ex5.ep3, 6ep-total)
+Extend of v3 (+5ep, per-epoch saves via --save-every) after the ex7 run
+diverged at ep7 (loss spike, val crater — ~90k updates at const LR 3e-3;
+stability clock is update count, not epochs). Fixed-judge selection:
+- ep1 (4ep): 45.3/80.8/10.0 | ep3 (6ep): 45.9/81.0/10.2 | ep5 (8ep): 45.2/82.3/8.4.
+- WAC discriminates: ep3 audit 72/cover@16 80.7 vs ep5 audit 65/@16 73.0.
+  ep5's chains-tolerance edge again costs tactics — quiet-overfit, 3rd instance
+  (ep3 itself is past v3's WAC: 64/72 vs 64/60 — the extra 3ep helped BOTH
+  until ep5 split them).
+File: `out/s1v4-ship.pt` (copy of ex5.ep3). Chains 45.9/81.0/tau ~0.24;
+WAC S1 64 / audit 72 (best audit yet); Rust parity 300/300; fwd 0.83ms.
+`nets/ship-s1.bin` = v4. Diverged ex7 checkpoint deleted, never shipped.
+Rule going forward: extends save per-epoch and ship on (eval_tol, WAC) jointly
+— never on chains alone, never the final epoch by default.
+
 ## Out of scope (S2/memory)
 - Reject rule, rescore quota, quiescence, explicit chunk store — separate docs.
 

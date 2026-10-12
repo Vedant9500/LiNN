@@ -152,6 +152,13 @@ v1-ship 38/44) — quiet-epoch overfit, NOT shipped. tol15 alone costs WAC (27).
 Ship = 3ep rk0.3 (above). Lesson: S1 accuracy is multi-objective (chains
 tolerance × tactics coverage); single-distribution optimization pays elsewhere.
 
+## v3 extend + best-epoch ship v4 (2026-10-12)
+- ex7 (+7ep, no per-epoch saves): diverged ep7, file deleted. Cause: ~90k
+  updates const-LR; v2-ext7 survived same LR at ~7k updates.
+- ex5 (+5ep, --save-every): no collapse; ep3 ships (45.9/81.0, WAC 64/72).
+- Standing rules: per-epoch saves on all extends; ship jointly on fixed
+  judge + WAC; final-epoch-by-default is how ex7 nearly burned us.
+
 ## 2.3M-row MultiPV5 (2026-10-11, lichB-mpv5 + --corpus pipeline)
 - HF shard-0001 (2.2GB, bulk 3.3MB/s; datasets-streaming is latency-bound and
   flaky — retries burned 40 min). make_1m.py: local pyarrow + imported

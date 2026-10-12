@@ -542,7 +542,8 @@ def main():
                          "to the shard list for streaming train")
     ap.add_argument("--shard-tag", default="",
                     help="override the shard filename base (reuse a previous run's "
-                         "shards under a new model --tag-extra)")
+                         "shards under a new model --tag-extra; must include the "
+                         "dir, e.g. out/corp2m-..., else shards land in cwd)")
     ap.add_argument("--save-every", action="store_true",
                     help="save per-epoch checkpoints ({tag}.epN.pt) for best-epoch "
                          "selection (extends can diverge late at constant LR)")

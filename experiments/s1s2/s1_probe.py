@@ -429,6 +429,8 @@ def train_run_shards(shard_paths, V, depths, args, dev, tag, extra_V=None,
             del T
         ag = per_depth_agree(m, V, False, depths, use_cand=uc)
         print(f"{tag} ep{ep+1}/{args.epochs}: loss={tot/max(1,n):.4f} || va {fmt(ag)}", flush=True)
+        if args.save_every:
+            torch.save(m.state_dict(), os.path.join(HERE, "out", f"{tag}.ep{ep+1}.pt"))
     ag = per_depth_agree(m, V, False, depths, use_cand=uc)
     ece, mass = calibration(m, V, dev)
     print(f"{tag} FINAL: {fmt(ag)} | ECE={ece:.4f} mass-on-best={mass:.3f}", flush=True)
@@ -471,6 +473,8 @@ def train_run(tr_rows, V, depths, args, dev, tag, extra_V=None, rank_w=0.0, tol_
             loss = run_epoch(m, T, opt, args.batch, aware=False, use_cand=uc, dev=dev)
         ag = per_depth_agree(m, V, False, depths, use_cand=uc)
         print(f"{tag} ep{ep+1}/{args.epochs}: loss={loss:.4f} || va {fmt(ag)}", flush=True)
+        if args.save_every:
+            torch.save(m.state_dict(), os.path.join(HERE, "out", f"{tag}.ep{ep+1}.pt"))
     ag = per_depth_agree(m, V, False, depths, use_cand=uc)
     ece, mass = calibration(m, V, dev)
     print(f"{tag} FINAL: {fmt(ag)} | ECE={ece:.4f} mass-on-best={mass:.3f}", flush=True)
@@ -539,6 +543,9 @@ def main():
     ap.add_argument("--shard-tag", default="",
                     help="override the shard filename base (reuse a previous run's "
                          "shards under a new model --tag-extra)")
+    ap.add_argument("--save-every", action="store_true",
+                    help="save per-epoch checkpoints ({tag}.epN.pt) for best-epoch "
+                         "selection (extends can diverge late at constant LR)")
     ap.add_argument("--shard-rows", type=int, default=200000)
     ap.add_argument("--par-workers", type=int, default=16)
     a = ap.parse_args()

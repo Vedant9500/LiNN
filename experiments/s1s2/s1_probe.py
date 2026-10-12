@@ -536,6 +536,9 @@ def main():
     ap.add_argument("--corpus-extra", default="",
                     help="extra shard globs (spillover dir, e.g. /tmp/...) appended "
                          "to the shard list for streaming train")
+    ap.add_argument("--shard-tag", default="",
+                    help="override the shard filename base (reuse a previous run's "
+                         "shards under a new model --tag-extra)")
     ap.add_argument("--shard-rows", type=int, default=200000)
     ap.add_argument("--par-workers", type=int, default=16)
     a = ap.parse_args()
@@ -627,7 +630,8 @@ def main():
             if a.tag_extra:
                 base += f"-{a.tag_extra}"
             if a.corpus:
-                cpre = os.path.join(HERE, f"{a.corpus}-{name}-{base}")
+                stag = a.shard_tag or f"{a.corpus}-{name}-{base}"
+                cpre = os.path.join(HERE, stag)
                 hn = a.neg_n if a.hard_n is None else min(a.hard_n, a.neg_n)
                 have = set()
                 if a.corpus_extra and a.reuse_tensors:

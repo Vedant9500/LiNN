@@ -313,7 +313,7 @@ def _encode_job(job):
     _s.path.insert(0, os.path.join(HERE, "..", "..", "training"))
     _s.path.insert(0, os.path.join(HERE, "..", "sf-chain-distill"))
     from s1_probe import hard_pseudo_bottom, encode_hard
-    chunk, neg_n, hard_n, synth, path = job
+    chunk, neg_n, hard_n, synth, path, threat = job
     if synth:
         filled = []
         for r in chunk:
@@ -322,7 +322,7 @@ def _encode_job(job):
             filled.append((r[0], r[1], r[2], r[3], r[4],
                            hard_pseudo_bottom(r[3], excl), r[6]))
         chunk = filled
-    T = encode_hard(chunk, neg_n=neg_n, hard_n=hard_n)
+    T = encode_hard(chunk, neg_n=neg_n, hard_n=hard_n, threat_fens=threat)
     # npz-compressed: X is sparse uint8 (382MB torch-zip -> ~5MB npz, 76x);
     # the 2M corpus streams ~225MB from disk instead of 17GB.
     import numpy as _np
@@ -350,7 +350,8 @@ def load_shard(path):
 
 
 def par_encode_shards(enc_rows, prefix, neg_n=2, hard_n=None, synth=False,
-                       workers=16, shard_rows=200000, reuse=False, have=()):
+                       workers=16, shard_rows=200000, reuse=False, have=(),
+                       threat=False):
     """Encode rows to per-shard .pt files (2M scale: merged dict is ~17GB,
     streams from disk instead). Returns [paths] in row order.
     reuse: skip indices whose .pt already exists (crash/OOM resume — row
@@ -369,7 +370,7 @@ def par_encode_shards(enc_rows, prefix, neg_n=2, hard_n=None, synth=False,
         # (valid shards are ~5MB; partials are KBs)
         if reuse and os.path.exists(p) and os.path.getsize(p) > 1000000:
             continue
-        jobs.append((enc_rows[i:i + shard_rows], neg_n, hard_n, synth, p))
+        jobs.append((enc_rows[i:i + shard_rows], neg_n, hard_n, synth, p, threat))
     if jobs:
         print(f"encode_shards: {len(jobs)}/{len(paths)} missing, {workers} workers",
               flush=True)
@@ -380,13 +381,14 @@ def par_encode_shards(enc_rows, prefix, neg_n=2, hard_n=None, synth=False,
     return paths
 
 
-def par_encode_merge(enc_rows, neg_n=2, hard_n=None, synth=False, workers=16):
+def par_encode_merge(enc_rows, neg_n=2, hard_n=None, synth=False, workers=16,
+                     threat=False):
     """Parallel encode merged to ONE dict (val scale only: ~250k rows)."""
     import multiprocessing as mp
     import torch
     ch = max(1, len(enc_rows) // workers)
     jobs = [(enc_rows[i:i + ch], neg_n, hard_n, synth,
-             f"/tmp/opencode/enc-tmp-{os.getpid()}-{i}.npz")
+             f"/tmp/opencode/enc-tmp-{os.getpid()}-{i}.npz", threat)
             for i in range(0, len(enc_rows), ch)]
     with mp.Pool(workers) as pool:
         paths = [p for p, _ in pool.map(_encode_job, jobs)]
@@ -460,10 +462,11 @@ def train_run_shards(shard_paths, V, depths, args, dev, tag, extra_V=None,
 def train_run(tr_rows, V, depths, args, dev, tag, extra_V=None, rank_w=0.0, tol_gap=15.0):
     uc = bool(args.use_cand or args.neg_mode != "none")
     if args.neg_mode == "hard":
-        T = encode_hard(tr_rows, neg_n=args.neg_n, hard_n=args.hard_n)
+        T = encode_hard(tr_rows, neg_n=args.neg_n, hard_n=args.hard_n,
+                        threat_fens=args.threat)
     else:
-        T = to_tensors(tr_rows, neg_mode=args.neg_mode, neg_n=args.neg_n, threat_on=False,
-                       workers=args.encode_workers)
+        T = to_tensors(tr_rows, neg_mode=args.neg_mode, neg_n=args.neg_n,
+                       threat_on=args.threat, workers=args.encode_workers)
     torch.manual_seed(7)
     if args.tier == "micro":
         from model_micro import Micro
@@ -562,6 +565,9 @@ def main():
                          "selection (extends can diverge late at constant LR)")
     ap.add_argument("--shard-rows", type=int, default=200000)
     ap.add_argument("--par-workers", type=int, default=16)
+    ap.add_argument("--threat", action="store_true",
+                    help="fill planes 12-17 live (threat.py) at train AND val "
+                         "encode; judge with eval_tol --threat / wac0 --threat")
     a = ap.parse_args()
 
     depths = list(LICH_DEPTHS)
@@ -592,10 +598,10 @@ def main():
         V = None
         if not a.corpus:
             if val_neg == "hard":
-                V = encode_hard(va_rows, neg_n=a.neg_n)
+                V = encode_hard(va_rows, neg_n=a.neg_n, threat_fens=a.threat)
             else:
-                V = to_tensors(va_rows, neg_mode=val_neg, neg_n=a.neg_n, threat_on=False,
-                               workers=a.encode_workers)
+                V = to_tensors(va_rows, neg_mode=val_neg, neg_n=a.neg_n,
+                               threat_on=a.threat, workers=a.encode_workers)
         extra = []
         if a.hard_negs and val_neg != "hard":
             # Hard-distractor val (all-hard) + mixed val (mirrors 1+1 train mix).
@@ -664,7 +670,8 @@ def main():
                                            hard_n=hn, synth=synth,
                                            workers=a.par_workers,
                                            shard_rows=a.shard_rows,
-                                           reuse=a.reuse_tensors, have=have)
+                                           reuse=a.reuse_tensors, have=have,
+                                           threat=a.threat)
                 if a.corpus_extra:
                     import glob as _glob2
                     for pat in a.corpus_extra.split(","):
@@ -684,7 +691,7 @@ def main():
             import gc as _gc
             _gc.collect()
             V = par_encode_merge(va_rows, neg_n=a.neg_n, synth=synth,
-                                 workers=a.par_workers)
+                                 workers=a.par_workers, threat=a.threat)
             del va_rows
             _gc.collect()
             print(f"val merged: {len(V['X'])} rows", flush=True)

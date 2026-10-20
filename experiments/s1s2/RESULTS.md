@@ -181,6 +181,31 @@ the joint gate. Full-14M scaling rejected on evidence (trade steepens with
 noise; chains gains already diminishing: +0.9 for 2x rows vs +3.3 for 13x).
 `out/lichC-s0.jsonl` + `out/corpS0-*.npz` kept for remix ablations.
 
+## Threat-plane ablation (2026-10-12, `out/corpT-*`, s1_probe --threat)
+Same 2.24M corpus + same recipe (tol15 + RankNet 0.3 + 1 hard/1 rand neg),
+fresh 3ep. Only change: planes 12-17 filled live (`threat.threat_planes_stm`)
+at train AND val encode; judge with `eval_tol --threat` / `wac0 --threat`.
+- Pipeline parity: `encode_hard(threat_fens=True)` bit-identical to
+  `train_depth.to_tensors(threat_on=True)` on 80 rows incl 31 black-stm.
+  WAC judge path (mirrored board vs original FEN) identical on 110/110
+  black-stm positions.
+- Rust cost (`cargo run --release --bin bench_encode`): 0.7 -> 21.3 us/pos
+  (+20.6 us). Against a 10ms budget with 0.83ms forward: threat planes are
+  free at inference. Cost is NOT the ship objection.
+- Fixed judge (hard negs): ep1 43.2/78.7/neg 11.3, ep2 44.7/80.1/10.7,
+  ep3 45.4/81.5/8.8/tau 0.229. Monotone, no divergence at 3ep.
+- Same-budget control v3 (3ep, zeros): 44.4/80.4/10.3. Threat +1.0 exact,
+  +1.1 t50, -1.5pp neg. WAC: S1 67 vs 64; audit 66 vs 60 (v3's audit HURTS);
+  cov@16 73.0 vs 70.7. Threat dominates v3 on every axis at equal budget.
+- vs v4 (6ep): 45.9/81.0/10.2, WAC 64/audit 72/cov@16 80.7. Threat ep3 has
+  better top-1 but narrower breadth; v4's breadth+audit value is an EXTEND
+  effect (v3 3ep cov@16 70.7 -> v4 6ep 80.7, audit 60 -> 72).
+- Val is a mirage again (4th): threat val 38.8 mean top1 vs 41.1 non-threat,
+  while the fixed judge is better. Val encodes the new planes but its neg
+  regime does not track the judge.
+- NEXT: thr-ext3 (warm start, 3 more epochs = v4's 6-epoch budget) decides
+  whether threat keeps the top-1 gain AND recovers breadth+audit.
+
 ## v3 extend + best-epoch ship v4 (2026-10-12)
 - ex7 (+7ep, no per-epoch saves): diverged ep7, file deleted. Cause: ~90k
   updates const-LR; v2-ext7 survived same LR at ~7k updates.

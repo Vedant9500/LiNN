@@ -59,9 +59,18 @@ def main():
                     help="forced-evidence veto threshold (cp); 0=off, 300=ship")
     ap.add_argument("--guard", action="store_true",
                     help="skip material veto when candidate gives check")
+    ap.add_argument("--tier", default="nano", choices=["nano", "micro"],
+                    help="micro=2.5M plain Micro (same factorized heads)")
+    ap.add_argument("--threat", action="store_true",
+                    help="fill planes 12-17 live (threat-trained nets only; "
+                         "zero-trained nets must stay zeros)")
     a = ap.parse_args()
 
-    m = Nano()
+    if a.tier == "micro":
+        from model_micro import Micro as _M
+        m = _M()
+    else:
+        m = Nano()
     m.load_state_dict(torch.load(os.path.join(HERE, a.model), map_location="cpu",
                                  weights_only=True))
     m.eval()
@@ -97,6 +106,12 @@ def main():
         e = encode_line(f"{b.fen()}|{dummy}|0|0.5|game")
         x = torch.from_numpy(np.asarray(e[0])).unsqueeze(0).float()
         x[:, 101] /= 100.0
+        if a.threat:
+            sys.path.insert(0, os.path.join(HERE, "..", "sf-chain-distill"))
+            from threat import threat_planes_stm
+            x[0, 12:18] = torch.from_numpy(
+                threat_planes_stm(b.fen()).astype(np.float32))
+            x[:, 17] /= 255.0  # plane 17 is value/9*255 (same rule as batch_to)
         t0 = time.perf_counter()
         F, T, P, _, _ = m(x)
         lat.append((time.perf_counter() - t0) * 1000)

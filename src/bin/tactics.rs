@@ -107,6 +107,7 @@ fn main() {
     let mut audit_thr = 0i32;
     let mut guard = false;
     let mut dump_picks: Option<String> = None;
+    let mut threat_planes = false;
     for a in &args[3..] {
         if let Some(v) = a.strip_prefix("--sims=") {
             sims = v.parse().expect("bad sims");
@@ -134,6 +135,11 @@ fn main() {
             audit_thr = v.parse().expect("bad audit"); // veto threshold cp (300=ship)
         } else if a == "--guard" {
             guard = true; // skip material veto when candidate gives check
+        } else if a == "--threat" {
+            // Threat-trained nets (planes 12-17 live at train time). Zero-trained
+            // nets MUST stay false: their weights on those planes are frozen
+            // kaiming noise, and live planes flip ~17% of top-1 picks.
+            threat_planes = true;
         } else if let Some(v) = a.strip_prefix("--dump-picks=") {
             dump_picks = Some(v.to_string());
         } else if let Some(v) = a.strip_prefix("--value-head=") {
@@ -171,8 +177,9 @@ fn main() {
             }
             let black_stm = board.side_to_move() == cozy_chess::Color::Black;
             // Ship S1 trained on zeroed threat slots (dataset.encode_line) —
-            // parity demands zeros here too, not live threat planes.
-            let x = net::encode_planes_threat(&board, false);
+            // parity demands zeros here too, not live threat planes. Threat-
+            // trained nets pass --threat (their native regime).
+            let x = net::encode_planes_threat(&board, threat_planes);
             let t = Instant::now();
             let out = nn.forward(&x);
             fwd_ms.push(t.elapsed().as_secs_f64() * 1000.0);

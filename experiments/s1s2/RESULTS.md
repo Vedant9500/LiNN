@@ -203,8 +203,26 @@ at train AND val encode; judge with `eval_tol --threat` / `wac0 --threat`.
 - Val is a mirage again (4th): threat val 38.8 mean top1 vs 41.1 non-threat,
   while the fixed judge is better. Val encodes the new planes but its neg
   regime does not track the judge.
-- NEXT: thr-ext3 (warm start, 3 more epochs = v4's 6-epoch budget) decides
-  whether threat keeps the top-1 gain AND recovers breadth+audit.
+- Extend (+3ep, warm start, 6ep total) judge: ep1 45.0/81.9/8.5, ep2 45.9/80.9/
+  10.5, ep3 46.5/82.5/8.5/tau 0.245 — monotone, no divergence.
+- VERDICT: trade, NOT shipped; v4 stands (5th instance of optimize-X-pay-Y).
+  thrx ep3 beats v4 on every chains axis (+0.6 exact, +1.5 t50, -1.7pp neg,
+  cploss 28.3 vs 31.2) but loses the S2 system: WAC S1 62 (v4 64), audit 66
+  (v4 72), cov@8 58.0 (v4 66.7), cov@16 74.3 (v4 80.7). thrx ep2 ties v4 on
+  chains (45.9/80.9/10.5) and wins WAC S1/audit (70/75 vs 64/72) but still
+  loses breadth (cov@8 63.0). Epoch choice flips the verdict on both axes =>
+  WAC S1 differences across extend epochs (62/65/70; sigma~2.3pp at n=300)
+  are noise. The one consistent signal is candidate breadth: threat planes
+  sharpen top-1 and shrink top-8/top-16 everywhere, which is exactly the
+  resource S2 audits.
+- Mechanism: threat planes hand the net the hanging-piece signal directly,
+  which (a) improves rejection on played positions and (b) removes most of
+  the work the material veto was doing (audit +8 on v4, -1..+5 on thrx).
+  The audit and the threat planes are substitutes, not complements.
+- Kept as the best *single* S1 on the chains judge (`thrx ep3`) and as the
+  base for the Micro capacity screen (`out/corpT-*` shards already encoded).
+- Rust threat path is ship-ready if ever needed: `tactics --threat` matches
+  Python pick-for-pick (69/300 top-1 on v4-with-live-planes, 1.10ms fwd).
 
 ## v3 extend + best-epoch ship v4 (2026-10-12)
 - ex7 (+7ep, no per-epoch saves): diverged ep7, file deleted. Cause: ~90k

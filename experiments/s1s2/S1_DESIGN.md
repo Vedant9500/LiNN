@@ -74,6 +74,18 @@ WAC S1 64 / audit 72 (best audit yet); Rust parity 300/300; fwd 0.83ms.
 Rule going forward: extends save per-epoch and ship on (eval_tol, WAC) jointly
 — never on chains alone, never the final epoch by default.
 
+## Regime trap: threat planes are a per-net property (2026-10-12)
+`net::encode_planes` in Rust defaults to `encode_planes_threat(board, true)`, and
+`src/search.rs` / `selfplay.rs` use it. That is correct for the league/remix1
+nets (trained `--threat`) and WRONG for every S1 probe net (trained with planes
+12-17 identically zero, so their weights on those planes are frozen kaiming
+noise). Measured on v4 with live planes: value shifts are negligible (mean
+3e-4 tanh) but the top-1 pick flips on 50/300 WAC positions (16.7%) and WAC
+goes 64 -> 69 (paired: 50 flips, net +5 = coin flip, i.e. random reordering,
+not a gain). Rule: a net must declare its threat regime, and every consumer
+(search, selfplay, audit, tactics parity) must read it instead of guessing.
+`tactics.rs` already passes `false`; any threat-net parity run must pass `true`.
+
 ## Out of scope (S2/memory)
 - Reject rule, rescore quota, quiescence, explicit chunk store — separate docs.
 

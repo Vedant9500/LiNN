@@ -709,6 +709,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "zstd",
 ]
 
 [[package]]

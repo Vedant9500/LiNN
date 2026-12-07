@@ -12,6 +12,7 @@ training/*.data
 training/*.binpack
 training/*.pgn
 training/checkpoints/
+training/runs/
 training/shards/
 nets/*.bin
 nets/*.pt

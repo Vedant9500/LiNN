@@ -2,6 +2,29 @@
 
 New assistant: read in order `docs/08_SELFPLAY.md` → `docs/03_EVOLUTION.md` → `docs/04_PIPELINE.md` Stage B/C → `docs/06_ROADMAP.md` → `src/bin/selfplay.rs` → `src/search.rs` → `training/league.py`. This file is the live checkpoint.
 
+## Live state — TRACK B STARTED (2026-12-07, docs/09 §7-§9 + docs/10_TRACK_B.md)
+New line of work (does not disturb G1 league): non-looped ~3M pawn-style transformer
+`training/model_pawn.py` (dim192 L8 H6, GAB, ValueResidual, 4 think, fp32 bilinear/value
+heads, strippable AuxThinkHeads) = 3,160,911 params / 6.32MB bf16; `pawn_config()` preset
+= 942,057 exact upstream replication gate. Rust prep `src/bin/prep_pawn.rs`: lichess_db_eval
+-> 121B records (+4 aux bitboards/flags), ~617k lines/s, parity vs python-chess verified
+(400 fixture records, all fields). Trainer `training/train_pawn.py` Muon+AdamW WSD,
+full-4096 CE tau0.02 + aux loss; compiled-default 5,707 pos/s on 4060 (needs pip triton,
+installed 3.9.0), VRAM 4.6GB. Data: lichess CDN throttles this IP to ~1.25MB/s (parallel
+ranges same aggregate) -> 22.5GB full file ~5h background at /mnt/games/linn-trackb/;
+60M slice needs first ~3.3GB. puzzles.csv downloaded (10k). Smoke shards (2M train/50k val)
+prepped at /mnt/games/linn-trackb/shards-smoke. NEXT: real-data smoke train + resume check,
+then snapshot-prep 60M and launch overnight run; gates in docs/10_TRACK_B.md.
+SMOKE DONE (2026-12-07): 2M positions -> val_acc 46.7%, DeepMind 10k puzzles 56.17%
+(2M ablations upstream: pawn 52.3%); resume verified; trainer bugs fixed (as_tensor
+non_blocking, duplicate final eval, bf16-backbone CPU contract). Compiled throughput
+~5,700-6,000 pos/s, VRAM 4.6GB. Download at ~848MB and crawling (0.34-1.25MB/s
+variable); HF parquet mirror measured ~6.2MB/s per conn (hard-target rows).
+DATA-ROUTE DECISION DEFERRED to tomorrow (user): (a) both HF-now+lichess-main,
+(b) lichess-only 60M slice, (c) HF-only. Resume: check download size
+(/mnt/games/linn-trackb/lichess_db_eval.jsonl.zst) -> snapshot first ~3.3GB ->
+prep 60M per docs/10 commands; smoke shards+ckpt at shards-smoke/ + training/runs/smoke2m.
+
 ## Project
 LiNN: laptop-first policy+value chess net (Nano 0.5M / Micro 2.5M) playing via PUCT-MCTS in Rust (`src/search.rs`, `src/bin/selfplay.rs`) with batched GPU eval (`training/eval_server.py`). Supervised pretrain done (`~/lily-data/linn/micro-g2.pt` Micro 2.5M, 50ep). Self-play league next. ` /mnt/data/lily` and ` /mnt/data/NNUE` are **READ ONLY** — never edit. Work dir ` /mnt/data/LiNN`.
 

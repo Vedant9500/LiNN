@@ -1,0 +1,138 @@
+# Track B — Non-Looped 3M Pawn-Style Transformer (docs/09 §8)
+
+Implements docs/09 build order starting at **Track B** (§4/§8): clean,
+non-looped ~3M transformer for max Elo under the <15 MB cap in one ~10 h
+RTX 4060 run. No `Core × K` looping (that's Track A), no Rust search port yet
+(Stage 3 in docs/09 §6).
+
+## Files
+
+| File | Role |
+|---|---|
+| `training/pawn_board.py` | STM-canonical encoding (port of upstream `pawn/board.py`, MIT) + parity helpers |
+| `training/model_pawn.py` | `PawnTransformer`: GAB + QK-RMSNorm + SwiGLU + ValueResidual + think registers + fp32 bilinear/value heads + strippable AuxThinkHeads |
+| `src/bin/prep_pawn.rs` | Streaming prep: `lichess_db_eval.jsonl.zst` → 121 B records (boards/aux/pol/value + 4 aux bitboards + flags), puzzle/EPD decontamination, val exclusion |
+| `training/train_pawn.py` | Trainer: full-4096 CE (WP τ=0.02) + 0.5·BCE + λ_aux=0.08→0.01 aux loss; Muon+AdamW; WSD schedule; checkpoint/resume; periodic val + puzzle eval |
+| `training/eval_pawn.py` | Searchless legal-masked move choice + DeepMind exact-sequence puzzle protocol (+ rating bands, Lichess themes) |
+| `training/test_pawn.py` | Gates: param counts, shapes, encode parity, overfit smoke |
+| `training/check_prep_parity.py` | Rust records vs independent python-chess recompute (all fields) |
+
+## Config (docs/09 §8.1, `trackb_config()`)
+
+`dim=192, layers=8, heads=6 (head_dim 32), mlp_mult=2.0, GAB 16 templates
+(gab_pool=4, gab_hidden=32), policy_dim=32, n_think=4, ValueResidual=True`
+(layer-0 V anchored; λ=sigmoid(logit) per layer 1..7, init 0.5, LOD semantics),
+`use_aux=True` (stripped at inference). Zero-init `proj`/`down`.
+**Measured: 3,160,911 params (6.32 MB bf16, ~3.16 MB int8)** — under the
+15 MB cap with room. `pawn_config()` reproduces upstream pawn exactly:
+**942,057 params** (matches the upstream ablation table) — the replication gate.
+
+Precision: embeddings + final norm + pq/pk + value/aux heads fp32 (heads run
+under autocast-disabled in-model; policy logits exceed 100 where bf16 breaks);
+backbone (blocks+templates incl. residual stream) bf16 — the upstream pawn
+split via PyTorch autocast. Eager fp32-residual was profiled 2.4× slower
+(cast-copy churn) and rejected.
+
+Optimizers: Muon (lr 0.012, momentum 0.95, nesterov, ns5, wd 0,
+`adjust_lr_fn="original"`) on 2D block matrices (qkv/proj/up/down); AdamW
+(lr 3e-3, betas 0.9/0.95, wd 0) on everything else (embeddings, norms, GAB
+MLPs, templates, pq/pk, heads). WSD: 500-step warmup → constant →
+linear decay over final 25%. Batch 1024.
+
+## Data
+
+- Source: `https://database.lichess.org/lichess_db_eval.jsonl.zst`
+  (22.55 GB, 418M+ FENs). **Measured delivery to this machine: ~1.25 MB/s**
+  (single and 4-way parallel ranges give the same aggregate → per-IP CDN
+  throttle, not local link). Full file ≈ 5 h; a 60M-position slice needs
+  only the first ~3.3 GB. Prep itself is fast (below), so the practical
+  recipe is: snapshot the growing download, prep slices, train.
+  (Measured delivery was slower/more variable than the first sample —
+  0.34–1.25 MB/s — so the slice ETA stretches to ~1–3 h. The HuggingFace
+  normalized-parquet mirror from docs/09 §7.1 measures ~6.2 MB/s per
+  connection but carries single-PV hard targets. **Data-route decision
+  deferred** — see HANDOVER Track B entry.)
+- Record: 121 B/position (docs/09 §7.3). Decontamination key = placement +
+  side-to-move + castling (ep field ignored — over-excludes, never leaks;
+  ep conventions differ between producers). Covers every solution-line
+  position of DeepMind `puzzles.csv` (10,000) + WAC 300 + blindspots 9 +
+  mini 10 EPD suites. First 200k surviving rows = `val.bin`, excluded from train.
+- Filters: deepest eval by (depth, #PVs); `--min-depth 16` (default);
+  single-PV rows kept. Measured skip rate ≈ 2% on a 2.1M-line slice.
+- Storage: shards on `/mnt/games/linn-trackb/` (258 GB free at start;
+  `/mnt/data` has only ~14 GB — 60M records ≈ 7.3 GB raw would nearly fill it).
+- Aux bitboard semantics: documented in `src/bin/prep_pawn.rs` header
+  (gives/unsafe are origin squares; escape = unattacked king-neighbor squares
+  not own-occupied; pins against either king).
+
+## Commands
+
+```bash
+# build prep (release)
+cargo build --release --bin prep_pawn
+
+# prep from a (possibly partial) download snapshot; prep is ~600k lines/s
+target/release/prep_pawn snapshot.zst /mnt/games/linn-trackb/shards-60m \
+  --puzzles /mnt/games/linn-trackb/data/puzzles.csv \
+  --exclude-epd /mnt/data/lily/tactics/wac.epd,/mnt/data/lily/tactics/blindspots.epd,/mnt/data/lily/tactics/lily-mini.epd \
+  --val-pos 200000 --max-pos 60000000 --min-depth 16
+
+# overnight Track B run (~10h at compiled throughput; checkpoints every eval)
+cd training
+python3 train_pawn.py --data /mnt/games/linn-trackb/shards-60m \
+  --positions 60000000 --batch 1024 --compile --compile-mode default \
+  --puzzles /mnt/games/linn-trackb/data/puzzles.csv \
+  --out runs/trackb1
+# resume after interruption:
+python3 train_pawn.py ... --resume runs/trackb1/last.pt
+
+# puzzle gate on a checkpoint
+python3 eval_pawn.py runs/trackb1/best.pt --puzzles /mnt/games/linn-trackb/data/puzzles.csv
+```
+
+Trainer data order: shard-sequential (within-shard permutation, sorted batch
+indices for memmap IO) — upstream pawn used a global permutation over RAM;
+the lichess dump is not theme-sorted, so shard-local shuffling is the
+accepted deviation (noted here so a future run can switch to block-shuffled
+single-file memmap if val curves look order-sensitive).
+
+## Measured gates (this machine, RTX 4060 Laptop 8 GB)
+
+- [x] Param counts: pawn preset 942,057 exact; Track B 3,160,911 (6.32 MB bf16 < 15 MB)
+- [x] `training/test_pawn.py` all pass (shapes, encode parity 101 boards, overfit 8.67→0.35)
+- [x] `cargo test --bin prep_pawn` 5/5 (startpos quiet, mate-in-1 origin, pin, fool's-mate check flag, f16)
+- [x] `training/check_prep_parity.py`: 400 fixture records, every field incl.
+      bitboards/flags, matches independent python-chess recompute
+- [x] Prep throughput: ~617k lines/s (2.1M lines in 3.5 s incl. aux bitboards)
+- [x] Throughput eager: Track B 2,366 pos/s; pawn-size 5,712 pos/s (Stage-1 gate >5,000 ✓ for pawn size)
+- [x] Throughput `torch.compile(mode="default")`: Track B **~5,700–6,000 pos/s**, VRAM 4.6 GB
+      (requires `triton` pip package — not bundled in this env's torch; installed 3.9.0)
+- [x] Throughput `mode="max-autotune"`: not adopted — bench autotune exceeded its
+      time budget for an SM-limited marginal gain; `default` compile is the
+      sanctioned setting (revisit only if a future bench completes quickly)
+- [x] Real-data smoke train (2M positions, compiled): val_pol 2.92→1.76,
+      val_acc 22.5%→46.7%, aux loss 0.148→0.059, ~4,950 pos/s end-to-end;
+      **DeepMind 10k puzzles 56.17%** (bands: 400–799 91.1%, 800–1199 81.6%,
+      1200–1599 61.3%, 1600–1999 35.4%, 2000–2399 18.3%, 2400–2799 7.1%) —
+      already above upstream pawn's 2M-position ablation (52.3%);
+      checkpoint best/last/final + resume verified (step 1953→2050)
+- [ ] 10M–30M ablation vs pawn preset at equal positions (sanity: Track B ≥ pawn)
+- [ ] Full ~60M–100M run → puzzles.csv gate (target >70%; pawn 0.94M/180M = 74.6%)
+- [ ] Rust export (`src/net.rs`) parity + searchless-vs-MCTS compare (docs/09 Stage 3)
+- [ ] Stockfish 19 limited-strength matches + repetition audit (docs/09 §9.4)
+
+At compiled-default 5,707 pos/s a 10 h run sees ~205M positions — data
+(60–100M slice), not compute, is the binding constraint; plan the run length
+around the downloaded slice and use checkpoint-branching (WSD decay can be
+restarted from `last.pt` at a shorter horizon if the slice completes early).
+
+## Deviations from docs/09 (recorded deliberately)
+
+1. Exclusion key drops the ep field (3 fields, not 4) — see Data above.
+2. Trainer streams shard-sequentially instead of one global permutation.
+3. `backbone_bf16` residual stream (upstream MLX block dtype) instead of
+   fp32-residual autocast — profiled faster; heads remain fp32.
+4. Muon LR 0.012 fixed (docs/09 sweep range 0.01–0.015); re-sweep only if the
+   10M check shows instability.
+5. Aux heads are direct linear probes (~1.4k params), not hidden MLPs —
+   total stays 3.16M; supervision signal goes straight into the tokens.

@@ -17,10 +17,11 @@ use cozy_chess::{Board, Color, GameStatus, Move, Piece, Square};
 use std::collections::HashMap;
 
 use crate::board::insufficient_material;
-use crate::{net, policy};
+use crate::{net, pawn_net, policy};
 
 /// Batch evaluator: planes in (each 104*64 f32), outputs out.
-/// Implementations: [`ScalarEval`] (local net) and the GPU server client.
+/// Implementations: [`ScalarEval`] (local net), [`PawnEval`] (Track B / Pawn),
+/// and [`ServerEval`] (GPU eval server).
 pub trait Evaluator {
     fn evaluate(&mut self, batch: &[Vec<f32>]) -> Vec<net::NanoOutput>;
 
@@ -46,6 +47,24 @@ pub trait Evaluator {
     ) -> Vec<f32> {
         net::legal_logits(&full.out, black_stm, board, legal)
     }
+
+    /// Direct board evaluation: `(legal_logits, stm_value_in_m1_p1)`.
+    fn eval_board(
+        &mut self,
+        board: &Board,
+        legal: &[Move],
+        value_head: ValueHead,
+    ) -> (Vec<f32>, f32) {
+        let flip = board.side_to_move() == Color::Black;
+        let planes = net::encode_planes(board);
+        let full = self.evaluate_full(&[planes]).pop().unwrap();
+        let logits = self.gather_logits(&full, flip, board, legal);
+        let value = match value_head {
+            ValueHead::Wdl => wdl_value(&full.out.wdl),
+            ValueHead::CpTanh => full.out.cp.clamp(-1.0, 1.0),
+        };
+        (logits, value)
+    }
 }
 
 /// Local evaluation, one forward per position. Correct, slow (~151 ms).
@@ -53,13 +72,36 @@ pub struct ScalarEval<'a> {
     pub net: &'a net::Nano,
 }
 
+/// Local Track B / Pawn transformer evaluation (board tokens -> bilinear logits + wp).
+pub struct PawnEval<'a> {
+    pub net: &'a pawn_net::PawnNet,
+}
+
+impl Evaluator for PawnEval<'_> {
+    fn evaluate(&mut self, _batch: &[Vec<f32>]) -> Vec<net::NanoOutput> {
+        unreachable!("PawnEval evaluates boards directly via eval_board")
+    }
+
+    fn eval_board(&mut self, board: &Board, legal: &[Move], _value_head: ValueHead) -> (Vec<f32>, f32) {
+        self.net.eval_legal(board, legal)
+    }
+}
+
 /// Evaluator dispatch: remote GPU server or local net. Lets binaries (e.g.
 /// selfplay `--local`) run search without a server; the local arm serves the
-/// depth-aware path (FiLM deepest head + cond gather), the remote arm keeps
-/// the factorized protocol.
+/// depth-aware path (FiLM deepest head + cond gather) or Pawn transformer.
 pub enum AnyEval<'a> {
     Remote(ServerEval),
     Local(ScalarEval<'a>),
+    LocalPawn(PawnEval<'a>),
+}
+
+/// Construct a local [`AnyEval`] from a loaded [`pawn_net::Model`].
+pub fn local_eval(model: &pawn_net::Model) -> AnyEval<'_> {
+    match model {
+        pawn_net::Model::Nano(net) => AnyEval::Local(ScalarEval { net }),
+        pawn_net::Model::Pawn(net) => AnyEval::LocalPawn(PawnEval { net }),
+    }
 }
 
 impl Evaluator for AnyEval<'_> {
@@ -67,6 +109,7 @@ impl Evaluator for AnyEval<'_> {
         match self {
             AnyEval::Remote(e) => e.evaluate(batch),
             AnyEval::Local(e) => e.evaluate(batch),
+            AnyEval::LocalPawn(e) => e.evaluate(batch),
         }
     }
 
@@ -74,6 +117,7 @@ impl Evaluator for AnyEval<'_> {
         match self {
             AnyEval::Remote(e) => e.evaluate_full(batch),
             AnyEval::Local(e) => e.evaluate_full(batch),
+            AnyEval::LocalPawn(e) => e.evaluate_full(batch),
         }
     }
 
@@ -87,6 +131,15 @@ impl Evaluator for AnyEval<'_> {
         match self {
             AnyEval::Remote(e) => e.gather_logits(full, black_stm, board, legal),
             AnyEval::Local(e) => e.gather_logits(full, black_stm, board, legal),
+            AnyEval::LocalPawn(e) => e.gather_logits(full, black_stm, board, legal),
+        }
+    }
+
+    fn eval_board(&mut self, board: &Board, legal: &[Move], value_head: ValueHead) -> (Vec<f32>, f32) {
+        match self {
+            AnyEval::Remote(e) => e.eval_board(board, legal, value_head),
+            AnyEval::Local(e) => e.eval_board(board, legal, value_head),
+            AnyEval::LocalPawn(e) => e.eval_board(board, legal, value_head),
         }
     }
 }
@@ -510,30 +563,16 @@ impl<E: Evaluator> Searcher<E> {
         Self { eval, opts, rng: policy::XorShift64::new(seed), arena: Vec::new(), dag: HashMap::new(), root: 0, cycle_draws: 0 }
     }
 
-    fn black_stm(b: &Board) -> bool {
-        b.side_to_move() == Color::Black
-    }
-
     fn expand(&mut self, idx: usize) {
-        let (board, flip) = {
-            let n = &self.arena[idx];
-            (n.board.clone(), Self::black_stm(&n.board))
-        };
+        let board = self.arena[idx].board.clone();
         let mut legal = Vec::with_capacity(32);
         board.generate_moves(|pm| {
             legal.extend(pm);
             false
         });
         debug_assert!(!legal.is_empty(), "expand called on terminal node");
-        let planes = net::encode_planes(&board);
-        let full = self.eval.evaluate_full(&[planes]).pop().unwrap();
-        let priors = policy::softmax_over_legal(&self.eval.gather_logits(&full, flip, &board, &legal));
-        // Probe/distill nets never train WDL (random init): their eval lives
-        // in the cp head. League default stays Wdl (repro).
-        let value = match self.opts.value_head {
-            ValueHead::Wdl => wdl_value(&full.out.wdl),
-            ValueHead::CpTanh => full.out.cp.clamp(-1.0, 1.0),
-        };
+        let (logits, value) = self.eval.eval_board(&board, &legal, self.opts.value_head);
+        let priors = policy::softmax_over_legal(&logits);
         // R3 policy narrowing (quiet-only): keep all tactical moves plus the
         // top-k quiet moves by prior. k==0 disables narrowing (tests, ablations).
         // Tactical flags are computed ONCE per move: is_tactical clones the

@@ -8,8 +8,9 @@
 //!
 //! Usage: `tactics <net.bin> <suite.epd> [--sims=50] [--server=..]`
 //!   `[--top-k=16] [--n-min=20] [--c-puct=1.5] [--max=0] [--misses-out=path]`
+//!   `[--fast=a|b] [--fast-budget=16]` — docs/09 §10.5 fast searches (PAWN nets only)
 
-use linn::{audit, net, search};
+use linn::{audit, fast_search, net, pawn_net, search, HistoryBoard};
 
 /// Frame-coords UCI string (rank-flipped when black is stm), matching the
 /// Python gate's sort keys (`wac0.py` ranks mirrored UCI strings).
@@ -105,6 +106,8 @@ fn main() {
     let mut value_head = search::ValueHead::Wdl;
     let mut s1_only = false;
     let mut audit_thr = 0i32;
+    let mut fast_mode: Option<String> = None;
+    let mut fast_budget = 16usize;
     let mut guard = false;
     let mut dump_picks: Option<String> = None;
     let mut threat_planes = false;
@@ -131,6 +134,10 @@ fn main() {
             local = true;
         } else if a == "--s1" {
             s1_only = true; // searchless S1 argmax gate (no search, no audit)
+        } else if let Some(v) = a.strip_prefix("--fast=") {
+            fast_mode = Some(v.to_string()); // a | b | off
+        } else if let Some(v) = a.strip_prefix("--fast-budget=") {
+            fast_budget = v.parse().expect("bad fast-budget");
         } else if let Some(v) = a.strip_prefix("--audit=") {
             audit_thr = v.parse().expect("bad audit"); // veto threshold cp (300=ship)
         } else if a == "--guard" {
@@ -153,7 +160,7 @@ fn main() {
     let text = std::fs::read_to_string(&epdp).expect("read epd");
     let rows: Vec<Row> = text.lines().filter_map(parse_epd).collect();
     let rows = if max > 0 { &rows[..rows.len().min(max)] } else { &rows[..] };
-    let nn = net::Nano::load(&netp).expect("load net");
+    let nn = pawn_net::Model::load(&netp).expect("load net");
     if s1_only || audit_thr > 0 {
         // S1 searchless gate (+ optional forced-evidence audit): one net
         // forward per row, zero search. Parity target: `wac0.py` (0.2x promo
@@ -176,14 +183,16 @@ fn main() {
                 continue; // stalemate/mate position: no pick (counts as miss)
             }
             let black_stm = board.side_to_move() == cozy_chess::Color::Black;
-            // Ship S1 trained on zeroed threat slots (dataset.encode_line) —
-            // parity demands zeros here too, not live threat planes. Threat-
-            // trained nets pass --threat (their native regime).
-            let x = net::encode_planes_threat(&board, threat_planes);
             let t = Instant::now();
-            let out = nn.forward(&x);
+            let logits = match &nn {
+                pawn_net::Model::Nano(nano) => {
+                    let x = net::encode_planes_threat(&board, threat_planes);
+                    let out = nano.forward(&x);
+                    net::legal_logits_scaled(&out, black_stm, &board, &legal, 0.2)
+                }
+                pawn_net::Model::Pawn(pn) => pn.eval_legal(&board, &legal).0,
+            };
             fwd_ms.push(t.elapsed().as_secs_f64() * 1000.0);
-            let logits = net::legal_logits_scaled(&out, black_stm, &board, &legal, 0.2);
             let mut idx: Vec<usize> = (0..legal.len()).collect();
             idx.sort_by(|&a, &b| {
                 logits[b]
@@ -236,11 +245,66 @@ fn main() {
             med(&fwd_ms), fwd_ms[(fwd_ms.len() * 95 / 100).min(fwd_ms.len() - 1)], fwd_ms.len());
         return;
     }
+    if let Some(mode) = fast_mode.as_deref().filter(|m| *m != "off") {
+        // Fast hybrid searches (docs/09 §10.5): PAWN nets only, fresh NN
+        // cache per row so avg_nn/move is an honest per-move cost.
+        let pn = match &nn {
+            pawn_net::Model::Pawn(pn) => pn,
+            pawn_net::Model::Nano(_) => panic!("--fast needs a PAWN net (PAWN1/PAWN2)"),
+        };
+        use std::time::Instant;
+        let (mut solved, mut nn_total, mut vetoed_total, mut mate_total) = (0usize, 0usize, 0usize, 0usize);
+        let mut times_ms: Vec<f64> = Vec::new();
+        let mut misses: Vec<String> = Vec::new();
+        for row in rows {
+            let board: cozy_chess::Board = row.fen.parse().expect("bad fen");
+            let hist = HistoryBoard::from_board(board.clone());
+            let mut ctx = fast_search::EvalCtx::new(pn, fast_search::DEFAULT_CACHE_CAP);
+            let t = Instant::now();
+            let (pick, st) = match mode {
+                "a" => fast_search::search_a(&mut ctx, Some(&hist), &board, &fast_search::SearchAOptions::default()),
+                "b" => {
+                    let mut o = fast_search::SearchBOptions::default();
+                    o.budget_nn = fast_budget;
+                    fast_search::search_b(&mut ctx, Some(&hist), &board, &o)
+                }
+                other => panic!("bad --fast={other} (want a|b|off)"),
+            };
+            times_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            nn_total += st.nn_evals;
+            vetoed_total += st.vetoed;
+            mate_total += st.mate_move as usize;
+            let want: Vec<cozy_chess::Move> =
+                row.want.iter().filter_map(|tok| resolve(&board, tok)).collect();
+            let ok = match pick {
+                Some(b) if !want.is_empty() => {
+                    if row.avoid { !want.contains(&b) } else { want.contains(&b) }
+                }
+                _ => false,
+            };
+            if ok {
+                solved += 1;
+            } else {
+                misses.push(row.fen.clone());
+            }
+        }
+        if let Some(p) = miss_out {
+            std::fs::write(&p, misses.join("\n") + if misses.is_empty() { "" } else { "\n" })
+                .expect("write misses");
+        }
+        let n = rows.len();
+        times_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let med = if n > 0 { times_ms[n / 2] } else { 0.0 };
+        let p95 = if n > 0 { times_ms[(n * 95 / 100).min(n - 1)] } else { 0.0 };
+        println!("fast-{mode} {epdp}: solved={solved}/{n} ({}%) avg_nn={:.2} median_ms={med:.2} p95_ms={p95:.2} mate_moves={mate_total} vetoed={vetoed_total}",
+            100 * solved / n.max(1), nn_total as f64 / n.max(1) as f64);
+        return;
+    }
     // --local serves the FiLM deepest head + cond gather on this net
     // (required for distill nets: the GPU server loads plain archs only).
     // Remote keeps the factorized protocol.
-    let eval = if local {
-        search::AnyEval::Local(search::ScalarEval { net: &nn })
+    let eval = if local || nn.is_pawn() {
+        search::local_eval(&nn)
     } else {
         let _ = &nn; // eval runs server-side; loader validates the artifact
         search::AnyEval::Remote(search::ServerEval::connect(&server).expect("eval server"))

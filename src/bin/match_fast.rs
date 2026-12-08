@@ -1,0 +1,354 @@
+//! Parallel Stockfish match runner for fast-search modes (docs/09 §10.5).
+//!
+//! Plays paired-color games from startpos: model (searchless / Search A /
+//! Search B over a loaded PAWN net) vs Stockfish at `UCI_LimitStrength`
+//! levels, 50 ms/move. Opening plies are temperature-sampled for variety
+//! (pawn `play.py` protocol); midgame moves are the deterministic search
+//! choice. Per-game records (JSONL, python-audit compatible) carry W/D/L,
+//! termination, final FEN and move list; the summary reports per-level
+//! score/perf, threefold-draw %, avg NN evals/move and model ms/move, and
+//! an MLE Elo on the SF scale (raw; run `audit_repetitions.py` for the
+//! repetition-corrected number).
+//!
+//! Usage: `match_fast <net.bin> --mode=a|b|searchless [--levels 1600 1900 2200 2500]`
+//!   `[--games=100] [--workers=8] [--stockfish=path] [--movetime-ms=50]`
+//!   `[--fast-budget=16] [--open-plies=8] [--temp=0.5] [--out=path.jsonl]` (`--games` is per level)
+
+use cozy_chess::{Board, Color};
+use linn::fast_search::{self, EvalCtx};
+use linn::pawn_net::{self, PawnNet};
+use linn::HistoryBoard;
+use rayon::prelude::*;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
+use std::time::Instant;
+
+// ---------- minimal UCI client ----------
+
+struct Sf {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl Sf {
+    fn spawn(path: &str, level: i32) -> Sf {
+        let mut child = Command::new(path)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .spawn().unwrap_or_else(|e| panic!("spawn stockfish {path}: {e}"));
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut sf = Sf { child, stdin, stdout };
+        sf.cmd("uci");
+        sf.until("uciok");
+        sf.cmd(&format!("setoption name UCI_LimitStrength value true"));
+        sf.cmd(&format!("setoption name UCI_Elo value {level}"));
+        sf.cmd("setoption name Threads value 1");
+        sf.cmd("setoption name Hash value 16");
+        sf.cmd("isready");
+        sf.until("readyok");
+        sf
+    }
+
+    fn cmd(&mut self, s: &str) {
+        writeln!(self.stdin, "{s}").expect("sf write");
+        self.stdin.flush().expect("sf flush");
+    }
+
+    fn until(&mut self, needle: &str) {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = self.stdout.read_line(&mut line).expect("sf read");
+            assert!(n > 0, "stockfish died waiting for {needle}");
+            if line.contains(needle) {
+                break;
+            }
+        }
+    }
+
+    fn bestmove_token(&mut self, moves_uci: &[String], movetime_ms: u32) -> String {
+        let mut pos = String::from("position startpos");
+        if !moves_uci.is_empty() {
+            pos.push_str(" moves ");
+            pos.push_str(&moves_uci.join(" "));
+        }
+        self.cmd(&pos);
+        self.cmd(&format!("go movetime {movetime_ms}"));
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = self.stdout.read_line(&mut line).expect("sf read");
+            assert!(n > 0, "stockfish died during search");
+            if let Some(rest) = line.trim().strip_prefix("bestmove ") {
+                return rest.split_whitespace().next().unwrap_or("(none)").to_string();
+            }
+        }
+    }
+
+    fn quit(mut self) {
+        let _ = writeln!(self.stdin, "quit");
+        let _ = self.stdin.flush();
+        let _ = self.child.wait();
+    }
+}
+
+// ---------- tiny deterministic RNG (opening sampling) ----------
+
+struct Rng(u64);
+impl Rng {
+    fn next_u64(&mut self) -> u64 {
+        let mut z = self.0.wrapping_add(0x9E3779B97F4A7C15);
+        self.0 = z;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5BB);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^ (z >> 31)
+    }
+    fn next_f32(&mut self) -> f32 {
+        (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
+    }
+}
+
+fn sample_opening(ctx: &mut EvalCtx, board: &Board, legal: &[cozy_chess::Move], temp: f32, rng: &mut Rng) -> cozy_chess::Move {
+    let ev = ctx.eval_one(board, legal);
+    if temp <= 0.0 {
+        let i = ev.logits.iter().enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0;
+        return legal[i];
+    }
+    let w: Vec<f32> = ev.probs.iter().map(|p| p.powf(1.0 / temp)).collect();
+    let s: f32 = w.iter().sum();
+    let mut r = rng.next_f32() * s;
+    for (i, x) in w.iter().enumerate() {
+        r -= *x;
+        if r <= 0.0 {
+            return legal[i];
+        }
+    }
+    legal[w.len() - 1]
+}
+
+// ---------- game ----------
+
+#[derive(Clone, Debug)]
+struct Task { idx: usize, level: i32, model_white: bool }
+
+#[derive(Debug)]
+struct GameOut {
+    idx: usize,
+    level: i32,
+    model_white: bool,
+    res: &'static str,        // absolute 1-0 / 0-1 / 1/2-1/2
+    termination: &'static str,
+    final_fen: String,
+    moves: Vec<String>,
+    model_moves: usize,
+    nn_evals: usize,
+    model_ms: f64,
+}
+
+fn play_game(
+    net: &Arc<PawnNet>, task: &Task, mode: &str, sf_path: &str,
+    movetime_ms: u32, fast_budget: usize, open_plies: usize, temp: f32, seed: u64,
+) -> GameOut {
+    let mut sf = Sf::spawn(sf_path, task.level);
+    let mut hist = HistoryBoard::startpos();
+    let mut ctx = EvalCtx::new(net, fast_search::DEFAULT_CACHE_CAP);
+    let mut rng = Rng(seed ^ (task.idx as u64).wrapping_mul(0xD1B54A32D192ED03));
+    let mut moves_uci: Vec<String> = Vec::new();
+    let (mut nn_total, mut model_moves, mut model_ms) = (0usize, 0usize, 0.0f64);
+    let opts_a = fast_search::SearchAOptions::default();
+    let mut opts_b = fast_search::SearchBOptions::default();
+    opts_b.budget_nn = fast_budget;
+
+    while hist.plies() < 400 {
+        use linn::board::GameOutcome;
+        if hist.outcome() != GameOutcome::Ongoing {
+            break;
+        }
+        let board = hist.board().clone();
+        let stm_white = board.side_to_move() == Color::White;
+        let mv = if stm_white == task.model_white {
+            let legal = hist.legal_moves();
+            let t = Instant::now();
+            let evals_before = ctx.nn_evals;
+            let pick = if (hist.plies() as usize) < open_plies {
+                Some(sample_opening(&mut ctx, &board, &legal, temp, &mut rng))
+            } else {
+                match mode {
+                    "a" => fast_search::search_a(&mut ctx, Some(&hist), &board, &opts_a).0,
+                    "b" => fast_search::search_b(&mut ctx, Some(&hist), &board, &opts_b).0,
+                    _ => fast_search::searchless_move(&mut ctx, Some(&hist), &board).0,
+                }
+            };
+            nn_total += ctx.nn_evals - evals_before;
+            model_moves += 1;
+            model_ms += t.elapsed().as_secs_f64() * 1000.0;
+            pick.expect("model returned no move in a live position")
+        } else {
+            let tok = sf.bestmove_token(&moves_uci, movetime_ms);
+            cozy_chess::util::parse_uci_move(&board, &tok)
+                .unwrap_or_else(|_| panic!("SF bestmove {tok} unparseable at {}", board))
+        };
+        moves_uci.push(cozy_chess::util::display_uci_move(&board, mv).to_string());
+        hist.play(mv);
+    }
+    sf.quit();
+
+    use linn::board::GameOutcome;
+    let (res_static, term_static): (&'static str, &'static str) = match hist.outcome() {
+        GameOutcome::WhiteWins => ("1-0", "checkmate"),
+        GameOutcome::BlackWins => ("0-1", "checkmate"),
+        GameOutcome::Draw("threefold") => ("1/2-1/2", "threefold_repetition"),
+        GameOutcome::Draw("fifty-move") => ("1/2-1/2", "fifty_move"),
+        GameOutcome::Draw("material") => ("1/2-1/2", "insufficient_material"),
+        GameOutcome::Draw(_) => ("1/2-1/2", "stalemate"),
+        GameOutcome::Ongoing => ("1/2-1/2", "move_cap"),
+    };
+    GameOut {
+        idx: task.idx, level: task.level, model_white: task.model_white,
+        res: res_static, termination: term_static,
+        final_fen: hist.board().to_string(), moves: moves_uci,
+        model_moves, nn_evals: nn_total, model_ms,
+    }
+}
+
+fn mle_elo(results: &[(i32, f64, usize)]) -> i32 {
+    let mut best = 0i32;
+    let mut best_ll = f64::NEG_INFINITY;
+    for r in 600..3400 {
+        let mut ll = 0.0f64;
+        for &(opp, s, n) in results {
+            let p = 1.0 / (1.0 + 10f64.powf((opp - r) as f64 / 400.0));
+            ll += n as f64 * (s * p.ln() + (1.0 - s) * (1.0 - p).ln());
+        }
+        if ll > best_ll {
+            best_ll = ll;
+            best = r;
+        }
+    }
+    best
+}
+
+fn arg_flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter().position(|a| a == name)
+        .map(|i| args[i + 1].as_str())
+        .or_else(|| args.iter().find_map(|a| a.strip_prefix(&format!("{name}="))))
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        eprintln!("usage: match_fast <net.bin> --mode=a|b|searchless [--levels 1600 1900 2200 2500] [--games=100] [--workers=8] [--stockfish=path] [--movetime-ms=50] [--fast-budget=16] [--open-plies=8] [--temp=0.5] [--out=path]");
+        std::process::exit(2);
+    }
+    let net_path = args[1].clone();
+    let mode = arg_flag(&args, "--mode").unwrap_or("searchless").to_string();
+    assert!(["a", "b", "searchless"].contains(&mode.as_str()), "bad --mode {mode}");
+    let levels: Vec<i32> = {
+        // --levels takes every following non-flag token (or =1600,1900,...).
+        let mut lv: Vec<i32> = Vec::new();
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--levels" {
+                let mut j = i + 1;
+                while j < args.len() && !args[j].starts_with("--") {
+                    lv.push(args[j].parse().expect("bad level"));
+                    j += 1;
+                }
+                break;
+            }
+            if let Some(v) = args[i].strip_prefix("--levels=") {
+                lv = v.split(',').map(|x| x.parse().expect("bad level")).collect();
+                break;
+            }
+            i += 1;
+        }
+        if lv.is_empty() { vec![1600, 1900, 2200, 2500] } else { lv }
+    };
+    let games: usize = arg_flag(&args, "--games").and_then(|s| s.parse().ok()).unwrap_or(100);
+    let workers: usize = arg_flag(&args, "--workers").and_then(|s| s.parse().ok()).unwrap_or(8);
+    let movetime_ms: u32 = arg_flag(&args, "--movetime-ms").and_then(|s| s.parse().ok()).unwrap_or(50);
+    let fast_budget: usize = arg_flag(&args, "--fast-budget").and_then(|s| s.parse().ok()).unwrap_or(16);
+    let open_plies: usize = arg_flag(&args, "--open-plies").and_then(|s| s.parse().ok()).unwrap_or(8);
+    let temp: f32 = arg_flag(&args, "--temp").and_then(|s| s.parse().ok()).unwrap_or(0.5);
+    let seed: u64 = arg_flag(&args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let sf_path = arg_flag(&args, "--stockfish")
+        .unwrap_or("/tmp/opencode/sf19/stockfish/stockfish-linux-x86-64-universal").to_string();
+    let out_path = arg_flag(&args, "--out").map(str::to_string);
+
+    let net = match pawn_net::Model::load(&net_path).expect("load net") {
+        pawn_net::Model::Pawn(pn) => Arc::new(pn),
+        pawn_net::Model::Nano(_) => panic!("match_fast needs a PAWN net"),
+    };
+    let mut tasks: Vec<Task> = Vec::new();
+    let mut idx = 0usize;
+    for &level in &levels {
+        for g in 0..games {
+            tasks.push(Task { idx, level, model_white: g % 2 == 0 });
+            idx += 1;
+        }
+    }
+    println!("match_fast mode={mode} games/level={games} levels={levels:?} workers={workers} movetime={movetime_ms}ms");
+    let t0 = Instant::now();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
+    let results: Vec<GameOut> = pool.install(|| {
+        tasks.par_iter().map(|task| {
+            play_game(&net, task, &mode, &sf_path, movetime_ms, fast_budget, open_plies, temp, seed)
+        }).collect()
+    });
+    let elapsed = t0.elapsed().as_secs_f64();
+    println!("played {} games in {elapsed:.0}s", results.len());
+
+    if let Some(p) = &out_path {
+        let mut sorted: Vec<&GameOut> = results.iter().collect();
+        sorted.sort_by_key(|r| r.idx);
+        let mut f = std::fs::File::create(p).expect("create out");
+        for r in &sorted {
+            writeln!(f, "{}", serde_json::json!({
+                "level": r.level, "model_white": r.model_white, "res": r.res,
+                "termination": r.termination, "final_fen": r.final_fen,
+                "plies": r.moves.len(), "moves": r.moves,
+                "nn_evals": r.nn_evals, "model_ms": r.model_ms,
+            })).expect("write out");
+        }
+        println!("wrote {p}");
+    }
+
+    // Summary per level.
+    let mut mle_input: Vec<(i32, f64, usize)> = Vec::new();
+    let mut tot_rep = 0usize;
+    for &level in &levels {
+        let sub: Vec<&GameOut> = results.iter().filter(|r| r.level == level).collect();
+        let (mut w, mut d, mut l) = (0usize, 0usize, 0usize);
+        let mut rep = 0usize;
+        let (mut nn, mut mm, mut ms) = (0usize, 0usize, 0.0f64);
+        for r in &sub {
+            let model_won = (r.model_white && r.res == "1-0") || (!r.model_white && r.res == "0-1");
+            if r.res == "1/2-1/2" {
+                d += 1;
+                if r.termination == "threefold_repetition" { rep += 1; }
+            } else if model_won {
+                w += 1;
+            } else {
+                l += 1;
+            }
+            nn += r.nn_evals;
+            mm += r.model_moves;
+            ms += r.model_ms;
+        }
+        tot_rep += rep;
+        let n = sub.len().max(1);
+        let score = (w as f64 + 0.5 * d as f64) / n as f64;
+        let perf = level as f64 + 400.0 * (score.max(1e-3) / (1.0 - score).max(1e-3)).log10();
+        println!("vs SF {level}: +{w} ={d} -{l} score {score:.3} perf {perf:.0} threefold {rep}/{n} ({:.0}%) avg_nn/move {:.2} model_ms/move {:.1}",
+            100.0 * rep as f64 / n as f64,
+            nn as f64 / mm.max(1) as f64, ms / mm.max(1) as f64);
+        mle_input.push((level, score, sub.len()));
+    }
+    println!("total threefold: {tot_rep}/{} ({:.1}%)", results.len(),
+        100.0 * tot_rep as f64 / results.len().max(1) as f64);
+    let _ = std::io::stdout().flush();
+    println!("estimated Elo (SF scale, raw): {}", mle_elo(&mle_input));
+}

@@ -53,6 +53,13 @@ impl HistoryBoard {
         self.plies
     }
 
+    /// How many times `b` already occurs in game history (0 = never).
+    /// A move leading to `b` creates occurrence `count + 1`; fast-search's
+    /// winning-repetition guard uses this (docs/09 §10.4.2).
+    pub fn repetition_count(&self, b: &Board) -> u8 {
+        self.seen.get(&hash_board(b)).copied().unwrap_or(0)
+    }
+
     /// All legal moves. Zero allocs beyond the returned Vec (caller reuses).
     pub fn legal_moves(&self) -> Vec<Move> {
         let mut v = Vec::with_capacity(32);

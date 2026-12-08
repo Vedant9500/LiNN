@@ -58,7 +58,7 @@
 //!   adjudicates — same rule, narrower implementation.
 
 use cozy_chess::{Color, Move};
-use linn::{net, openings, policy, search, GameOutcome, HistoryBoard};
+use linn::{openings, pawn_net, policy, search, GameOutcome, HistoryBoard};
 use std::sync::mpsc;
 
 struct Spec {
@@ -181,7 +181,7 @@ struct Done {
 #[allow(clippy::too_many_arguments)]
 fn choose_move(
     board: &cozy_chess::Board,
-    nn: &net::Nano,
+    nn: &pawn_net::Model,
     searcher: Option<&mut search::Searcher<search::AnyEval<'_>>>,
     use_search: bool,
     rng: &mut policy::XorShift64,
@@ -210,10 +210,7 @@ fn choose_move(
         };
         return (dist[i].0, Some(stats));
     }
-    let black_stm = board.side_to_move() == Color::Black;
-    let depth = if nn.n_depths > 0 { Some(nn.deepest_head()) } else { None };
-    let full = nn.forward_full(&net::encode_planes(board), depth);
-    let mut logits = nn.legal_logits_full(&full, black_stm, board, &legal);
+    let mut logits = nn.eval_legal(board, &legal, false).0;
     let i = if t <= 0.0 {
         policy::argmax_index(&logits)
     } else {
@@ -288,9 +285,9 @@ fn move_uci(mv: Move) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn play_one(
-    nn: &net::Nano,
+    nn: &pawn_net::Model,
     server: &str,
-    opp: Option<(&net::Nano, &str)>,
+    opp: Option<(&pawn_net::Model, &str)>,
     spec: &Spec,
     cfg: &Cfg,
     book: &[BookLine],
@@ -354,8 +351,8 @@ fn play_one(
         value_head: cfg.value_head,
     };
     let mk_searcher_main = || {
-        let eval = if cfg.local {
-            search::AnyEval::Local(search::ScalarEval { net: nn })
+        let eval = if cfg.local || nn.is_pawn() {
+            search::local_eval(nn)
         } else {
             search::AnyEval::Remote(search::ServerEval::connect(server).expect("eval server"))
         };
@@ -370,8 +367,8 @@ fn play_one(
     let mut searcher_opp = opp
         .filter(|_| (spec.wsearch && white_opp) || (spec.bsearch && black_opp))
         .map(|(onn, osrv)| {
-            let eval = if cfg.local {
-                search::AnyEval::Local(search::ScalarEval { net: onn })
+            let eval = if cfg.local || onn.is_pawn() {
+                search::local_eval(onn)
             } else {
                 search::AnyEval::Remote(search::ServerEval::connect(osrv).expect("eval server"))
             };
@@ -765,8 +762,8 @@ fn main() {
         resign_streak,
         resign_min_ply,
     };
-    let nn = net::Nano::load(&path).expect("load net");
-    let opp_nn = opp_net.as_ref().map(|p| net::Nano::load(p).expect("load opp net"));
+    let nn = pawn_net::Model::load(&path).expect("load net");
+    let opp_nn = opp_net.as_ref().map(|p| pawn_net::Model::load(p).expect("load opp net"));
     let opp_srv = opp_server.unwrap_or_else(|| server.clone());
     // Stream progress: consume results INSIDE the scope (as games finish)
     // so long runs print every game instead of going silent for hours.

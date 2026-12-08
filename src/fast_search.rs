@@ -1,0 +1,951 @@
+//! Fast non-MCTS hybrid search over the Track B pawn net (docs/09 §10.4–10.5).
+//!
+//! Shared primitives (zero false positives, all exact):
+//! 1. Iterative-deepening mate oracle over checks/evasions only, hard node cap.
+//! 2. Winning threefold-repetition guard (`wp_root > 0.65`).
+//! 3. Bounded direct-mapped NN cache keyed by `board.hash()` storing only raw
+//!    net outputs (value logit/wp + per-legal-move logits) — never search Q.
+//! 4. Zero-cost forced-node fast-forward (single legal move or terminal).
+//!
+//! Searches (both race in `tactics --fast=`, `match_fast`):
+//! - **A**: tight batched 1→2-ply surprise-gated beam (`forward_batch_seq`).
+//! - **B**: tiny batched best-first PUCT (≤16 NN evals) + exact minimax backup.
+//!
+//! All values are win probabilities. `wp` is always from the perspective of
+//! the side to move at that node unless named `_root` (root side to move).
+
+use cozy_chess::{Board, Move, Piece};
+use crate::board::HistoryBoard;
+use crate::pawn_net::PawnNet;
+
+pub const DEFAULT_MATE_NODE_CAP: u64 = 2000;
+pub const DEFAULT_CACHE_CAP: usize = 8192;
+pub const WINNING_REP_WP: f32 = 0.65;
+
+pub fn legal_moves(board: &Board) -> Vec<Move> {
+    let mut v = Vec::with_capacity(40);
+    board.generate_moves(|pm| { v.extend(pm); false });
+    v
+}
+
+pub fn play(board: &Board, mv: Move) -> Board {
+    let mut b = board.clone();
+    b.play_unchecked(mv);
+    b
+}
+
+pub fn in_check(board: &Board) -> bool {
+    board.checkers().0 != 0
+}
+
+pub fn gives_check(board: &Board, mv: Move) -> bool {
+    in_check(&play(board, mv))
+}
+
+/// Win prob for the side to move if the position is terminal, else None.
+pub fn terminal_wp_stm(board: &Board, legal: &[Move]) -> Option<f32> {
+    if legal.is_empty() {
+        return Some(if in_check(board) { -1.0 } else { 0.0 });
+    }
+    if board.halfmove_clock() >= 100 || crate::board::insufficient_material(board) {
+        return Some(0.0);
+    }
+    None
+}
+
+pub fn is_capture(board: &Board, mv: Move) -> bool {
+    // Legal pawn diagonals are always captures (incl. en passant).
+    let moved = board.piece_on(mv.from);
+    if moved == Some(Piece::Pawn) && mv.from.file() != mv.to.file() {
+        return true;
+    }
+    matches!((board.piece_on(mv.to), board.color_on(mv.to)),
+             (Some(_), c) if c != Some(board.side_to_move()))
+}
+
+pub fn piece_value_cp(piece: Piece) -> i32 {
+    match piece {
+        Piece::Pawn => 100, Piece::Knight => 300, Piece::Bishop => 320,
+        Piece::Rook => 500, Piece::Queen => 900, Piece::King => 20000,
+    }
+}
+
+/// One-ply static-exchange approximation: victim value minus our moving
+/// piece's value when any legal recapture exists on the target square.
+/// Negative = losing swap. (Deeper swaps ignored; used only to rank the
+/// sharpest non-policy reply in Search A.)
+pub fn see_approx_cp(board: &Board, mv: Move) -> i32 {
+    if !is_capture(board, mv) {
+        return i32::MIN / 2;
+    }
+    let victim = if board.piece_on(mv.to).is_some() {
+        piece_value_cp(board.piece_on(mv.to).unwrap())
+    } else { 100 }; // en passant pawn
+    let mover_val = match mv.promotion {
+        Some(p) => piece_value_cp(p),
+        None => board.piece_on(mv.from).map(piece_value_cp).unwrap_or(0),
+    };
+    let after = play(board, mv);
+    let recaptured = legal_moves(&after).iter()
+        .any(|r| r.to == mv.to && is_capture(&after, *r));
+    if recaptured { victim - mover_val } else { victim }
+}
+
+// ---------- 1. mate oracle ----------
+
+fn mate_in(board: &Board, n: u8, nodes: &mut u64, cap: u64) -> Option<Move> {
+    if n == 0 || *nodes >= cap {
+        return None;
+    }
+    for mv in legal_moves(board) {
+        if *nodes >= cap {
+            return None;
+        }
+        let child = play(board, mv);
+        if !in_check(&child) {
+            continue;
+        }
+        *nodes += 1;
+        let replies = legal_moves(&child);
+        if replies.is_empty() {
+            return Some(mv); // checkmate
+        }
+        if n == 1 {
+            continue;
+        }
+        // Every evasion must still allow mate within n-1.
+        let mut all = true;
+        for r in replies {
+            if mate_in(&play(&child, r), n - 1, nodes, cap).is_none() {
+                all = false;
+                break;
+            }
+        }
+        if all {
+            return Some(mv);
+        }
+    }
+    None
+}
+
+/// Iterative deepening mate-in-1, then 2, then 3 (checks/evasions only).
+/// Returns (move, oracle nodes used). Hard cap bounds worst-case latency.
+pub fn find_forced_mate_nodes(board: &Board, max_mate_in: u8, cap: u64) -> (Option<Move>, u64) {
+    let mut nodes = 0u64;
+    for n in 1..=max_mate_in.min(3) {
+        if let Some(m) = mate_in(board, n, &mut nodes, cap) {
+            return (Some(m), nodes);
+        }
+        if nodes >= cap {
+            break;
+        }
+    }
+    (None, nodes)
+}
+
+pub fn find_forced_mate(board: &Board, max_mate_in: u8, cap: u64) -> Option<Move> {
+    find_forced_mate_nodes(board, max_mate_in, cap).0
+}
+
+/// True when the side to move on `board_after` (the opponent) has a forced
+/// mate within `max_mate_in` — used as a hard root-move veto.
+pub fn allows_forced_mate(board_after: &Board, max_mate_in: u8, cap: u64) -> bool {
+    find_forced_mate(board_after, max_mate_in, cap).is_some()
+}
+
+// ---------- 3. NN cache (raw outputs only) ----------
+
+pub struct CachedEval {
+    pub val_logit: f32,
+    pub wp: f32,
+    pub logits: Vec<(Move, f32)>, // all legal moves of the cached board
+}
+
+pub struct NnCache {
+    slots: Vec<Option<(u64, CachedEval)>>,
+    mask: usize,
+}
+
+impl NnCache {
+    pub fn new(cap: usize) -> Self {
+        let cap = cap.max(16).next_power_of_two();
+        Self { slots: (0..cap).map(|_| None).collect(), mask: cap - 1 }
+    }
+    pub fn get(&self, hash: u64) -> Option<&CachedEval> {
+        match &self.slots[(hash as usize) & self.mask] {
+            Some((h, e)) if *h == hash => Some(e),
+            _ => None,
+        }
+    }
+    pub fn put(&mut self, hash: u64, eval: CachedEval) {
+        self.slots[(hash as usize) & self.mask] = Some((hash, eval));
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EvalOut {
+    pub wp: f32,          // stm win prob
+    pub val_logit: f32,
+    pub logits: Vec<f32>, // aligned with the caller's legal list
+    pub probs: Vec<f32>,
+}
+
+fn softmax(logits: &[f32]) -> Vec<f32> {
+    if logits.is_empty() {
+        return Vec::new();
+    }
+    let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let exps: Vec<f32> = logits.iter().map(|l| (l - mx).exp()).collect();
+    let s: f32 = exps.iter().sum();
+    exps.iter().map(|e| e / s).collect()
+}
+
+/// Evaluation context: pawn net + bounded raw-output cache + counters.
+/// One context per game/search-move tree-burst; `nn_evals` counts only
+/// true forwards (cache misses), so budgets are honest eval counts.
+pub struct EvalCtx<'a> {
+    pub net: &'a PawnNet,
+    pub cache: NnCache,
+    pub nn_evals: usize,
+    pub cache_hits: usize,
+}
+
+impl<'a> EvalCtx<'a> {
+    pub fn new(net: &'a PawnNet, cache_cap: usize) -> Self {
+        Self { net, cache: NnCache::new(cache_cap), nn_evals: 0, cache_hits: 0 }
+    }
+
+    fn align(cached: &CachedEval, legal: &[Move]) -> Option<Vec<f32>> {
+        let mut out = Vec::with_capacity(legal.len());
+        for m in legal {
+            let l = cached.logits.iter().find(|(cm, _)| cm == m).map(|(_, l)| *l)?;
+            out.push(l);
+        }
+        Some(out)
+    }
+
+    /// Evaluate boards (batched sequential forwards for cache misses only).
+    pub fn eval_batch(&mut self, boards: &[Board], legals: &[Vec<Move>]) -> Vec<EvalOut> {
+        assert_eq!(boards.len(), legals.len());
+        let mut out: Vec<Option<EvalOut>> = Vec::with_capacity(boards.len());
+        let mut miss_idx: Vec<usize> = Vec::new();
+        for (i, (b, legal)) in boards.iter().zip(legals.iter()).enumerate() {
+            match self.cache.get(b.hash()) {
+                Some(c) => match Self::align(c, legal) {
+                    Some(logits) => {
+                        self.cache_hits += 1;
+                        let probs = softmax(&logits);
+                        out.push(Some(EvalOut { wp: c.wp, val_logit: c.val_logit, logits, probs }));
+                    }
+                    None => { out.push(None); miss_idx.push(i); }
+                },
+                None => { out.push(None); miss_idx.push(i); }
+            }
+        }
+        if !miss_idx.is_empty() {
+            let miss_boards: Vec<Board> = miss_idx.iter().map(|&i| boards[i].clone()).collect();
+            let fwds = self.net.forward_batch_seq(&miss_boards);
+            self.nn_evals += miss_idx.len();
+            for (k, &i) in miss_idx.iter().enumerate() {
+                let fwd = &fwds[k];
+                let logits = self.net.legal_logits(fwd, &boards[i], &legals[i]);
+                let probs = softmax(&logits);
+                self.cache.put(boards[i].hash(), CachedEval {
+                    val_logit: fwd.val_logit, wp: fwd.wp,
+                    logits: legals[i].iter().cloned().zip(logits.iter().cloned()).collect(),
+                });
+                out[i] = Some(EvalOut { wp: fwd.wp, val_logit: fwd.val_logit, logits, probs });
+            }
+        }
+        out.into_iter().map(Option::unwrap).collect()
+    }
+
+    pub fn eval_one(&mut self, board: &Board, legal: &[Move]) -> EvalOut {
+        self.eval_batch(std::slice::from_ref(board), std::slice::from_ref(&legal.to_vec()))
+            .pop().unwrap()
+    }
+}
+
+// ---------- shared stats / guards ----------
+
+#[derive(Clone, Debug, Default)]
+pub struct FastStats {
+    pub nn_evals: usize,
+    pub cache_hits: usize,
+    pub mate_oracle_nodes: u64,
+    pub mate_move: bool,
+    pub vetoed: usize,
+    pub repetition_guard: bool,
+    pub early_exit: bool,
+    pub forced_nodes: usize,
+    pub expansions: usize,
+}
+
+impl FastStats {
+    fn from_ctx(ctx: &EvalCtx, start_evals: usize, start_hits: usize) -> Self {
+        Self { nn_evals: ctx.nn_evals - start_evals, cache_hits: ctx.cache_hits - start_hits, ..Default::default() }
+    }
+}
+
+/// Winning-repetition guard: pick argmax, but when winning (wp_root > 0.65)
+/// prefer the best non-repeating move over a repeating argmax (unless every
+/// non-repeating alternative is mate-losing). Returns (index, applied).
+fn guard_pick(
+    history: Option<&HistoryBoard>, board: &Board, wp_root: f32, rep_wp: f32,
+    scored: &[(Move, f32)],
+) -> (usize, bool) {
+    let best = scored.iter().enumerate()
+        .max_by(|a, b| a.1 .1.partial_cmp(&b.1 .1).unwrap())
+        .map(|(i, _)| i).unwrap_or(0);
+    let Some(h) = history else { return (best, false) };
+    if wp_root <= rep_wp {
+        return (best, false);
+    }
+    let repeats: Vec<bool> = scored.iter().map(|(m, _)| h.repetition_count(&play(board, *m)) >= 1).collect();
+    if !repeats[best] {
+        return (best, false);
+    }
+    let nonrep_best = scored.iter().enumerate()
+        .filter(|(i, _)| !repeats[*i])
+        .filter(|(_, (_, s))| *s > -0.999)
+        .max_by(|a, b| a.1 .1.partial_cmp(&b.1 .1).unwrap())
+        .map(|(i, _)| i);
+    match nonrep_best {
+        Some(i) => (i, true),
+        None => (best, false),
+    }
+}
+
+/// Result of advancing single-legal-move forced nodes without NN evals.
+pub struct Resolved {
+    pub board: Board,
+    pub plies: u32,
+    pub terminal_wp: Option<f32>,
+}
+
+pub fn resolve_forced(mut board: Board) -> Resolved {
+    let mut plies = 0u32;
+    loop {
+        let legal = legal_moves(&board);
+        if let Some(wp) = terminal_wp_stm(&board, &legal) {
+            return Resolved { board, plies, terminal_wp: Some(wp) };
+        }
+        if legal.len() == 1 {
+            board = play(&board, legal[0]);
+            plies += 1;
+            continue;
+        }
+        return Resolved { board, plies, terminal_wp: None };
+    }
+}
+
+/// Convert a leaf wp (stm at leaf) to root-stm perspective by ply parity.
+fn root_persp(wp_stm_at_node: f32, plies_from_root: u32) -> f32 {
+    if plies_from_root % 2 == 0 { wp_stm_at_node } else { 1.0 - wp_stm_at_node }
+}
+
+fn sorted_order(logits: &[f32]) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..logits.len()).collect();
+    idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
+    idx
+}
+
+// ---------- Search A: batched 1->2 ply surprise-gated beam ----------
+
+#[derive(Clone, Debug)]
+pub struct SearchAOptions {
+    pub top_k: usize,
+    pub finalists: usize,
+    pub surprise_margin: f32,
+    pub clean_margin: f32,
+    pub early_p1: f32,
+    pub mate_node_cap: u64,
+    pub rep_wp: f32,
+}
+
+impl Default for SearchAOptions {
+    fn default() -> Self {
+        Self { top_k: 3, finalists: 2, surprise_margin: 0.15, clean_margin: 0.05,
+               early_p1: 0.85, mate_node_cap: DEFAULT_MATE_NODE_CAP, rep_wp: WINNING_REP_WP }
+    }
+}
+
+struct CandA {
+    mv: Move,
+    child: Board,
+    child_legal: Vec<Move>,
+    child_term: Option<f32>,
+    child_wp: f32,
+    child_eval: Option<EvalOut>,
+    value_us: f32,
+    vetoed: bool,
+}
+
+pub fn search_a(
+    ctx: &mut EvalCtx, history: Option<&HistoryBoard>, board: &Board, opts: &SearchAOptions,
+) -> (Option<Move>, FastStats) {
+    let (s_evals, s_hits) = (ctx.nn_evals, ctx.cache_hits);
+    let mut stats = FastStats::from_ctx(ctx, s_evals, s_hits);
+
+    let (mate_mv, nodes) = find_forced_mate_nodes(board, 3, opts.mate_node_cap);
+    stats.mate_oracle_nodes += nodes;
+    if let Some(m) = mate_mv {
+        stats.mate_move = true;
+        return (Some(m), stats);
+    }
+    let legal = legal_moves(board);
+    if legal.is_empty() {
+        return (None, stats);
+    }
+    if legal.len() == 1 {
+        stats.forced_nodes += 1;
+        return (Some(legal[0]), stats);
+    }
+
+    let root_eval = ctx.eval_one(board, &legal);
+    let wp_root = root_eval.wp;
+    let order = sorted_order(&root_eval.logits);
+    let p1 = root_eval.probs[order[0]];
+
+    // Early exit: confident prior and no tactical triggers at the root.
+    let quiet = !in_check(board)
+        && !legal.iter().any(|&m| gives_check(board, m))
+        && !legal.iter().any(|&m| is_capture(board, m));
+    if p1 >= opts.early_p1 && quiet {
+        stats.early_exit = true;
+        let scored: Vec<(Move, f32)> = order[..2].iter().map(|&i| (legal[i], root_eval.logits[i])).collect();
+        let (pick, applied) = guard_pick(history, board, wp_root, opts.rep_wp, &scored);
+        stats.repetition_guard = applied;
+        stats.nn_evals = ctx.nn_evals - s_evals;
+        stats.cache_hits = ctx.cache_hits - s_hits;
+        return (Some(scored[pick].0), stats);
+    }
+
+    // Pass 1 candidates: top-K priors, minus mate-vetoed.
+    let mut cands: Vec<CandA> = Vec::new();
+    for &i in order.iter().take(opts.top_k) {
+        let mv = legal[i];
+        let child = play(board, mv);
+        let child_legal = legal_moves(&child);
+        let child_term = terminal_wp_stm(&child, &child_legal);
+        let vetoed = child_term.is_none() && allows_forced_mate(&child, 3, opts.mate_node_cap);
+        if vetoed {
+            stats.vetoed += 1;
+        }
+        cands.push(CandA { mv, child, child_legal,
+                           child_term, child_wp: 0.0, child_eval: None,
+                           value_us: 0.0, vetoed });
+    }
+    if cands.iter().all(|c| c.vetoed) {
+        for c in &mut cands { c.vetoed = false; } // all mated: no veto applies
+    }
+    let surv: Vec<usize> = (0..cands.len()).filter(|&i| !cands[i].vetoed).collect();
+
+    // Pass 1: batch-evaluate surviving children.
+    let (b_boards, b_legals, b_pos): (Vec<Board>, Vec<Vec<Move>>, Vec<usize>) = surv.iter()
+        .enumerate()
+        .filter_map(|(k, &ci)| {
+            if cands[ci].child_term.is_some() { None }
+            else { Some((cands[ci].child.clone(), cands[ci].child_legal.clone(), k)) }
+        })
+        .fold((Vec::new(), Vec::new(), Vec::new()), |(mut bs, mut ls, mut ps), (b, l, p)| {
+            bs.push(b); ls.push(l); ps.push(p); (bs, ls, ps)
+        });
+    // b_pos indexes into surv positions; map back via surv.
+    let evals = if b_boards.is_empty() { Vec::new() } else { ctx.eval_batch(&b_boards, &b_legals) };
+    for (ev, &pk) in evals.iter().zip(b_pos.iter()) {
+        let ci = surv[pk];
+        cands[ci].child_wp = ev.wp;
+        cands[ci].child_eval = Some(ev.clone());
+    }
+    for &ci in &surv {
+        let c = &mut cands[ci];
+        c.value_us = match c.child_term {
+            Some(wp_child_stm) => 1.0 - wp_child_stm,
+            None => 1.0 - c.child_wp,
+        };
+    }
+
+    // Early stop after pass 1: prior #1 holds a clean margin, no surprise.
+    let top_surv = surv[0];
+    let surprise = cands[top_surv].value_us < wp_root - opts.surprise_margin;
+    let clean = surv.iter().skip(1).all(|&ci| cands[top_surv].value_us >= cands[ci].value_us + opts.clean_margin);
+    if !surprise && clean {
+        stats.early_exit = true;
+        let scored: Vec<(Move, f32)> = surv.iter().map(|&ci| (cands[ci].mv, cands[ci].value_us)).collect();
+        let (pick, applied) = guard_pick(history, board, wp_root, opts.rep_wp, &scored);
+        stats.repetition_guard = applied;
+        stats.nn_evals = ctx.nn_evals - s_evals;
+        stats.cache_hits = ctx.cache_hits - s_hits;
+        return (Some(scored[pick].0), stats);
+    }
+
+    // Pass 2 finalists: best pass-1 values (third included if within margin).
+    let mut fin: Vec<usize> = surv.clone();
+    fin.sort_by(|&a, &b| cands[b].value_us.partial_cmp(&cands[a].value_us).unwrap());
+    let take_n = opts.finalists.min(fin.len());
+    let third_close = take_n >= 2 && fin.len() > 2
+        && cands[fin[2]].value_us >= cands[fin[1]].value_us - 0.05;
+    fin.truncate(if third_close { (take_n + 1).min(fin.len()) } else { take_n });
+
+    // Reply sets per finalist + grandchild leaves.
+    struct Leaf { fin_pos: usize, reply_pos: usize, board: Board, plies: u32 }
+    let mut reply_scores: Vec<Vec<Option<f32>>> = Vec::with_capacity(fin.len());
+    let mut leaves: Vec<Leaf> = Vec::new();
+    for (fp, &ci) in fin.iter().enumerate() {
+        let c = &cands[ci];
+        if let Some(wp_us) = c.child_term.map(|w| 1.0 - w) {
+            reply_scores.push(vec![Some(wp_us)]);
+            continue;
+        }
+        let ev = c.child_eval.as_ref().unwrap();
+        let opp_order = sorted_order(&ev.logits);
+        let mut replies: Vec<Move> = opp_order.iter().take(2).map(|&i| c.child_legal[i]).collect();
+        // Sharpest non-policy reply: checking move or positive-SEE capture.
+        let mut sharp: Option<(i32, i32, Move)> = None; // (is_check, see, mv)
+        for &mv in &c.child_legal {
+            if replies.contains(&mv) {
+                continue;
+            }
+            let chk = gives_check(&c.child, mv) as i32;
+            let see = see_approx_cp(&c.child, mv);
+            if chk == 1 || see > 0 {
+                let key = (chk, see, mv);
+                if sharp.as_ref().map_or(true, |s| (key.0, key.1) > (s.0, s.1)) {
+                    sharp = Some(key);
+                }
+            }
+        }
+        if let Some((_, _, mv)) = sharp {
+            replies.push(mv);
+        }
+        let mut scores = vec![None; replies.len()];
+        for (rp, &rm) in replies.iter().enumerate() {
+            let g = play(&c.child, rm);
+            let res = resolve_forced(g);
+            stats.forced_nodes += res.plies as usize;
+            let plies = 2 + res.plies;
+            match res.terminal_wp {
+                Some(wp_stm) => scores[rp] = Some(root_persp(wp_stm, plies)),
+                None => leaves.push(Leaf { fin_pos: fp, reply_pos: rp, board: res.board, plies }),
+            }
+        }
+        reply_scores.push(scores);
+    }
+    if !leaves.is_empty() {
+        let boards: Vec<Board> = leaves.iter().map(|l| l.board.clone()).collect();
+        let legals: Vec<Vec<Move>> = boards.iter().map(|b| legal_moves(b)).collect();
+        let evals = ctx.eval_batch(&boards, &legals);
+        for (leaf, ev) in leaves.iter().zip(evals.iter()) {
+            reply_scores[leaf.fin_pos][leaf.reply_pos] = Some(root_persp(ev.wp, leaf.plies));
+        }
+    }
+
+    let scored: Vec<(Move, f32)> = fin.iter().enumerate().map(|(fp, &ci)| {
+        let s = reply_scores[fp].iter().filter_map(|x| *x).fold(f32::INFINITY, f32::min);
+        (cands[ci].mv, if s == f32::INFINITY { cands[ci].value_us } else { s })
+    }).collect();
+    let (pick, applied) = guard_pick(history, board, wp_root, opts.rep_wp, &scored);
+    stats.repetition_guard = applied;
+    stats.nn_evals = ctx.nn_evals - s_evals;
+    stats.cache_hits = ctx.cache_hits - s_hits;
+    (Some(scored[pick].0), stats)
+}
+
+// ---------- Search B: tiny batched PUCT + exact minimax backup ----------
+
+#[derive(Clone, Debug)]
+pub struct SearchBOptions {
+    pub budget_nn: usize, // total NN evals incl. root (spec: 12-16)
+    pub c_puct: f32,
+    pub mate_node_cap: u64,
+    pub rep_wp: f32,
+    pub batch: usize,
+}
+
+impl Default for SearchBOptions {
+    fn default() -> Self {
+        Self { budget_nn: 16, c_puct: 1.0, mate_node_cap: DEFAULT_MATE_NODE_CAP,
+               rep_wp: WINNING_REP_WP, batch: 3 }
+    }
+}
+
+struct ChildB {
+    mv: Move,
+    child: Option<usize>,
+    prior: f32,
+    visits: u32,
+}
+
+struct NodeB {
+    board: Board,
+    legal: Vec<Move>,
+    depth: u32,
+    eval_wp: Option<f32>,
+    terminal_wp: Option<f32>,
+    edges: Vec<ChildB>,
+    value_root: Option<f32>,
+    visits: u32,
+}
+
+impl NodeB {
+    fn new(board: Board, depth: u32) -> Self {
+        let legal = legal_moves(&board);
+        let terminal_wp = terminal_wp_stm(&board, &legal);
+        Self { board, legal, depth, eval_wp: None, terminal_wp, edges: Vec::new(),
+               value_root: None, visits: 0 }
+    }
+    fn set_eval(&mut self, ev: &EvalOut) {
+        self.eval_wp = Some(ev.wp);
+        self.edges = self.legal.iter().zip(ev.probs.iter())
+            .map(|(&mv, &p)| ChildB { mv, child: None, prior: p, visits: 0 }).collect();
+    }
+    fn estimate_root(&self) -> Option<f32> {
+        match (self.terminal_wp, self.eval_wp) {
+            (Some(w), _) => Some(root_persp(w, self.depth)),
+            (None, Some(w)) => Some(root_persp(w, self.depth)),
+            _ => self.value_root,
+        }
+    }
+}
+
+/// Select one frontier path by PUCT (in node-stm perspective). Returns the
+/// edge path ending at an unexpanded edge (child None).
+fn select_path_b(nodes: &[NodeB], root: usize, c_puct: f32) -> Option<Vec<(usize, usize)>> {
+    let mut path: Vec<(usize, usize)> = Vec::new();
+    let mut cur = root;
+    loop {
+        let node = &nodes[cur];
+        if node.edges.is_empty() {
+            return if path.is_empty() { None } else { Some(path) };
+        }
+        let parent_visits = (node.edges.iter().map(|e| e.visits).sum::<u32>() + 1) as f32;
+        let node_est_root = node.estimate_root().unwrap_or(0.5);
+        let mut best: Option<(usize, f32)> = None;
+        for (ei, e) in node.edges.iter().enumerate() {
+            let q_root = e.child.and_then(|ci| nodes[ci].value_root)
+                .unwrap_or(node_est_root);
+            let q_stm = if node.depth % 2 == 0 { q_root } else { 1.0 - q_root };
+            let u = c_puct * e.prior * parent_visits.sqrt() / (1.0 + e.visits as f32);
+            let score = q_stm + u;
+            if best.map_or(true, |(_, s)| score > s) {
+                best = Some((ei, score));
+            }
+        }
+        let (ei, _) = best?;
+        path.push((cur, ei));
+        match node.edges[ei].child {
+            None => return Some(path),
+            Some(ci) => {
+                if nodes[ci].terminal_wp.is_some() {
+                    // Already-known terminal child: batch is done selecting.
+                    return Some(path);
+                }
+                cur = ci;
+            }
+        }
+    }
+}
+
+/// Create the child node for an edge, fast-forwarding forced chains.
+/// Returns the final (effective leaf) node index.
+fn create_child_chain_b(nodes: &mut Vec<NodeB>, parent: usize, edge_idx: usize) -> usize {
+    let mv = nodes[parent].edges[edge_idx].mv;
+    let depth = nodes[parent].depth + 1;
+    let board = play(&nodes[parent].board, mv);
+    let child_idx = nodes.len();
+    nodes.push(NodeB::new(board, depth));
+    nodes[parent].edges[edge_idx].child = Some(child_idx);
+    let mut cur = child_idx;
+    while nodes[cur].terminal_wp.is_none() && nodes[cur].legal.len() == 1 {
+        let sole = nodes[cur].legal[0];
+        let gboard = play(&nodes[cur].board, sole);
+        let gdepth = nodes[cur].depth + 1;
+        let gidx = nodes.len();
+        nodes.push(NodeB::new(gboard, gdepth));
+        nodes[cur].edges = vec![ChildB { mv: sole, child: Some(gidx), prior: 1.0, visits: 0 }];
+        cur = gidx;
+    }
+    cur
+}
+
+/// Exact minimax backup over the arena (children always have higher indices).
+fn backup_b(nodes: &mut Vec<NodeB>) {
+    for idx in (0..nodes.len()).rev() {
+        let (term, depth, eval_wp) = {
+            let n = &nodes[idx];
+            (n.terminal_wp, n.depth, n.eval_wp)
+        };
+        let value = if let Some(w) = term {
+            Some(root_persp(w, depth))
+        } else {
+            let child_vals: Vec<f32> = nodes[idx].edges.iter()
+                .filter_map(|e| e.child.and_then(|ci| nodes[ci].value_root)).collect();
+            if !child_vals.is_empty() {
+                Some(if depth % 2 == 0 {
+                    child_vals.iter().cloned().fold(f32::NEG_INFINITY, f32::max)
+                } else {
+                    child_vals.iter().cloned().fold(f32::INFINITY, f32::min)
+                })
+            } else {
+                eval_wp.map(|w| root_persp(w, depth))
+            }
+        };
+        nodes[idx].value_root = value;
+    }
+}
+
+pub fn search_b(
+    ctx: &mut EvalCtx, history: Option<&HistoryBoard>, board: &Board, opts: &SearchBOptions,
+) -> (Option<Move>, FastStats) {
+    let (s_evals, s_hits) = (ctx.nn_evals, ctx.cache_hits);
+    let mut stats = FastStats::from_ctx(ctx, s_evals, s_hits);
+    let budget = opts.budget_nn.max(1);
+
+    let (mate_mv, nodes_used) = find_forced_mate_nodes(board, 3, opts.mate_node_cap);
+    stats.mate_oracle_nodes += nodes_used;
+    if let Some(m) = mate_mv {
+        stats.mate_move = true;
+        stats.nn_evals = ctx.nn_evals - s_evals;
+        stats.cache_hits = ctx.cache_hits - s_hits;
+        return (Some(m), stats);
+    }
+
+    let mut nodes: Vec<NodeB> = vec![NodeB::new(board.clone(), 0)];
+    if nodes[0].terminal_wp.is_some() || nodes[0].legal.is_empty() {
+        return (None, stats);
+    }
+    if nodes[0].legal.len() == 1 {
+        stats.forced_nodes += 1;
+        return (Some(nodes[0].legal[0]), stats);
+    }
+    let root_legal = nodes[0].legal.clone();
+    let root_ev = ctx.eval_one(board, &root_legal);
+    let wp_root = root_ev.wp;
+    nodes[0].set_eval(&root_ev);
+    backup_b(&mut nodes);
+
+    let max_expansions = budget * 8;
+    while ctx.nn_evals - s_evals < budget && stats.expansions < max_expansions {
+        // Select a small batch of frontier edges (visits increment during
+        // selection acts as the batch virtual-loss diversification).
+        let mut targets: Vec<(usize, usize)> = Vec::new();
+        for _ in 0..opts.batch.max(1) {
+            if ctx.nn_evals - s_evals + targets.len() >= budget {
+                break;
+            }
+            let Some(path) = select_path_b(&nodes, 0, opts.c_puct) else { break };
+            if path.is_empty() {
+                break;
+            }
+            for &(ni, ei) in &path {
+                nodes[ni].edges[ei].visits += 1;
+                nodes[ni].visits += 1;
+            }
+            let last = *path.last().unwrap();
+            if nodes[last.0].edges[last.1].child.is_none() && !targets.contains(&last) {
+                targets.push(last);
+            }
+        }
+        if targets.is_empty() {
+            break;
+        }
+        let mut eval_nodes: Vec<usize> = Vec::new();
+        for (p, e) in targets {
+            let f = create_child_chain_b(&mut nodes, p, e);
+            stats.expansions += 1;
+            if nodes[f].terminal_wp.is_none() && nodes[f].eval_wp.is_none() {
+                eval_nodes.push(f);
+            }
+        }
+        if !eval_nodes.is_empty() {
+            let boards: Vec<Board> = eval_nodes.iter().map(|&i| nodes[i].board.clone()).collect();
+            let legals: Vec<Vec<Move>> = eval_nodes.iter().map(|&i| nodes[i].legal.clone()).collect();
+            let evals = ctx.eval_batch(&boards, &legals);
+            for (&i, ev) in eval_nodes.iter().zip(evals.iter()) {
+                nodes[i].set_eval(ev);
+            }
+        }
+        backup_b(&mut nodes);
+    }
+
+    // Root choice: best backed-up minimax value among expanded children,
+    // with mate vetoes and the repetition guard; ties by prior.
+    let mut scored: Vec<(Move, f32, f32)> = Vec::new(); // mv, value_root, prior
+    for e in &nodes[0].edges {
+        if let Some(ci) = e.child {
+            if let Some(v) = nodes[ci].value_root {
+                scored.push((e.mv, v, e.prior));
+            }
+        }
+    }
+    if scored.is_empty() {
+        // Budget spent before any expansion (root eval only): prior argmax.
+        let best = nodes[0].edges.iter()
+            .max_by(|a, b| a.prior.partial_cmp(&b.prior).unwrap())
+            .map(|e| e.mv);
+        stats.nn_evals = ctx.nn_evals - s_evals;
+        stats.cache_hits = ctx.cache_hits - s_hits;
+        return (best, stats);
+    }
+    let mut keep: Vec<(Move, f32)> = Vec::new();
+    for &(mv, v, _) in &scored {
+        let child = play(board, mv);
+        if nodes[0].terminal_wp.is_none() && allows_forced_mate(&child, 3, opts.mate_node_cap) {
+            stats.vetoed += 1;
+        } else {
+            keep.push((mv, v));
+        }
+    }
+    if keep.is_empty() {
+        keep = scored.iter().map(|&(mv, v, _)| (mv, v)).collect();
+    }
+    // Entries in keep retain scored order (descending value set); guard_pick
+    // argmaxes by score, prior tie-break is already encoded by visit order.
+    let (pick, applied) = guard_pick(history, board, wp_root, opts.rep_wp, &keep);
+    stats.repetition_guard = applied;
+    stats.nn_evals = ctx.nn_evals - s_evals;
+    stats.cache_hits = ctx.cache_hits - s_hits;
+    (Some(keep[pick].0), stats)
+}
+
+// ---------- searchless baseline (for match runner parity) ----------
+
+/// Pure argmax over legal logits (+ winning repetition avoidance mirroring
+/// the python harness): no mate oracle, no search.
+pub fn searchless_move(
+    ctx: &mut EvalCtx, history: Option<&HistoryBoard>, board: &Board,
+) -> (Option<Move>, FastStats) {
+    let (s_evals, s_hits) = (ctx.nn_evals, ctx.cache_hits);
+    let mut stats = FastStats::from_ctx(ctx, s_evals, s_hits);
+    let legal = legal_moves(board);
+    if legal.is_empty() {
+        return (None, stats);
+    }
+    if legal.len() == 1 {
+        return (Some(legal[0]), stats);
+    }
+    let ev = ctx.eval_one(board, &legal);
+    let order = sorted_order(&ev.logits);
+    let scored: Vec<(Move, f32)> = order.iter().take(2).map(|&i| (legal[i], ev.logits[i])).collect();
+    // Python parity: skip repeating moves only while clearly winning.
+    let (pick, applied) = if ev.wp > 0.6 {
+        guard_pick(history, board, ev.wp, 0.6, &scored)
+    } else {
+        (0, false)
+    };
+    stats.repetition_guard = applied;
+    stats.nn_evals = ctx.nn_evals - s_evals;
+    stats.cache_hits = ctx.cache_hits - s_hits;
+    (Some(scored[pick].0), stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    fn mv(s: &str) -> Move { Move::from_str(s).unwrap() }
+    fn load_net_if_present() -> Option<PawnNet> {
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/nets/trackb1.bin");
+        if !std::path::Path::new(p).exists() {
+            return None;
+        }
+        match crate::pawn_net::Model::load(p).unwrap() {
+            crate::pawn_net::Model::Pawn(pn) => Some(pn),
+            _ => panic!("expected PAWN model"),
+        }
+    }
+
+    #[test]
+    fn mate_in_one_found() {
+        // Scholar's mate threat: Qxf7#.
+        let b: Board = "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4".parse().unwrap();
+        let (found, nodes) = find_forced_mate_nodes(&b, 3, 2000);
+        assert_eq!(found, Some(mv("h5f7")));
+        assert!(nodes < 2000);
+    }
+
+    #[test]
+    fn mate_veto_detects_fools_mate() {
+        // After 1.f3 e5, White's g2g4 allows ...Qh4# (mate-in-1 for Black).
+        let b: Board = "rnbqkbnr/pppp1ppp/8/4p3/8/5P2/PPPPP1PP/RNBQKBNR w KQkq - 0 2".parse().unwrap();
+        let child = play(&b, mv("g2g4"));
+        assert!(allows_forced_mate(&child, 1, 2000));
+        // A blocking move (g2g3) does not allow mate-in-1.
+        let child2 = play(&b, mv("g2g3"));
+        assert!(!allows_forced_mate(&child2, 1, 2000));
+    }
+
+    #[test]
+    fn terminal_and_forced_resolution() {
+        // Fool's mate final: White to move is mated.
+        let b: Board = "rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3".parse().unwrap();
+        let legal = legal_moves(&b);
+        assert_eq!(terminal_wp_stm(&b, &legal), Some(-1.0));
+        let res = resolve_forced(b);
+        assert_eq!(res.plies, 0);
+        assert_eq!(res.terminal_wp, Some(-1.0));
+    }
+
+    #[test]
+    fn see_signs() {
+        // Free queen: Nxe5 wins the queen with no recapture available on e5
+        // in this sparse test position.
+        let b: Board = "4k3/8/8/4q3/8/5N2/8/4K3 w - - 0 1".parse().unwrap();
+        assert!(is_capture(&b, mv("f3e5")));
+        assert_eq!(see_approx_cp(&b, mv("f3e5")), 900);
+        // Knight takes pawn defended by the d6 pawn: loses knight for pawn (-200).
+        let b2: Board = "4k3/8/3p4/4p3/8/5N2/8/4K3 w - - 0 1".parse().unwrap();
+        assert_eq!(see_approx_cp(&b2, mv("f3e5")), 100 - 300);
+    }
+
+    #[test]
+    fn cache_hit_skips_forward() {
+        let Some(net) = load_net_if_present() else { return };
+        let mut ctx = EvalCtx::new(&net, 8192);
+        let b = Board::default();
+        let legal = legal_moves(&b);
+        let e1 = ctx.eval_one(&b, &legal);
+        assert_eq!(ctx.nn_evals, 1);
+        let e2 = ctx.eval_one(&b, &legal);
+        assert_eq!(ctx.nn_evals, 1, "second eval must be a cache hit");
+        assert_eq!(ctx.cache_hits, 1);
+        assert!((e1.wp - e2.wp).abs() < 1e-6);
+        assert_eq!(e1.logits, e2.logits);
+    }
+
+    #[test]
+    fn searches_return_legal_within_budget() {
+        let Some(net) = load_net_if_present() else { return };
+        let b = Board::default();
+        let legal = legal_moves(&b);
+        let mut ctx = EvalCtx::new(&net, 8192);
+        let (m, st) = search_a(&mut ctx, None, &b, &SearchAOptions::default());
+        assert!(legal.contains(&m.unwrap()), "search A illegal move");
+        assert!(st.nn_evals <= 1 + 3 + 9, "search A evals {}", st.nn_evals);
+        let mut ctx = EvalCtx::new(&net, 8192);
+        let (m, st) = search_b(&mut ctx, None, &b, &SearchBOptions::default());
+        assert!(legal.contains(&m.unwrap()), "search B illegal move");
+        assert!(st.nn_evals <= 16, "search B evals {}", st.nn_evals);
+        let mut ctx = EvalCtx::new(&net, 8192);
+        let (m, st) = searchless_move(&mut ctx, None, &b);
+        assert!(legal.contains(&m.unwrap()));
+        assert_eq!(st.nn_evals, 1);
+    }
+
+    #[test]
+    fn searches_find_mate_with_zero_evals() {
+        let Some(net) = load_net_if_present() else { return };
+        let b: Board = "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4".parse().unwrap();
+        let mut ctx = EvalCtx::new(&net, 8192);
+        let (m, st) = search_a(&mut ctx, None, &b, &SearchAOptions::default());
+        assert_eq!(m, Some(mv("h5f7")));
+        assert_eq!(st.nn_evals, 0);
+        assert!(st.mate_move);
+        let mut ctx = EvalCtx::new(&net, 8192);
+        let (m, st) = search_b(&mut ctx, None, &b, &SearchBOptions::default());
+        assert_eq!(m, Some(mv("h5f7")));
+        assert_eq!(st.nn_evals, 0);
+    }
+}

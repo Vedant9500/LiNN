@@ -1,0 +1,1103 @@
+//! Pure-Rust inference for Track B / Pawn chess transformers (`PAWN1` fp32, `PAWN2` int8).
+//!
+//! Port of `training/model_pawn.py` (`PawnTransformer` with `strip_aux_heads()`),
+//! sharing the guarded `cozy_chess` movegen and [`net::move_slots`] castling normalization.
+//! Includes an explicit AVX2+FMA 4x4-tiled `matmul_nt` micro-kernel with scalar fallback.
+
+use cozy_chess::{Board, Color, Move, Piece};
+use rayon::prelude::*;
+use std::collections::HashMap;
+
+use crate::net::{self, Nano, Tensor};
+
+const SQ: usize = 64;
+const EPS: f32 = 1e-5;
+
+/// Unified model loader: dispatches `LINN1`/`LINN2` to [`Nano`] and `PAWN1`/`PAWN2` to [`PawnNet`].
+#[derive(Debug, Clone)]
+pub enum Model {
+    Nano(Nano),
+    Pawn(PawnNet),
+}
+
+impl Model {
+    pub fn load(path: &str) -> Result<Self, String> {
+        let mut f = std::fs::File::open(path).map_err(|e| format!("open {path}: {e}"))?;
+        let mut magic = [0u8; 5];
+        use std::io::Read;
+        f.read_exact(&mut magic).map_err(|e| format!("read magic {path}: {e}"))?;
+        match &magic {
+            b"LINN1" | b"LINN2" => Ok(Model::Nano(Nano::load(path)?)),
+            b"PAWN1" | b"PAWN2" => Ok(Model::Pawn(PawnNet::load(path)?)),
+            _ => Err(format!("{path}: unknown magic (want LINN1/LINN2/PAWN1/PAWN2)")),
+        }
+    }
+
+    pub fn is_pawn(&self) -> bool {
+        matches!(self, Model::Pawn(_))
+    }
+
+    /// Evaluate a board directly, returning `(legal_logits, stm_value_in_m1_p1)`.
+    pub fn eval_legal(&self, board: &Board, legal: &[Move], threat_planes: bool) -> (Vec<f32>, f32) {
+        match self {
+            Model::Nano(nn) => {
+                let black_stm = board.side_to_move() == Color::Black;
+                let depth = if nn.n_depths > 0 { Some(nn.deepest_head()) } else { None };
+                let full = nn.forward_full(&net::encode_planes_threat(board, threat_planes), depth);
+                let logits = nn.legal_logits_full(&full, black_stm, board, legal);
+                let val = full.out.cp.clamp(-1.0, 1.0);
+                (logits, val)
+            }
+            Model::Pawn(pn) => pn.eval_legal(board, legal),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct GabWeights {
+    compress_w: Vec<f32>,
+    compress_b: Vec<f32>,
+    norm1_w: Vec<f32>,
+    norm1_b: Vec<f32>,
+    mix_w: Vec<f32>,
+    mix_b: Vec<f32>,
+    norm2_w: Vec<f32>,
+    norm2_b: Vec<f32>,
+}
+
+#[derive(Debug, Clone)]
+struct BlockWeights {
+    n1_w: Vec<f32>,
+    qkv_w: Vec<f32>,
+    qn_w: Vec<f32>,
+    kn_w: Vec<f32>,
+    proj_w: Vec<f32>,
+    gab: Option<GabWeights>,
+    n2_w: Vec<f32>,
+    up_w: Vec<f32>,
+    down_w: Vec<f32>,
+    vr_logit: Option<f32>,
+}
+
+#[derive(Debug, Clone)]
+enum ValueHeadWeights {
+    Think {
+        v1_w: Vec<f32>,
+        v1_b: Vec<f32>,
+        v2_w: Vec<f32>,
+        v2_b: Vec<f32>,
+    },
+    Flatten {
+        value_dim: usize,
+        v1_w: Vec<f32>,
+        v1_b: Vec<f32>,
+        v2_w: Vec<f32>,
+        v2_b: Vec<f32>,
+        v3_w: Vec<f32>,
+        v3_b: Vec<f32>,
+    },
+}
+
+/// Loaded Track B / Pawn transformer weights (aux heads stripped).
+#[derive(Debug, Clone)]
+pub struct PawnNet {
+    pub dim: usize,
+    pub layers: usize,
+    pub heads: usize,
+    pub head_dim: usize,
+    pub hid: usize,
+    pub n_think: usize,
+    pub policy_dim: usize,
+    pub gab_pool: usize,
+    pub gab_hidden: usize,
+    pub gab_templates: usize,
+    piece: Vec<f32>,
+    square: Vec<f32>,
+    castle: Vec<f32>,
+    ep: Vec<f32>,
+    think: Vec<f32>,
+    templates_w: Option<Vec<f32>>,
+    templates_b: Option<Vec<f32>>,
+    blocks: Vec<BlockWeights>,
+    norm_w: Vec<f32>,
+    pq_w: Vec<f32>,
+    pq_b: Vec<f32>,
+    pk_w: Vec<f32>,
+    pk_b: Vec<f32>,
+    value_head: ValueHeadWeights,
+}
+
+/// Intermediate output of one forward pass (sufficient for legal move gathering + value).
+#[derive(Debug, Clone)]
+pub struct PawnForward {
+    pub pq: Vec<f32>,     // [64 * policy_dim]
+    pub pk: Vec<f32>,     // [64 * policy_dim]
+    pub val_logit: f32,   // raw win-probability logit
+    pub wp: f32,          // sigmoid(val_logit) in [0, 1]
+    pub flip: bool,       // true when Black is to move
+}
+
+fn take_tensor(map: &mut HashMap<String, Tensor>, k: &str) -> Result<Tensor, String> {
+    map.remove(k).ok_or_else(|| format!("PAWN net: missing tensor {k}"))
+}
+
+impl PawnNet {
+    /// Load a `PAWN1` (fp32) or `PAWN2` (per-row int8 dequantized at load) file.
+    pub fn load(path: &str) -> Result<Self, String> {
+        let b = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
+        let mut off = 0usize;
+        let take = |off: &mut usize, n: usize| -> Result<&[u8], String> {
+            if *off + n > b.len() {
+                return Err("truncated PAWN file".to_string());
+            }
+            let s = &b[*off..*off + n];
+            *off += n;
+            Ok(s)
+        };
+        let magic = take(&mut off, 5)?;
+        let v2 = match magic {
+            b"PAWN2" => true,
+            b"PAWN1" => false,
+            _ => return Err("bad magic (want PAWN1/PAWN2)".to_string()),
+        };
+        let n = u32::from_le_bytes(take(&mut off, 4)?.try_into().unwrap()) as usize;
+        let mut map = HashMap::with_capacity(n);
+        for _ in 0..n {
+            let nl = take(&mut off, 1)?[0] as usize;
+            let name = String::from_utf8(take(&mut off, nl)?.to_vec())
+                .map_err(|_| "bad tensor name".to_string())?;
+            let nd = take(&mut off, 1)?[0] as usize;
+            let mut dims = Vec::with_capacity(nd);
+            for _ in 0..nd {
+                dims.push(u32::from_le_bytes(take(&mut off, 4)?.try_into().unwrap()) as usize);
+            }
+            let num: usize = dims.iter().product::<usize>();
+            let data = if v2 {
+                let tag = take(&mut off, 1)?[0];
+                match tag {
+                    0 => {
+                        let raw = take(&mut off, num * 4)?;
+                        let mut data = Vec::with_capacity(num);
+                        for w in raw.chunks_exact(4) {
+                            data.push(f32::from_le_bytes(w.try_into().unwrap()));
+                        }
+                        data
+                    }
+                    1 => {
+                        let raw = take(&mut off, num)?;
+                        let n_sc = u32::from_le_bytes(take(&mut off, 4)?.try_into().unwrap()) as usize;
+                        let sraw = take(&mut off, n_sc * 4)?;
+                        let mut scales = Vec::with_capacity(n_sc);
+                        for w in sraw.chunks_exact(4) {
+                            scales.push(f32::from_le_bytes(w.try_into().unwrap()));
+                        }
+                        let ch_sz = num / n_sc.max(1);
+                        let mut data = Vec::with_capacity(num);
+                        for (i, &q) in raw.iter().enumerate() {
+                            data.push((q as i8 as f32) * scales[i / ch_sz]);
+                        }
+                        data
+                    }
+                    other => return Err(format!("unknown PAWN2 tensor tag {other}")),
+                }
+            } else {
+                let raw = take(&mut off, num * 4)?;
+                let mut data = Vec::with_capacity(num);
+                for w in raw.chunks_exact(4) {
+                    data.push(f32::from_le_bytes(w.try_into().unwrap()));
+                }
+                data
+            };
+            map.insert(name, Tensor { dims, data });
+        }
+        if off != b.len() {
+            return Err("trailing bytes in PAWN file".to_string());
+        }
+
+        let piece = take_tensor(&mut map, "piece.weight")?;
+        if piece.dims.len() != 2 || piece.dims[0] != 13 {
+            return Err(format!("bad piece.weight dims {:?}", piece.dims));
+        }
+        let dim = piece.dims[1];
+        let square = take_tensor(&mut map, "square")?.data;
+        let castle = take_tensor(&mut map, "castle.weight")?.data;
+        let ep = take_tensor(&mut map, "ep.weight")?.data;
+        let (n_think, think) = match map.remove("think") {
+            Some(t) => (t.dims[0], t.data),
+            None => (0, Vec::new()),
+        };
+
+        let mut layers = 0usize;
+        while map.contains_key(&format!("blocks.{layers}.n1.weight")) {
+            layers += 1;
+        }
+        if layers == 0 {
+            return Err("PAWN net has 0 blocks".to_string());
+        }
+        let qn0 = &map.get("blocks.0.qn.weight").ok_or("missing blocks.0.qn.weight")?.dims;
+        let head_dim = qn0[0];
+        let heads = dim / head_dim;
+        let hid = map.get("blocks.0.down.weight").ok_or("missing blocks.0.down.weight")?.dims[1];
+
+        let (templates_w, templates_b, gab_templates, gab_hidden, gab_pool) =
+            if let Some(tw) = map.remove("templates.weight") {
+                let gt = tw.dims[1];
+                let tb = take_tensor(&mut map, "templates.bias")?.data;
+                let comp0 = &map.get("blocks.0.gab.compress.weight")
+                    .ok_or("missing blocks.0.gab.compress.weight")?.dims;
+                (Some(tw.data), Some(tb), gt, comp0[0], comp0[1] / SQ)
+            } else {
+                (None, None, 0, 0, 0)
+            };
+
+        let mut blocks = Vec::with_capacity(layers);
+        for i in 0..layers {
+            let p = format!("blocks.{i}");
+            let gab = if templates_w.is_some() {
+                Some(GabWeights {
+                    compress_w: take_tensor(&mut map, &format!("{p}.gab.compress.weight"))?.data,
+                    compress_b: take_tensor(&mut map, &format!("{p}.gab.compress.bias"))?.data,
+                    norm1_w: take_tensor(&mut map, &format!("{p}.gab.norm1.weight"))?.data,
+                    norm1_b: take_tensor(&mut map, &format!("{p}.gab.norm1.bias"))?.data,
+                    mix_w: take_tensor(&mut map, &format!("{p}.gab.mix.weight"))?.data,
+                    mix_b: take_tensor(&mut map, &format!("{p}.gab.mix.bias"))?.data,
+                    norm2_w: take_tensor(&mut map, &format!("{p}.gab.norm2.weight"))?.data,
+                    norm2_b: take_tensor(&mut map, &format!("{p}.gab.norm2.bias"))?.data,
+                })
+            } else {
+                None
+            };
+            let vr_logit = map.remove(&format!("{p}.vr_logit")).map(|t| t.data[0]);
+            blocks.push(BlockWeights {
+                n1_w: take_tensor(&mut map, &format!("{p}.n1.weight"))?.data,
+                qkv_w: take_tensor(&mut map, &format!("{p}.qkv.weight"))?.data,
+                qn_w: take_tensor(&mut map, &format!("{p}.qn.weight"))?.data,
+                kn_w: take_tensor(&mut map, &format!("{p}.kn.weight"))?.data,
+                proj_w: take_tensor(&mut map, &format!("{p}.proj.weight"))?.data,
+                gab,
+                n2_w: take_tensor(&mut map, &format!("{p}.n2.weight"))?.data,
+                up_w: take_tensor(&mut map, &format!("{p}.up.weight"))?.data,
+                down_w: take_tensor(&mut map, &format!("{p}.down.weight"))?.data,
+                vr_logit,
+            });
+        }
+
+        let norm_w = take_tensor(&mut map, "norm.weight")?.data;
+        let pq_w_t = take_tensor(&mut map, "pq.weight")?;
+        let policy_dim = pq_w_t.dims[0];
+        let pq_b = take_tensor(&mut map, "pq.bias")?.data;
+        let pk_w = take_tensor(&mut map, "pk.weight")?.data;
+        let pk_b = take_tensor(&mut map, "pk.bias")?.data;
+
+        let value_head = if n_think > 0 {
+            ValueHeadWeights::Think {
+                v1_w: take_tensor(&mut map, "v1.weight")?.data,
+                v1_b: take_tensor(&mut map, "v1.bias")?.data,
+                v2_w: take_tensor(&mut map, "v2.weight")?.data,
+                v2_b: take_tensor(&mut map, "v2.bias")?.data,
+            }
+        } else {
+            let v1_t = take_tensor(&mut map, "v1.weight")?;
+            ValueHeadWeights::Flatten {
+                value_dim: v1_t.dims[0],
+                v1_w: v1_t.data,
+                v1_b: take_tensor(&mut map, "v1.bias")?.data,
+                v2_w: take_tensor(&mut map, "v2.weight")?.data,
+                v2_b: take_tensor(&mut map, "v2.bias")?.data,
+                v3_w: take_tensor(&mut map, "v3.weight")?.data,
+                v3_b: take_tensor(&mut map, "v3.bias")?.data,
+            }
+        };
+
+        Ok(Self {
+            dim, layers, heads, head_dim, hid, n_think, policy_dim,
+            gab_pool, gab_hidden, gab_templates,
+            piece: piece.data, square, castle, ep, think,
+            templates_w, templates_b, blocks, norm_w,
+            pq_w: pq_w_t.data, pq_b, pk_w, pk_b, value_head,
+        })
+    }
+
+    /// Forward pass returning `pq`, `pk`, and value (STM-canonical).
+    pub fn forward_raw(&self, board: &Board) -> PawnForward {
+        self.forward_batch(std::slice::from_ref(board)).pop().unwrap()
+    }
+
+    /// Batched forward pass using `rayon` only when the active pool has >1 thread.
+    pub fn forward_batch(&self, boards: &[Board]) -> Vec<PawnForward> {
+        self.forward_batch_impl(boards, rayon::current_num_threads() > 1)
+    }
+
+    /// Zero-rayon sequential batched forward pass (for 1-thread-per-worker callers).
+    pub fn forward_batch_seq(&self, boards: &[Board]) -> Vec<PawnForward> {
+        self.forward_batch_impl(boards, false)
+    }
+
+    /// Parallel-enabled batched forward pass (for multi-thread callers/benchmarks).
+    pub fn forward_batch_par(&self, boards: &[Board]) -> Vec<PawnForward> {
+        self.forward_batch_impl(boards, true)
+    }
+
+    fn forward_batch_impl(&self, boards: &[Board], parallel: bool) -> Vec<PawnForward> {
+        let bs = boards.len();
+        if bs == 0 {
+            return Vec::new();
+        }
+        let d = self.dim;
+        let t_len = SQ + self.n_think;
+        let total_t = bs * t_len;
+        let mut x = vec![0.0f32; total_t * d];
+        let mut flips = Vec::with_capacity(bs);
+
+        for (bi, board) in boards.iter().enumerate() {
+            let (toks, castle, ep, flip) = encode_board(board);
+            flips.push(flip);
+            let c_emb = &self.castle[castle * d..(castle + 1) * d];
+            let e_emb = &self.ep[ep * d..(ep + 1) * d];
+            let x_b = &mut x[bi * t_len * d..(bi + 1) * t_len * d];
+            for sq in 0..SQ {
+                let p_emb = &self.piece[toks[sq] * d..(toks[sq] + 1) * d];
+                let s_emb = &self.square[sq * d..(sq + 1) * d];
+                let row = &mut x_b[sq * d..(sq + 1) * d];
+                for k in 0..d {
+                    row[k] = p_emb[k] + s_emb[k] + c_emb[k] + e_emb[k];
+                }
+            }
+            if self.n_think > 0 {
+                x_b[SQ * d..].copy_from_slice(&self.think);
+            }
+        }
+
+        let h = self.heads;
+        let hd = self.head_dim;
+        let scale = (hd as f32).powf(-0.5);
+        let bh_tot = bs * h;
+
+        let mut y = vec![0.0f32; total_t * d];
+        let mut qkv = vec![0.0f32; total_t * 3 * d];
+        let mut q = vec![0.0f32; bh_tot * t_len * hd];
+        let mut k = vec![0.0f32; bh_tot * t_len * hd];
+        let mut v = vec![0.0f32; bh_tot * t_len * hd];
+        let mut v0: Vec<f32> = Vec::new();
+        let mut attn_cat = vec![0.0f32; total_t * d];
+        let mut proj_out = vec![0.0f32; total_t * d];
+        let mut gu = vec![0.0f32; total_t * 2 * self.hid];
+        let mut swiglu = vec![0.0f32; total_t * self.hid];
+        let mut down_out = vec![0.0f32; total_t * d];
+        let mut scores = vec![0.0f32; t_len];
+
+        // Scratch for GAB
+        let mut z_pool = vec![0.0f32; bs * SQ * self.gab_pool.max(1)];
+        let mut z1 = vec![0.0f32; bs * self.gab_hidden.max(1)];
+        let mut z2 = vec![0.0f32; bs * (h * self.gab_templates).max(1)];
+        let mut bias_64 = if self.templates_w.is_some() {
+            vec![0.0f32; bh_tot * SQ * SQ]
+        } else {
+            Vec::new()
+        };
+
+        let has_vr = self.blocks.iter().any(|b| b.vr_logit.is_some());
+        for (li, blk) in self.blocks.iter().enumerate() {
+            for ti in 0..total_t {
+                rms_norm_row(&x[ti * d..(ti + 1) * d], &blk.n1_w, &mut y[ti * d..(ti + 1) * d]);
+            }
+            matmul_nt_ex(&y, &blk.qkv_w, None, &mut qkv, total_t, 3 * d, d, parallel);
+
+            // Split qkv [B, T, 3, H, hd] -> q, k, v [B, H, T, hd], applying QK-RMSNorm.
+            for bi in 0..bs {
+                for ti in 0..t_len {
+                    let row = &qkv[(bi * t_len + ti) * 3 * d..(bi * t_len + ti + 1) * 3 * d];
+                    for hi in 0..h {
+                        let dst = ((bi * h + hi) * t_len + ti) * hd;
+                        let q_src = &row[hi * hd..(hi + 1) * hd];
+                        let k_src = &row[d + hi * hd..d + (hi + 1) * hd];
+                        let v_src = &row[2 * d + hi * hd..2 * d + (hi + 1) * hd];
+                        rms_norm_row(q_src, &blk.qn_w, &mut q[dst..dst + hd]);
+                        rms_norm_row(k_src, &blk.kn_w, &mut k[dst..dst + hd]);
+                        v[dst..dst + hd].copy_from_slice(v_src);
+                    }
+                }
+            }
+
+            // ValueResidual: store layer-0 V, blend on subsequent layers.
+            if li == 0 && has_vr {
+                v0 = v.clone();
+            } else if let Some(vr_logit) = blk.vr_logit {
+                let lam = 1.0 / (1.0 + (-vr_logit).exp());
+                let one_m = 1.0 - lam;
+                for (dst, &src0) in v.iter_mut().zip(v0.iter()) {
+                    *dst = one_m * *dst + lam * src0;
+                }
+            }
+
+            // GAB bias over the 64 square tokens per board.
+            if let (Some(gab), Some(tw), Some(tb)) = (&blk.gab, &self.templates_w, &self.templates_b) {
+                let stride = d / self.gab_pool;
+                let inv_stride = 1.0 / stride as f32;
+                let zp_stride = SQ * self.gab_pool;
+                for bi in 0..bs {
+                    let y_b = &y[bi * t_len * d..];
+                    let zp_b = &mut z_pool[bi * zp_stride..(bi + 1) * zp_stride];
+                    for sq in 0..SQ {
+                        let row = &y_b[sq * d..(sq + 1) * d];
+                        for gp in 0..self.gab_pool {
+                            let mut sum = 0.0f32;
+                            for c in 0..stride {
+                                sum += row[gp * stride + c];
+                            }
+                            zp_b[sq * self.gab_pool + gp] = sum * inv_stride;
+                        }
+                    }
+                }
+                matmul_nt_ex(&z_pool, &gab.compress_w, Some(&gab.compress_b), &mut z1,
+                             bs, self.gab_hidden, zp_stride, parallel);
+                for v in &mut z1 {
+                    *v = gelu(*v);
+                }
+                for bi in 0..bs {
+                    layer_norm_inplace(
+                        &mut z1[bi * self.gab_hidden..(bi + 1) * self.gab_hidden],
+                        &gab.norm1_w,
+                        &gab.norm1_b,
+                    );
+                }
+                matmul_nt_ex(&z1, &gab.mix_w, Some(&gab.mix_b), &mut z2,
+                             bs, h * self.gab_templates, self.gab_hidden, parallel);
+                for v in &mut z2 {
+                    *v = gelu(*v);
+                }
+                for bhi in 0..bh_tot {
+                    let sl = &mut z2[bhi * self.gab_templates..(bhi + 1) * self.gab_templates];
+                    layer_norm_inplace(sl, &gab.norm2_w, &gab.norm2_b);
+                }
+                matmul_nt_ex(&z2, tw, Some(tb), &mut bias_64, bh_tot, SQ * SQ, self.gab_templates, parallel);
+            }
+
+            // Multi-head attention across [0..T] per board.
+            let has_bias = !bias_64.is_empty();
+            for bi in 0..bs {
+                for hi in 0..h {
+                    let bhi = bi * h + hi;
+                    let qh = &q[bhi * t_len * hd..(bhi + 1) * t_len * hd];
+                    let kh = &k[bhi * t_len * hd..(bhi + 1) * t_len * hd];
+                    let vh = &v[bhi * t_len * hd..(bhi + 1) * t_len * hd];
+                    let bh = if has_bias { &bias_64[bhi * SQ * SQ..(bhi + 1) * SQ * SQ] } else { &[] };
+                    for ti in 0..t_len {
+                        let qi = &qh[ti * hd..(ti + 1) * hd];
+                        let mut smax = f32::NEG_INFINITY;
+                        for tj in 0..t_len {
+                            let kj = &kh[tj * hd..(tj + 1) * hd];
+                            let mut s = dot_f32(qi, kj) * scale;
+                            if has_bias && ti < SQ && tj < SQ {
+                                s += bh[ti * SQ + tj];
+                            }
+                            scores[tj] = s;
+                            if s > smax {
+                                smax = s;
+                            }
+                        }
+                        let mut sum = 0.0f32;
+                        for s in &mut scores {
+                            *s = (*s - smax).exp();
+                            sum += *s;
+                        }
+                        let inv = 1.0 / sum;
+                        let out_row = &mut attn_cat[(bi * t_len + ti) * d + hi * hd..(bi * t_len + ti) * d + (hi + 1) * hd];
+                        out_row.fill(0.0);
+                        for tj in 0..t_len {
+                            let p = scores[tj] * inv;
+                            let vj = &vh[tj * hd..(tj + 1) * hd];
+                            for c in 0..hd {
+                                out_row[c] += p * vj[c];
+                            }
+                        }
+                    }
+                }
+            }
+
+            matmul_nt_ex(&attn_cat, &blk.proj_w, None, &mut proj_out, total_t, d, d, parallel);
+            for (dst, &p) in x.iter_mut().zip(proj_out.iter()) {
+                *dst += p;
+            }
+
+            for ti in 0..total_t {
+                rms_norm_row(&x[ti * d..(ti + 1) * d], &blk.n2_w, &mut y[ti * d..(ti + 1) * d]);
+            }
+            matmul_nt_ex(&y, &blk.up_w, None, &mut gu, total_t, 2 * self.hid, d, parallel);
+            for ti in 0..total_t {
+                let g = &gu[ti * 2 * self.hid..ti * 2 * self.hid + self.hid];
+                let u = &gu[ti * 2 * self.hid + self.hid..(ti + 1) * 2 * self.hid];
+                let dst = &mut swiglu[ti * self.hid..(ti + 1) * self.hid];
+                for c in 0..self.hid {
+                    let gv = g[c];
+                    dst[c] = (gv / (1.0 + (-gv).exp())) * u[c];
+                }
+            }
+            matmul_nt_ex(&swiglu, &blk.down_w, None, &mut down_out, total_t, d, self.hid, parallel);
+            for (dst, &dv) in x.iter_mut().zip(down_out.iter()) {
+                *dst += dv;
+            }
+        }
+
+        // Final norm + fp32 heads
+        let mut xn = vec![0.0f32; total_t * d];
+        for ti in 0..total_t {
+            rms_norm_row(&x[ti * d..(ti + 1) * d], &self.norm_w, &mut xn[ti * d..(ti + 1) * d]);
+        }
+        // Pack only the 64 square tokens when think tokens exist so policy linears stay tight.
+        let xn_sq: Vec<f32>;
+        let sq_slice: &[f32] = if self.n_think == 0 {
+            &xn
+        } else {
+            let mut tmp = vec![0.0f32; bs * SQ * d];
+            for bi in 0..bs {
+                tmp[bi * SQ * d..(bi + 1) * SQ * d]
+                    .copy_from_slice(&xn[bi * t_len * d..bi * t_len * d + SQ * d]);
+            }
+            xn_sq = tmp;
+            &xn_sq
+        };
+
+        let pd = self.policy_dim;
+        let mut pq = vec![0.0f32; bs * SQ * pd];
+        let mut pk = vec![0.0f32; bs * SQ * pd];
+        matmul_nt_ex(sq_slice, &self.pq_w, Some(&self.pq_b), &mut pq, bs * SQ, pd, d, parallel);
+        matmul_nt_ex(sq_slice, &self.pk_w, Some(&self.pk_b), &mut pk, bs * SQ, pd, d, parallel);
+
+        let val_logits: Vec<f32> = match &self.value_head {
+            ValueHeadWeights::Think { v1_w, v1_b, v2_w, v2_b } => {
+                let mut pooled = vec![0.0f32; bs * d];
+                let inv_nt = 1.0 / self.n_think as f32;
+                for bi in 0..bs {
+                    let p_b = &mut pooled[bi * d..(bi + 1) * d];
+                    for ti in SQ..t_len {
+                        let row = &xn[(bi * t_len + ti) * d..(bi * t_len + ti + 1) * d];
+                        for c in 0..d {
+                            p_b[c] += row[c] * inv_nt;
+                        }
+                    }
+                }
+                let mut vh = vec![0.0f32; bs * 64];
+                matmul_nt_ex(&pooled, v1_w, Some(v1_b), &mut vh, bs, 64, d, parallel);
+                for v in &mut vh {
+                    *v = gelu(*v);
+                }
+                (0..bs)
+                    .map(|bi| dot_f32(&vh[bi * 64..(bi + 1) * 64], v2_w) + v2_b[0])
+                    .collect()
+            }
+            ValueHeadWeights::Flatten { value_dim, v1_w, v1_b, v2_w, v2_b, v3_w, v3_b } => {
+                let mut v1_out = vec![0.0f32; bs * SQ * *value_dim];
+                matmul_nt_ex(sq_slice, v1_w, Some(v1_b), &mut v1_out, bs * SQ, *value_dim, d, parallel);
+                for v in &mut v1_out {
+                    *v = gelu(*v);
+                }
+                let mut v2_out = vec![0.0f32; bs * 64];
+                matmul_nt_ex(&v1_out, v2_w, Some(v2_b), &mut v2_out, bs, 64, SQ * *value_dim, parallel);
+                for v in &mut v2_out {
+                    *v = gelu(*v);
+                }
+                (0..bs)
+                    .map(|bi| dot_f32(&v2_out[bi * 64..(bi + 1) * 64], v3_w) + v3_b[0])
+                    .collect()
+            }
+        };
+
+        let sq_pd = SQ * pd;
+        (0..bs)
+            .map(|bi| {
+                let val_logit = val_logits[bi];
+                let wp = 1.0 / (1.0 + (-val_logit).exp());
+                PawnForward {
+                    pq: pq[bi * sq_pd..(bi + 1) * sq_pd].to_vec(),
+                    pk: pk[bi * sq_pd..(bi + 1) * sq_pd].to_vec(),
+                    val_logit,
+                    wp,
+                    flip: flips[bi],
+                }
+            })
+            .collect()
+    }
+
+    /// Gather bilinear move logits for `legal` (under-promotions suppressed to -1e9
+    /// so they share the queen-promotion slot just like Python `eval_pawn.py`).
+    pub fn legal_logits(&self, fwd: &PawnForward, board: &Board, legal: &[Move]) -> Vec<f32> {
+        let pd = self.policy_dim;
+        let scale = (pd as f32).powf(-0.5);
+        legal
+            .iter()
+            .map(|m| {
+                let (f, t, pr) = net::move_slots(fwd.flip, board, m);
+                if pr == 1 || pr == 2 || pr == 3 {
+                    -1e9
+                } else {
+                    dot_f32(&fwd.pq[f * pd..(f + 1) * pd], &fwd.pk[t * pd..(t + 1) * pd]) * scale
+                }
+            })
+            .collect()
+    }
+
+    /// Convenience: run forward and return `(legal_logits, stm_value_in_m1_p1)`.
+    pub fn eval_legal(&self, board: &Board, legal: &[Move]) -> (Vec<f32>, f32) {
+        let fwd = self.forward_raw(board);
+        let logits = self.legal_logits(&fwd, board, legal);
+        (logits, 2.0 * fwd.wp - 1.0)
+    }
+
+    /// Full 4,096 policy logits + value logit (for direct parity checks vs PyTorch).
+    pub fn forward_4096(&self, board: &Board) -> (Vec<f32>, f32) {
+        let fwd = self.forward_raw(board);
+        let pd = self.policy_dim;
+        let scale = (pd as f32).powf(-0.5);
+        let mut pol = vec![0.0f32; 4096];
+        matmul_nt(&fwd.pq, &fwd.pk, None, &mut pol, SQ, SQ, pd);
+        for v in &mut pol {
+            *v *= scale;
+        }
+        (pol, fwd.val_logit)
+    }
+}
+
+/// STM-canonical board encoding matching `training/pawn_board.py`.
+pub fn encode_board(board: &Board) -> ([usize; SQ], usize, usize, bool) {
+    let flip = board.side_to_move() == Color::Black;
+    let stm = board.side_to_move();
+    let opp = !stm;
+    let mut toks = [0usize; SQ];
+    let pieces = [
+        Piece::Pawn, Piece::Knight, Piece::Bishop,
+        Piece::Rook, Piece::Queen, Piece::King,
+    ];
+    for (pi, &pc) in pieces.iter().enumerate() {
+        for sq in board.colored_pieces(stm, pc) {
+            let i = (sq as u8 as usize) ^ if flip { 56 } else { 0 };
+            toks[i] = pi + 1;
+        }
+        for sq in board.colored_pieces(opp, pc) {
+            let i = (sq as u8 as usize) ^ if flip { 56 } else { 0 };
+            toks[i] = pi + 7;
+        }
+    }
+    let rights = |c: Color, short: bool| -> usize {
+        let r = board.castle_rights(c);
+        if short { r.short.is_some() as usize } else { r.long.is_some() as usize }
+    };
+    let castle = rights(stm, true)
+        | (rights(stm, false) << 1)
+        | (rights(opp, true) << 2)
+        | (rights(opp, false) << 3);
+    let ep = board.en_passant().map(|f| f as usize + 1).unwrap_or(0);
+    (toks, castle, ep, flip)
+}
+
+#[inline]
+fn erf_approx(x: f32) -> f32 {
+    let s = x.signum();
+    let ax = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
+    let p = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    s * (1.0 - p * (-ax * ax).exp())
+}
+
+#[inline]
+fn gelu(x: f32) -> f32 {
+    0.5 * x * (1.0 + erf_approx(x * std::f32::consts::FRAC_1_SQRT_2))
+}
+
+fn rms_norm_row(x: &[f32], w: &[f32], out: &mut [f32]) {
+    let n = x.len();
+    let mut ss = 0.0f32;
+    for &v in x {
+        ss += v * v;
+    }
+    let inv = 1.0 / (ss / n as f32 + EPS).sqrt();
+    for i in 0..n {
+        out[i] = x[i] * inv * w[i];
+    }
+}
+
+fn layer_norm_inplace(x: &mut [f32], w: &[f32], b: &[f32]) {
+    let n = x.len();
+    let mu = x.iter().sum::<f32>() / n as f32;
+    let var = x.iter().map(|&v| (v - mu) * (v - mu)).sum::<f32>() / n as f32;
+    let inv = 1.0 / (var + EPS).sqrt();
+    for i in 0..n {
+        x[i] = (x[i] - mu) * inv * w[i] + b[i];
+    }
+}
+
+#[inline]
+fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            return unsafe { dot_avx2(a, b) };
+        }
+    }
+    dot_scalar(a, b)
+}
+
+#[inline]
+fn dot_scalar(a: &[f32], b: &[f32]) -> f32 {
+    let mut s = 0.0f32;
+    for i in 0..a.len() {
+        s += a[i] * b[i];
+    }
+    s
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = a.len();
+    let mut acc = _mm256_setzero_ps();
+    let mut k = 0usize;
+    while k + 8 <= n {
+        let va = _mm256_loadu_ps(a.as_ptr().add(k));
+        let vb = _mm256_loadu_ps(b.as_ptr().add(k));
+        acc = _mm256_fmadd_ps(va, vb, acc);
+        k += 8;
+    }
+    let mut sum = hsum_avx2(acc);
+    while k < n {
+        sum += *a.get_unchecked(k) * *b.get_unchecked(k);
+        k += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn hsum_avx2(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extractf128_ps(v, 1);
+    let lo = _mm256_castps256_ps128(v);
+    let sum4 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(sum4);
+    let sum2 = _mm_add_ps(sum4, shuf);
+    let shuf2 = _mm_movehl_ps(sum2, sum2);
+    _mm_cvtss_f32(_mm_add_ss(sum2, shuf2))
+}
+
+/// Matrix multiply `C[m, n] = A[m, k] @ B[n, k].T (+ bias[n])`.
+fn matmul_nt(
+    a: &[f32],
+    b: &[f32],
+    bias: Option<&[f32]>,
+    c: &mut [f32],
+    m: usize,
+    n: usize,
+    k: usize,
+) {
+    matmul_nt_ex(a, b, bias, c, m, n, k, rayon::current_num_threads() > 1);
+}
+
+fn matmul_nt_ex(
+    a: &[f32],
+    b: &[f32],
+    bias: Option<&[f32]>,
+    c: &mut [f32],
+    m: usize,
+    n: usize,
+    k: usize,
+    parallel: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    let fast = std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    let fast = false;
+
+    let run_rows = |m0: usize, m_cnt: usize, c_slice: &mut [f32]| {
+        if fast {
+            unsafe { matmul_nt_avx2(&a[m0 * k..], b, bias, c_slice, m_cnt, n, k) }
+        } else {
+            matmul_nt_scalar(&a[m0 * k..], b, bias, c_slice, m_cnt, n, k)
+        }
+    };
+
+    if parallel && m >= 16 && n >= 128 {
+        let chunk_rows = 8usize;
+        c.par_chunks_mut(chunk_rows * n)
+            .enumerate()
+            .for_each(|(ci, c_chunk)| {
+                let m0 = ci * chunk_rows;
+                let m_cnt = c_chunk.len() / n;
+                run_rows(m0, m_cnt, c_chunk);
+            });
+    } else {
+        run_rows(0, m, c);
+    }
+}
+
+fn matmul_nt_scalar(
+    a: &[f32],
+    b: &[f32],
+    bias: Option<&[f32]>,
+    c: &mut [f32],
+    m: usize,
+    n: usize,
+    k: usize,
+) {
+    for mi in 0..m {
+        let ar = &a[mi * k..(mi + 1) * k];
+        for ni in 0..n {
+            let br = &b[ni * k..(ni + 1) * k];
+            let mut s = bias.map_or(0.0, |bs| bs[ni]);
+            for ki in 0..k {
+                s += ar[ki] * br[ki];
+            }
+            c[mi * n + ni] = s;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn matmul_nt_avx2(
+    a: &[f32],
+    b: &[f32],
+    bias: Option<&[f32]>,
+    c: &mut [f32],
+    m: usize,
+    n: usize,
+    k: usize,
+) {
+    use std::arch::x86_64::*;
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let cp = c.as_mut_ptr();
+    let mut mi = 0usize;
+    while mi + 4 <= m {
+        let a0 = ap.add(mi * k);
+        let a1 = a0.add(k);
+        let a2 = a1.add(k);
+        let a3 = a2.add(k);
+        let mut ni = 0usize;
+        while ni + 4 <= n {
+            let b0 = bp.add(ni * k);
+            let b1 = b0.add(k);
+            let b2 = b1.add(k);
+            let b3 = b2.add(k);
+            let mut c00 = _mm256_setzero_ps();
+            let mut c01 = _mm256_setzero_ps();
+            let mut c02 = _mm256_setzero_ps();
+            let mut c03 = _mm256_setzero_ps();
+            let mut c10 = _mm256_setzero_ps();
+            let mut c11 = _mm256_setzero_ps();
+            let mut c12 = _mm256_setzero_ps();
+            let mut c13 = _mm256_setzero_ps();
+            let mut c20 = _mm256_setzero_ps();
+            let mut c21 = _mm256_setzero_ps();
+            let mut c22 = _mm256_setzero_ps();
+            let mut c23 = _mm256_setzero_ps();
+            let mut c30 = _mm256_setzero_ps();
+            let mut c31 = _mm256_setzero_ps();
+            let mut c32 = _mm256_setzero_ps();
+            let mut c33 = _mm256_setzero_ps();
+            let mut ki = 0usize;
+            while ki + 8 <= k {
+                let va0 = _mm256_loadu_ps(a0.add(ki));
+                let va1 = _mm256_loadu_ps(a1.add(ki));
+                let va2 = _mm256_loadu_ps(a2.add(ki));
+                let va3 = _mm256_loadu_ps(a3.add(ki));
+                let vb0 = _mm256_loadu_ps(b0.add(ki));
+                c00 = _mm256_fmadd_ps(va0, vb0, c00);
+                c10 = _mm256_fmadd_ps(va1, vb0, c10);
+                c20 = _mm256_fmadd_ps(va2, vb0, c20);
+                c30 = _mm256_fmadd_ps(va3, vb0, c30);
+                let vb1 = _mm256_loadu_ps(b1.add(ki));
+                c01 = _mm256_fmadd_ps(va0, vb1, c01);
+                c11 = _mm256_fmadd_ps(va1, vb1, c11);
+                c21 = _mm256_fmadd_ps(va2, vb1, c21);
+                c31 = _mm256_fmadd_ps(va3, vb1, c31);
+                let vb2 = _mm256_loadu_ps(b2.add(ki));
+                c02 = _mm256_fmadd_ps(va0, vb2, c02);
+                c12 = _mm256_fmadd_ps(va1, vb2, c12);
+                c22 = _mm256_fmadd_ps(va2, vb2, c22);
+                c32 = _mm256_fmadd_ps(va3, vb2, c32);
+                let vb3 = _mm256_loadu_ps(b3.add(ki));
+                c03 = _mm256_fmadd_ps(va0, vb3, c03);
+                c13 = _mm256_fmadd_ps(va1, vb3, c13);
+                c23 = _mm256_fmadd_ps(va2, vb3, c23);
+                c33 = _mm256_fmadd_ps(va3, vb3, c33);
+                ki += 8;
+            }
+            let mut s00 = hsum_avx2(c00); let mut s01 = hsum_avx2(c01);
+            let mut s02 = hsum_avx2(c02); let mut s03 = hsum_avx2(c03);
+            let mut s10 = hsum_avx2(c10); let mut s11 = hsum_avx2(c11);
+            let mut s12 = hsum_avx2(c12); let mut s13 = hsum_avx2(c13);
+            let mut s20 = hsum_avx2(c20); let mut s21 = hsum_avx2(c21);
+            let mut s22 = hsum_avx2(c22); let mut s23 = hsum_avx2(c23);
+            let mut s30 = hsum_avx2(c30); let mut s31 = hsum_avx2(c31);
+            let mut s32 = hsum_avx2(c32); let mut s33 = hsum_avx2(c33);
+            while ki < k {
+                let x0 = *a0.add(ki); let x1 = *a1.add(ki);
+                let x2 = *a2.add(ki); let x3 = *a3.add(ki);
+                let y0 = *b0.add(ki); let y1 = *b1.add(ki);
+                let y2 = *b2.add(ki); let y3 = *b3.add(ki);
+                s00 += x0 * y0; s01 += x0 * y1; s02 += x0 * y2; s03 += x0 * y3;
+                s10 += x1 * y0; s11 += x1 * y1; s12 += x1 * y2; s13 += x1 * y3;
+                s20 += x2 * y0; s21 += x2 * y1; s22 += x2 * y2; s23 += x2 * y3;
+                s30 += x3 * y0; s31 += x3 * y1; s32 += x3 * y2; s33 += x3 * y3;
+                ki += 1;
+            }
+            let (bi0, bi1, bi2, bi3) = match bias {
+                Some(bs) => (*bs.get_unchecked(ni), *bs.get_unchecked(ni + 1),
+                             *bs.get_unchecked(ni + 2), *bs.get_unchecked(ni + 3)),
+                None => (0.0, 0.0, 0.0, 0.0),
+            };
+            *cp.add(mi * n + ni) = s00 + bi0;
+            *cp.add(mi * n + ni + 1) = s01 + bi1;
+            *cp.add(mi * n + ni + 2) = s02 + bi2;
+            *cp.add(mi * n + ni + 3) = s03 + bi3;
+            *cp.add((mi + 1) * n + ni) = s10 + bi0;
+            *cp.add((mi + 1) * n + ni + 1) = s11 + bi1;
+            *cp.add((mi + 1) * n + ni + 2) = s12 + bi2;
+            *cp.add((mi + 1) * n + ni + 3) = s13 + bi3;
+            *cp.add((mi + 2) * n + ni) = s20 + bi0;
+            *cp.add((mi + 2) * n + ni + 1) = s21 + bi1;
+            *cp.add((mi + 2) * n + ni + 2) = s22 + bi2;
+            *cp.add((mi + 2) * n + ni + 3) = s23 + bi3;
+            *cp.add((mi + 3) * n + ni) = s30 + bi0;
+            *cp.add((mi + 3) * n + ni + 1) = s31 + bi1;
+            *cp.add((mi + 3) * n + ni + 2) = s32 + bi2;
+            *cp.add((mi + 3) * n + ni + 3) = s33 + bi3;
+            ni += 4;
+        }
+        while ni < n {
+            let br = std::slice::from_raw_parts(bp.add(ni * k), k);
+            let bi = bias.map_or(0.0, |bs| *bs.get_unchecked(ni));
+            for r in 0..4 {
+                let ar = std::slice::from_raw_parts(ap.add((mi + r) * k), k);
+                *cp.add((mi + r) * n + ni) = dot_avx2(ar, br) + bi;
+            }
+            ni += 1;
+        }
+        mi += 4;
+    }
+    while mi < m {
+        let ar = std::slice::from_raw_parts(ap.add(mi * k), k);
+        for ni in 0..n {
+            let br = std::slice::from_raw_parts(bp.add(ni * k), k);
+            let bi = bias.map_or(0.0, |bs| *bs.get_unchecked(ni));
+            *cp.add(mi * n + ni) = dot_avx2(ar, br) + bi;
+        }
+        mi += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matmul_avx2_matches_scalar() {
+        let (m, n, k) = (17, 19, 29);
+        let a: Vec<f32> = (0..m * k).map(|i| ((i * 7) % 13) as f32 * 0.1 - 0.6).collect();
+        let b: Vec<f32> = (0..n * k).map(|i| ((i * 11) % 17) as f32 * 0.1 - 0.8).collect();
+        let bias: Vec<f32> = (0..n).map(|i| i as f32 * 0.05).collect();
+        let mut c_ref = vec![0.0f32; m * n];
+        let mut c_fast = vec![0.0f32; m * n];
+        matmul_nt_scalar(&a, &b, Some(&bias), &mut c_ref, m, n, k);
+        matmul_nt(&a, &b, Some(&bias), &mut c_fast, m, n, k);
+        for (x, y) in c_ref.iter().zip(c_fast.iter()) {
+            assert!((x - y).abs() < 1e-4, "{x} vs {y}");
+        }
+    }
+
+    #[test]
+    fn encode_startpos_and_black_flip() {
+        let b = Board::default();
+        let (toks, c, ep, flip) = encode_board(&b);
+        assert!(!flip);
+        assert_eq!(c, 15);
+        assert_eq!(ep, 0);
+        assert_eq!(toks[0], 4);   // a1 = own Rook
+        assert_eq!(toks[4], 6);   // e1 = own King
+        assert_eq!(toks[8], 1);   // a2 = own Pawn
+        assert_eq!(toks[60], 12); // e8 = opp King
+
+        // After 1.e4, Black is stm with ep on file e (5).
+        let b2: Board = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1"
+            .parse().unwrap();
+        let (toks2, c2, ep2, flip2) = encode_board(&b2);
+        assert!(flip2);
+        assert_eq!(c2, 15);
+        assert_eq!(ep2, 5);
+        assert_eq!(toks2[4], 6); // Black's own king e8 mirrored to e1 (sq 4)
+    }
+
+    #[test]
+    fn trackb_bin_parity_if_present() {
+        // When nets/trackb1.bin exists locally, verify load + gather == forward_4096.
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/nets/trackb1.bin");
+        if !std::path::Path::new(p).exists() {
+            return;
+        }
+        let m = match Model::load(p).unwrap() {
+            Model::Pawn(pn) => pn,
+            _ => panic!("expected PAWN model"),
+        };
+        assert_eq!(m.dim, 192);
+        assert_eq!(m.layers, 8);
+        assert_eq!(m.n_think, 4);
+
+        let b: Board = "r1bqk2r/ppp2ppp/2n2n2/2bpp3/8/3P1NP1/PPP1PPBP/RNBQK2R w KQkq - 0 1"
+            .parse().unwrap();
+        let mut legal = Vec::new();
+        b.generate_moves(|pm| { legal.extend(pm); false });
+        let fwd = m.forward_raw(&b);
+        let gathered = m.legal_logits(&fwd, &b, &legal);
+        let (pol, val) = m.forward_4096(&b);
+        assert!((val - fwd.val_logit).abs() < 1e-5);
+        for (mv, g) in legal.iter().zip(gathered.iter()) {
+            let (f, t, pr) = net::move_slots(fwd.flip, &b, mv);
+            if pr == 1 || pr == 2 || pr == 3 {
+                assert!(*g <= -1e8);
+            } else {
+                assert!((*g - pol[f * 64 + t]).abs() < 1e-4, "{mv}: {g} vs {}", pol[f * 64 + t]);
+            }
+        }
+    }
+
+    #[test]
+    fn batch_matches_single_board() {
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/nets/trackb1.bin");
+        if !std::path::Path::new(p).exists() {
+            return;
+        }
+        let m = match Model::load(p).unwrap() {
+            Model::Pawn(pn) => pn,
+            _ => panic!("expected PAWN model"),
+        };
+        let boards: Vec<Board> = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "rnbqkbnr/pp2pppp/8/2ppP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R b KQkq - 0 1",
+            "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4",
+        ]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+
+        let singles: Vec<PawnForward> = boards.iter().map(|b| m.forward_raw(b)).collect();
+        for batch in [m.forward_batch_seq(&boards), m.forward_batch_par(&boards)] {
+            assert_eq!(batch.len(), singles.len());
+            for (i, (got, want)) in batch.iter().zip(singles.iter()).enumerate() {
+                assert_eq!(got.flip, want.flip, "board {i}");
+                assert!((got.val_logit - want.val_logit).abs() < 1e-5, "board {i} val");
+                for (a, b) in got.pq.iter().zip(want.pq.iter()) {
+                    assert!((a - b).abs() < 1e-4, "board {i} pq");
+                }
+                for (a, b) in got.pk.iter().zip(want.pk.iter()) {
+                    assert!((a - b).abs() < 1e-4, "board {i} pk");
+                }
+            }
+        }
+    }
+}

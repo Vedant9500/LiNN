@@ -44,6 +44,17 @@ SF MATCH (2026-12-08, play_pawn_vs_sf.py 400 games): raw MLE 2399 on SF19
 UCI_Elo scale (1600:.915 1900:.840 2200:.685 2500:.615); repetition audit
 (SF16 on 84 threefold draws: 49 lost) -> corrected MLE 2313. Match dump:
 /mnt/games/linn-trackb/matches-trackb1.jsonl.
+§10 PORT DONE (2026-12-09): src/fast_search.rs (mate oracle, rep guard, NN
+cache, forced fast-forward) + Search A (batched 1->2 ply beam) + Search B
+(tiny PUCT, exact minimax, <=16 NN) wired into tactics --fast=a|b and
+match_fast (parallel UCI runner). RACE: WAC s1 102 / A 146 / B 164 / MCTS50
+145 (confirmed); blindspots s1 3/9, A=B 7/9. Matches 400/mode @2200/2500/
+2800/3000: raw MLE searchless 2265, A 2442, B 2375; SF16 audit: 0 lost
+threefolds for A/B -> corrected=raw. Ship A. SEE one-ply approx. WARNING:
+/mnt/games NTFS mount broke 2026-12-08 (I/O errors) — HF parquets + hf60m
+shards + python match dump currently inaccessible; match_fast outputs in
+/mnt/data/linn-match-race/. Check disk/remount (dual-boot chkdsk) before
+relying on /mnt/games data.
 
 ## Project
 LiNN: laptop-first policy+value chess net (Nano 0.5M / Micro 2.5M) playing via PUCT-MCTS in Rust (`src/search.rs`, `src/bin/selfplay.rs`) with batched GPU eval (`training/eval_server.py`). Supervised pretrain done (`~/lily-data/linn/micro-g2.pt` Micro 2.5M, 50ep). Self-play league next. ` /mnt/data/lily` and ` /mnt/data/NNUE` are **READ ONLY** — never edit. Work dir ` /mnt/data/LiNN`.

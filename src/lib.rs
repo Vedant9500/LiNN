@@ -7,8 +7,10 @@
 
 pub mod audit;
 pub mod board;
+pub mod fast_search;
 pub mod net;
 pub mod openings;
+pub mod pawn_net;
 pub mod policy;
 pub mod prep_common;
 pub mod search;

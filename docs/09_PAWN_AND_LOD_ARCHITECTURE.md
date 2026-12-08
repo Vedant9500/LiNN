@@ -252,3 +252,89 @@ Track four orthogonal gates—never judge by training loss or Stockfish-Elo alon
 4. **Stockfish 19 `UCI_LimitStrength` Matches + Repetition Audit:**
    * Play paired-color matches at `1600 / 1900 / 2200 / 2500` with and without `--avoid-repetition` (`v > 0.6`).
    * **Mandatory honesty check (from `pawn/results/matches.md`):** evaluate every repetition-draw final position with full-strength Stockfish `d16` to separate genuine defensive holds from opponent-gifted repetition draws in losing positions.
+
+---
+
+## 10. Rust Port Status & Fast Non-MCTS Hybrid Search Spec
+
+### 10.1 Implemented Pure-Rust Port (`trackb1`, Verified)
+
+* **Exporter ([`training/export_pawn.py`](file:///mnt/data/LiNN/training/export_pawn.py)):** Calls `model.strip_aux_heads()` and exports `PAWN1` fp32 (`nets/trackb1.bin`, `12.64 MB`, 151 tensors / `3,159,560` params) and `PAWN2` per-row int8 (`nets/trackb1-int8.bin`, `3.40 MB`, 49 `i8` + 102 `fp32` tensors).
+* **Inference Engine ([`src/pawn_net.rs`](file:///mnt/data/LiNN/src/pawn_net.rs)):** Pure-Rust `PawnNet` + `Model` unified dispatcher (`LINN1`/`LINN2` and `PAWN1`/`PAWN2`) using `cozy-chess` and [`net::move_slots`](file:///mnt/data/LiNN/src/net.rs) with AVX2+FMA 4×4 `matmul_nt`, scalar fallback, and batched inference (`forward_batch`, `forward_batch_seq` zero-rayon path, `forward_batch_par`).
+* **Wired Binaries:** [`src/bin/infer.rs`](file:///mnt/data/LiNN/src/bin/infer.rs), [`src/bin/tactics.rs`](file:///mnt/data/LiNN/src/bin/tactics.rs), [`src/bin/selfplay.rs`](file:///mnt/data/LiNN/src/bin/selfplay.rs), and [`src/search.rs`](file:///mnt/data/LiNN/src/search.rs) (`cargo test --lib`: `59/59` green, `0` build warnings).
+* **PyTorch Parity (8 normalized FENs across White/Black STM, legal EP, castling, promotion, tactics):**
+  * `PAWN1`: `max_all_diff <= 2.1e-5`, `val_diff <= 4e-6`, `100%` top-1 match.
+  * `PAWN2`: `max_legal_diff <= 0.218`, `val_diff <= 0.070`, `100%` top-1 match.
+  * *Gotcha:* `python-chess` `Board.fen()` strips pseudo-EP squares lacking an adjacent attacker, whereas `cozy-chess::Board::from_fen` preserves them.
+* **Current Tactics Baselines (`nets/trackb1.bin`, CPU):**
+  * Searchless (`--s1`): `WAC 300 = 102/300 (34%)` (`trackb1-int8.bin`: `103/300`), `lily-mini = 9/10 (90%)`.
+  * MCTS+qsearch (`@sims=16 --qdepth=3 --qweight=0.7`): `WAC 300 = 117/300 (39%)`.
+  * MCTS+qsearch (`@sims=50 --qdepth=3 --qweight=0.7`): `WAC 300 = 145/300 (48%)`, `lily-mini = 9/10 (90%)`, `blindspots = 5/9 (55%)`.
+
+### 10.2 Measured CPU Batch Scaling (`trackb1.bin --bench`, `m = B × 68`)
+
+Because `t_len = 64 + n_think = 68` already feeds dense matrices into the transformer linears (`qkv`, `proj`, `up`, `down`, `pq`, `pk`) at `B = 1`, batching primarily removes `GAB` / value-head `m = 1` matvecs and `rayon` synchronization barriers:
+
+| Mode | `B = 1` | `B = 4` (`per_board` / ratio) | `B = 8` (`per_board` / ratio) |
+|---|---:|---:|---:|
+| **`seq`** (`forward_batch_seq`, `0`-rayon, 1 thread/worker) | **`10.21ms`** (`min 9.37ms`) | `38.87ms` (`9.72ms/bd`, **`3.81x`**) | `77.87ms` (`9.73ms/bd`, **`7.62x`**) |
+| **`par`** (`forward_batch_par`, multi-thread `rayon`) | **`6.71ms`** (`min 5.84ms`) | `21.61ms` (`5.40ms/bd`, **`3.22x`**) | `40.65ms` (`5.08ms/bd`, **`6.06x`**) |
+
+**Architectural Consequence:**
+* For 400-game matches, run **8 parallel single-thread workers** (`RAYON_NUM_THREADS=1` / `forward_batch_seq`): aggregate throughput is **`~785 evals/s`** (`8 / 10.2ms`). At **3–6 NN evals/move amortized**, 400 games finish in **~2–4 minutes** (vs. multi-hour 50-sim sequential MCTS).
+* Because `B = 4` sequential is **`3.81x`** `B = 1` (~5% savings/board, not ~2.2×), **never pad batches with low-prior junk moves**. Always use **adaptive tight batching (`B = 1..3`)** so every NN call evaluates a genuine contender.
+
+### 10.3 Anti-Patterns to Avoid (`trackb1` ~2400 Base Net)
+
+1. **No Naive Material/PST Alpha-Beta PV Filtering:** Running a shallow material/PST Negamax to pick surviving PVs lets a ~1400 material counter decide which moves survive and how the opponent replies—burying real positional sacrifices before `PawnNet` ever evaluates a leaf.
+2. **No Material/QSearch Cp Vetoes:** Hard-vetoing moves that drop `>= 120–150 cp` in captures-only qsearch overrides sound 2400-level sacrifices and degrades positional play into scared material hoarding.
+3. **Do Not Conflate 1-Ply `-V(s_i)` with 2-Ply Minimax:** Evaluating root children `s_i` gives 1-ply value plus opponent policy `P(s_i)`, not 2-ply minimax over opponent replies.
+4. **Do Not Blindly Trust High Root Priors (`p1 >= 0.70`) Under Check/Capture Threats:** Transformers often stay overconfident on automatic recaptures/patterned checks even when a sharp refutation exists.
+
+### 10.4 Shared Search Infrastructure (`src/fast_search.rs`, Implemented)
+
+Both candidate search algorithms below must share these four exact, zero-false-positive primitives:
+
+1. **Iterative-Deepening Check-Extension Mate Oracle (`< 0.5ms` worst case):**
+   * Search `mate-in-1`, then `mate-in-2`, then `mate-in-3` over **checks and evasions only**, enforced by a **hard node cap (`1,000–2,000` nodes)** so open Queen+Rook endgames cannot spike latency.
+   * **Root rule:** If a forced mate exists for STM, return it immediately (`0` NN evals). For any candidate root move that allows an opponent forced mate-in-1/2/3, **hard-veto it** (zero false positives on real sacrifices).
+2. **Winning Threefold-Repetition Guard:**
+   * Pass game `HistoryBoard` into search. When `wp_root > 0.65` (calibrated NN value clearly ahead), penalize or avoid candidate moves that trigger 2-fold/3-fold repetition unless all non-mated alternatives lose.
+3. **Bounded Stateless Zobrist NN Cache (`board.hash()`):**
+   * Cache **only raw `PawnNet` outputs** (`val_logit` + top-K `(Move, logit)` pairs, or raw policy/value), **never backed-up search Q-values** (prevents Graph History Interaction bugs since `board.hash()` excludes repetition history).
+   * Fixed cap (`4,096–8,192` entries, direct-mapped or ring overwrite) to keep memory strictly bounded.
+4. **Zero-Cost Forced-Node Fast-Forward:**
+   * Any node with `legal_moves.len() == 1` (single forced evasion/reply) or terminal state (`checkmate`, `stalemate`, `50-move`, `3-fold`) advances immediately for **`0` NN evals**.
+
+### 10.5 The Two Searches (Implemented & Raced, 2026-12-09)
+
+Wire both into [`tactics.rs`](file:///mnt/data/LiNN/src/bin/tactics.rs) and a lightweight UCI / parallel Stockfish match binary (logging full **W/D/L, threefold-repetition draw %, avg NN evals/move, and Stockfish `d16` audit of repetition draws**):
+
+* **Search A — Tight Batched 1→2 Ply Surprise-Gated Beam (`forward_batch_seq`)**
+  1. **Root (`B = 1` or `0ms` TT hit):** Run the exact mate oracle. Fast-forward single-legal-move boards (`0` evals). Early exit after 1 eval only if `p1 >= 0.85` AND tactical check/capture threat triggers stay quiet.
+  2. **Pass 1 (`B = 1..3` dynamic, unpadded):** Evaluate only top genuine contenders (e.g., top-`K <= 3` by prior logit margin / cumulative mass) to obtain 1-ply value verification `1 - wp(s_i)` and opponent policy `P(s_i)`. Early stop if the root #1 move holds a clean margin without a negative value surprise vs `wp_root`.
+  3. **Pass 2 (`B = 2..6` dynamic, surprise/close lines only):** Expand the top `2` (at most `3`) surviving candidates `s_i` with the opponent's **top-2 NN policy replies PLUS the opponent's single sharpest non-policy `cozy-chess` check or positive-SEE capture** `s_{i,j}` (plugging learned-prior blind spots without material bias). Fast-forward forced `1`-legal-move grandchildren, batch-eval surviving leaves, and select `argmax_i min_j wp(s_{i,j})` (subject to the exact mate oracle and winning repetition guard).
+
+* **Search B — Tiny Batched Best-First PUCT + Exact Minimax Backup (`12–16` NN evals max)**
+  1. **Selection:** Use PUCT with mild virtual loss solely to select frontier leaves (`B = 1..3` adaptive per batch — never padding empty batch slots with low-prior junk).
+  2. **Forced-Chain Depth Extension:** Fast-forward `legal_moves.len() == 1` and terminal nodes for `0` NN evals so `12–16` NN calls can still punch `5–8` plies deep along forcing check sequences (`Qxh7+ Kxh7 Rh3+ Kg8 Rh8#`).
+  3. **Exact Negamax Minimax Backup (Critical Fix):** Never average `Q` across visits or pick `argmax(visits)` at `12–16` nodes (which misses a 3-ply `-0.90` trap behind two `+0.80` visits). Back up **exact negamax minimax values** from evaluated leaves to parents and pick the root move by **backed-up minimax value** (breaking ties by root prior), guarded by the exact mate oracle and winning repetition guard.
+
+**Acceptance Gate:** Compare **Searchless (`--s1`)**, **Search A**, **Search B**, and **50-sim MCTS (`145/300` WAC baseline)** across `WAC 300`, `lily-mini`, `blindspots`, CPU `ms/move`, and paired 400-game matches against Stockfish (testing both `UCI_LimitStrength` and fixed-node/time-controlled baselines).
+
+**Race results (2026-12-09, `trackb1.bin` CPU, `tactics --fast=`, `match_fast` 400 games/mode at SF 2200/2500/2800/3000, 50 ms):**
+
+| Mode | WAC 300 | mini | blind | avg NN/move | ms/move | vs2200 | vs2500 | vs2800 | vs3000 | MLE raw=coded |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Searchless (`--s1`) | 102 | 9/10 | 3/9 | 1.0 | ~7 | .450 | .295 | .075 | .035 | 2265 → **2263** |
+| **Search A** | **146** | 9/10 | **7/9** | 7.2–8.7 | ~96 | .595 | **.555** | **.160** | .060 | **2442** |
+| Search B | **164** | 9/10 | **7/9** | 14.3 | ~176 | **.615** | .450 | .080 | .020 | 2375 |
+| MCTS@50+q3 (ref) | 145 | 9/10* | 5/9* | 50 sims | ~330† | — | — | — | — | — |
+
+\* §10.1 baselines. † WAC run 98 s/300 positions. Repetition audit (SF19 depth16):
+**0 lost** (−300 cp) among A's 56 and B's 25 threefold draws (searchless 1/37) —
+corrected MLE = raw here, unlike the python searchless match (§9.4 caveat).
+Verdict: **A ships** (best match Elo at ~half B's cost); B wins pure tactics
+(WAC 164) but its exact-minimax backup over NN values is too pessimistic in real
+games (2500: .450 vs A's .555). SEE is a one-ply approximation (victim − mover
+value if any recapture exists). Match dumps: `/mnt/data/linn-match-race/matches-rust-*.jsonl`.

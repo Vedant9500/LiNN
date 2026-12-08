@@ -721,7 +721,7 @@ fn promo_idx(mv: &Move) -> usize {
 /// king-takes-own-rook (NOT file distance: cozy's deltas are 3 and 4, and a
 /// ==2 check never fires — shipped dead from the start, caught by a WAC
 /// parity row where O-O outscored O-O-O on h1-square mass).
-fn move_slots(black_stm: bool, board: &Board, m: &Move) -> (usize, usize, usize) {
+pub fn move_slots(black_stm: bool, board: &Board, m: &Move) -> (usize, usize, usize) {
     let (mut f, mut t) = (sq_idx(m.from), sq_idx(m.to));
     if board.piece_on(m.from) == Some(Piece::King)
         && board.piece_on(m.to) == Some(Piece::Rook)

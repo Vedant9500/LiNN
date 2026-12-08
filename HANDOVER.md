@@ -30,6 +30,11 @@ FULL RUN LAUNCHED 2026-12-08 ~18:02 IST: train_pawn pid via nohup, log
 every 10000. ETA ~2.8h. Monitor: tail log + runs/trackb1/log.jsonl.
 Resume if killed: same cmd + --resume runs/trackb1/last.pt (positions must
 stay 56541000). Smoke artifacts: shards-smoke/ + training/runs/smoke2m.
+OPTIMIZER UPDATE (2026-12-08, user commits f1ef772+f116b09): default is now
+mars_muon (MARSMuon+AdamW, optim_pawn.py) after 2M A/B (puzzles 54.91% vs muon
+54.76%, tie; AdEMAMix rejected 36.71%). Resume asserts optimizer match —
+trackb1 ckpt is muon, resume it with --optimizer muon. Also in f1ef772:
+PV sort, stratified val, mix-shards prefetch trainer.
 TRACKB1 RESULT (2026-12-08, done): val_acc 54.46%, val_pol 1.4791, DeepMind 10k
 puzzles 76.27% (pawn 0.94M/180M: 53.96%/74.64% — beaten at 56.5M pos, every band).
 Decay phase gave +2.6pp val_acc (51.8%@41M -> 54.46%). Champion nets/trackb1.pt

@@ -91,8 +91,9 @@ python3 train_pawn.py --data /mnt/games/linn-trackb/shards-60m \
   --positions 60000000 --batch 1024 --compile --compile-mode default \
   --puzzles /mnt/games/linn-trackb/data/puzzles.csv \
   --out runs/trackb1
-# resume after interruption:
-python3 train_pawn.py ... --resume runs/trackb1/last.pt
+# resume after interruption (optimizer must match ckpt; trackb1 was trained
+# with plain Muon, so it needs --optimizer muon under the new default):
+python3 train_pawn.py ... --optimizer muon --resume runs/trackb1/last.pt
 
 # puzzle gate on a checkpoint
 python3 eval_pawn.py runs/trackb1/best.pt --puzzles /mnt/games/linn-trackb/data/puzzles.csv

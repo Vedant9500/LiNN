@@ -140,7 +140,13 @@ temporary `val_pol` bump at shards 14–16 where `mean_pvs` dipped 2.25→1.51.)
       - `mars` (`MARSMuon + AdEMAMix`): `val_pol 2.1049`, `val_acc 37.24%`, `val_aux 0.3136`, puzzles **36.71%** (AdEMAMix slow-EMA destabilized value/aux heads at `adam_lr=3e-3` during decay at step 1600)
       - **`mars_muon` (`MARSMuon + AdamW`, new default):** `val_pol 1.7832`, `val_acc 45.18%`, `val_aux 0.0585`, puzzles **54.91%** (`1600–2799`: `36.6% / 18.6% / 6.9%` vs `35.3% / 17.5% / 6.3%`), `4,114 pos/s`
 - [ ] Rust export (`src/net.rs`) parity + searchless-vs-MCTS compare (docs/09 Stage 3)
-- [ ] Stockfish 19 limited-strength matches + repetition audit (docs/09 §9.4)
+- [x] Stockfish 19 limited-strength matches + repetition audit (docs/09 §9.4),
+      2026-12-08 (`play_pawn_vs_sf.py`, 400 games, 50 ms/move, avoid-repetition on):
+      vs 1600 .915 (86/11/3) · 1900 .840 (77/14/9) · 2200 .685 (54/29/17) ·
+      2500 .615 (39/45/16) → raw MLE **2399** (SF scale; pawn reported ~2109).
+      **Audit** (`audit_repetitions.py`, SF19 depth16 on 84 threefold draws):
+      49 lost (58%, many forced mates), 28 equal, 3 better → repetition-corrected
+      MLE **2313**. Report both numbers; the gap is the pawn-caveat inflation.
 
 At compiled-default 5,707 pos/s a 10 h run sees ~205M positions — data
 (60–100M slice), not compute, is the binding constraint; plan the run length

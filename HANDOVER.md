@@ -40,6 +40,10 @@ puzzles 76.27% (pawn 0.94M/180M: 53.96%/74.64% — beaten at 56.5M pos, every ba
 Decay phase gave +2.6pp val_acc (51.8%@41M -> 54.46%). Champion nets/trackb1.pt
 (+provenance; puzzle-gate promotion, H2H/SF-match pending). Next levers ranked
 in docs/10: more data (180M), bigger model under 15MB, Rust export+search.
+SF MATCH (2026-12-08, play_pawn_vs_sf.py 400 games): raw MLE 2399 on SF19
+UCI_Elo scale (1600:.915 1900:.840 2200:.685 2500:.615); repetition audit
+(SF16 on 84 threefold draws: 49 lost) -> corrected MLE 2313. Match dump:
+/mnt/games/linn-trackb/matches-trackb1.jsonl.
 
 ## Project
 LiNN: laptop-first policy+value chess net (Nano 0.5M / Micro 2.5M) playing via PUCT-MCTS in Rust (`src/search.rs`, `src/bin/selfplay.rs`) with batched GPU eval (`training/eval_server.py`). Supervised pretrain done (`~/lily-data/linn/micro-g2.pt` Micro 2.5M, 50ep). Self-play league next. ` /mnt/data/lily` and ` /mnt/data/NNUE` are **READ ONLY** — never edit. Work dir ` /mnt/data/LiNN`.

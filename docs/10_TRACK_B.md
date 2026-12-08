@@ -41,17 +41,21 @@ linear decay over final 25%. Batch 1024.
 
 ## Data
 
-- Source: `https://database.lichess.org/lichess_db_eval.jsonl.zst`
-  (22.55 GB, 418M+ FENs). **Measured delivery to this machine: ~1.25 MB/s**
-  (single and 4-way parallel ranges give the same aggregate → per-IP CDN
-  throttle, not local link). Full file ≈ 5 h; a 60M-position slice needs
-  only the first ~3.3 GB. Prep itself is fast (below), so the practical
-  recipe is: snapshot the growing download, prep slices, train.
-  (Measured delivery was slower/more variable than the first sample —
-  0.34–1.25 MB/s — so the slice ETA stretches to ~1–3 h. The HuggingFace
-  normalized-parquet mirror from docs/09 §7.1 measures ~6.2 MB/s per
-  connection but carries single-PV hard targets. **Data-route decision
-  deferred** — see HANDOVER Track B entry.)
+- Source (actual, 2026-12-08): official HF dump
+  `Lichess/chess-position-evaluations` (de-normalized rows
+  fen/line/depth/knodes/cp/mate, 1,003M rows / 416M positions, 20×2.2 GB
+  parquet). Downloaded files 0000/0007/0014 (spread) at ~6 MB/s/conn;
+  `prep_pawn_parquet` regroups rows per fen (deepest group wins) into the
+  identical 121 B records. 155.9M rows → 56.54M train + 200k val in 81 s.
+  Ruled out: `mateuszgrzyb/lichess-stockfish-normalized` (316M deduped)
+  has **no move column** (fen/depth/cp/mate only — value-only, unusable
+  for policy); direct `database.lichess.org` download measured
+  0.34–1.25 MB/s (per-IP throttle, IPv6 worse) — 930 MB partial remains
+  at `/mnt/games/linn-trackb/lichess_db_eval.jsonl.zst`, resumable but
+  no longer needed. No better corpus found: Lc0 MCTS-visit datasets are
+  the only qualitatively different teacher, at much higher pipeline cost.
+  Castling-flag bug found+fixed during parquet validation (cozy encoding
+  is king-takes-rook; flags now parse either spelling; pol_idx unchanged).
 - Record: 121 B/position (docs/09 §7.3). Decontamination key = placement +
   side-to-move + castling (ep field ignored — over-excludes, never leaks;
   ep conventions differ between producers). Covers every solution-line
@@ -117,7 +121,10 @@ single-file memmap if val curves look order-sensitive).
       already above upstream pawn's 2M-position ablation (52.3%);
       checkpoint best/last/final + resume verified (step 1953→2050)
 - [ ] 10M–30M ablation vs pawn preset at equal positions (sanity: Track B ≥ pawn)
-- [ ] Full ~60M–100M run → puzzles.csv gate (target >70%; pawn 0.94M/180M = 74.6%)
+- [x] Full-run launch (2026-12-08): 56.54M HF positions, `--positions 56541000`,
+      compiled-default, log `/mnt/games/linn-trackb/runs-trackb1.log`,
+      checkpoints `training/runs/trackb1/` (best/last every 2000 steps)
+- [ ] Full run finish → puzzles.csv gate (target >70%; pawn 0.94M/180M = 74.6%)
 - [ ] Rust export (`src/net.rs`) parity + searchless-vs-MCTS compare (docs/09 Stage 3)
 - [ ] Stockfish 19 limited-strength matches + repetition audit (docs/09 §9.4)
 

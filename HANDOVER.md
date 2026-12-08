@@ -20,10 +20,16 @@ SMOKE DONE (2026-12-07): 2M positions -> val_acc 46.7%, DeepMind 10k puzzles 56.
 non_blocking, duplicate final eval, bf16-backbone CPU contract). Compiled throughput
 ~5,700-6,000 pos/s, VRAM 4.6GB. Download at ~848MB and crawling (0.34-1.25MB/s
 variable); HF parquet mirror measured ~6.2MB/s per conn (hard-target rows).
-DATA-ROUTE DECISION DEFERRED to tomorrow (user): (a) both HF-now+lichess-main,
-(b) lichess-only 60M slice, (c) HF-only. Resume: check download size
-(/mnt/games/linn-trackb/lichess_db_eval.jsonl.zst) -> snapshot first ~3.3GB ->
-prep 60M per docs/10 commands; smoke shards+ckpt at shards-smoke/ + training/runs/smoke2m.
+DATA ROUTE RESOLVED (2026-12-08): official HF `Lichess/chess-position-evaluations`
+denormalized parquet (files 0000/0007/0014 spread, ~6MB/s) -> prep_pawn_parquet
+(shared prep_common lib; castling-flag bug fixed+tested) -> shards-hf60m
+56.54M train/200k val. Normalized HF set ruled out (no move column).
+FULL RUN LAUNCHED 2026-12-08 ~18:02 IST: train_pawn pid via nohup, log
+/mnt/games/linn-trackb/runs-trackb1.log, ckpts training/runs/trackb1/,
+--positions 56541000 compile-default, evals every 2000 steps, puzzles(1k)
+every 10000. ETA ~2.8h. Monitor: tail log + runs/trackb1/log.jsonl.
+Resume if killed: same cmd + --resume runs/trackb1/last.pt (positions must
+stay 56541000). Smoke artifacts: shards-smoke/ + training/runs/smoke2m.
 
 ## Project
 LiNN: laptop-first policy+value chess net (Nano 0.5M / Micro 2.5M) playing via PUCT-MCTS in Rust (`src/search.rs`, `src/bin/selfplay.rs`) with batched GPU eval (`training/eval_server.py`). Supervised pretrain done (`~/lily-data/linn/micro-g2.pt` Micro 2.5M, 50ep). Self-play league next. ` /mnt/data/lily` and ` /mnt/data/NNUE` are **READ ONLY** — never edit. Work dir ` /mnt/data/LiNN`.

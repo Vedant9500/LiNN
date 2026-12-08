@@ -183,11 +183,39 @@ def test_multishard_and_resume():
     print("multishard + resume ok")
 
 
+def test_mars_optimizer_smoke():
+    from optim_pawn import AdEMAMix, MARSMuon
+    torch.manual_seed(0)
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    m = PawnTransformer(pawn_config()).to(dev)
+    mu_p = [p for n, p in m.named_parameters()
+            if n.startswith("blocks.") and p.ndim == 2 and any(k in n for k in (".qkv.", ".proj.", ".up.", ".down."))]
+    ad_p = [p for n, p in m.named_parameters()
+            if not (n.startswith("blocks.") and p.ndim == 2 and any(k in n for k in (".qkv.", ".proj.", ".up.", ".down.")))]
+    opt_m = MARSMuon(mu_p, lr=0.02)
+    opt_a = AdEMAMix(ad_p, lr=3e-3)
+    boards = torch.randint(0, 13, (64, 64), device=dev)
+    aux = torch.zeros(64, 2, dtype=torch.long, device=dev)
+    target = torch.randint(0, 4096, (64,), device=dev)
+    losses = []
+    for _ in range(30):
+        pol, val = m(boards, aux)
+        loss = F.cross_entropy(pol, target) + 0.5 * F.binary_cross_entropy_with_logits(
+            val, torch.full((64,), 0.5, device=dev))
+        opt_m.zero_grad(set_to_none=True); opt_a.zero_grad(set_to_none=True)
+        loss.backward()
+        opt_m.step(); opt_a.step()
+        losses.append(loss.item())
+    assert losses[-1] < 0.7 * losses[0], losses
+    print(f"mars_hybrid smoke {losses[0]:.3f} -> {losses[-1]:.3f}")
+
+
 if __name__ == "__main__":
     test_param_counts()
     test_forward_shapes()
     test_sdpa_bf16_and_cpu_fp32()
     test_encode_parity()
     test_overfit_smoke()
+    test_mars_optimizer_smoke()
     test_multishard_and_resume()
     print("ALL OK")

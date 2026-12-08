@@ -12,7 +12,8 @@ RTX 4060 run. No `Core × K` looping (that's Track A), no Rust search port yet
 | `training/pawn_board.py` | STM-canonical encoding (port of upstream `pawn/board.py`, MIT) + parity helpers |
 | `training/model_pawn.py` | `PawnTransformer`: GAB + QK-RMSNorm + SwiGLU + ValueResidual + think registers + fp32 bilinear/value heads + strippable AuxThinkHeads |
 | `src/bin/prep_pawn.rs` | Streaming prep: `lichess_db_eval.jsonl.zst` → 121 B records (boards/aux/pol/value + 4 aux bitboards + flags), puzzle/EPD decontamination, val exclusion |
-| `training/train_pawn.py` | Trainer: full-4096 CE (WP τ=0.02) + 0.5·BCE + λ_aux=0.08→0.01 aux loss; Muon+AdamW; WSD schedule; checkpoint/resume; periodic val + puzzle eval |
+| `training/train_pawn.py` | Trainer: full-4096 CE (WP τ=0.02) + 0.5·BCE + λ_aux=0.08→0.01 aux loss; `MARSMuon+AdamW` default (`--optimizer mars_muon`); WSD schedule; mixed-shard prefetch; checkpoint/resume; periodic val + puzzle eval |
+| `training/optim_pawn.py` | `MARSMuon` (arXiv:2510.21800) + `AdEMAMix` (arXiv:2409.03137) ported from `Zeno / LOD` |
 | `training/eval_pawn.py` | Searchless legal-masked move choice + DeepMind exact-sequence puzzle protocol (+ rating bands, Lichess themes) |
 | `training/test_pawn.py` | Gates: param counts, shapes, encode parity, overfit smoke |
 | `training/check_prep_parity.py` | Rust records vs independent python-chess recompute (all fields) |
@@ -33,11 +34,14 @@ backbone (blocks+templates incl. residual stream) bf16 — the upstream pawn
 split via PyTorch autocast. Eager fp32-residual was profiled 2.4× slower
 (cast-copy churn) and rejected.
 
-Optimizers: Muon (lr 0.012, momentum 0.95, nesterov, ns5, wd 0,
-`adjust_lr_fn="original"`) on 2D block matrices (qkv/proj/up/down); AdamW
-(lr 3e-3, betas 0.9/0.95, wd 0) on everything else (embeddings, norms, GAB
-MLPs, templates, pq/pk, heads). WSD: 500-step warmup → constant →
-linear decay over final 25%. Batch 1024.
+Optimizers: **`MARSMuon`** (default `--optimizer mars_muon`, lr 0.012,
+momentum 0.95, gamma 0.025, nesterov, ns5, wd 0, `sqrt(max(1, out/in))`
+scaling) on 2D block matrices (`qkv/proj/up/down`) + **`AdamW`** (lr 3e-3,
+betas 0.9/0.95, wd 0) on everything else (embeddings, norms, GAB MLPs,
+templates, pq/pk, heads). `--optimizer muon` (`torch.optim.Muon + AdamW`)
+and `--optimizer mars` (`MARSMuon + AdEMAMix`, only safe at lower `adam-lr`)
+are also available. WSD: 500-step warmup → constant → linear decay over final
+25%. Batch 1024.
 
 ## Data
 
@@ -94,11 +98,12 @@ python3 train_pawn.py ... --resume runs/trackb1/last.pt
 python3 eval_pawn.py runs/trackb1/best.pt --puzzles /mnt/games/linn-trackb/data/puzzles.csv
 ```
 
-Trainer data order: shard-sequential (within-shard permutation, sorted batch
-indices for memmap IO) — upstream pawn used a global permutation over RAM;
-the lichess dump is not theme-sorted, so shard-local shuffling is the
-accepted deviation (noted here so a future run can switch to block-shuffled
-single-file memmap if val curves look order-sensitive).
+Trainer data order (post-`f1ef772`): shuffled multi-shard interleaving
+(`--mix-shards 8`, sorted indices within each shard for memmap IO, 2-slot
+pinned-memory background prefetch + GPU bitboard unpacking) with
+hash-strided `val.bin` sampling in `prep_pawn` (`--val-stride 0` auto).
+*(Original `trackb1` ran shard-sequentially before this fix, which caused a
+temporary `val_pol` bump at shards 14–16 where `mean_pvs` dipped 2.25→1.51.)*
 
 ## Measured gates (this machine, RTX 4060 Laptop 8 GB)
 
@@ -129,6 +134,10 @@ single-file memmap if val curves look order-sensitive).
       at 56.5M positions, in every rating band (400–799: 98.7%, 800–1199: 94.5%,
       1200–1599: 86.0%, 1600–1999: 67.8%, 2000–2399: 40.0%, 2400–2799: 15.0%).
       Champion filed: `nets/trackb1.pt` (+sha256/provenance; H2H gate pending)
+- [x] Optimizer A/B (2026-12-08, 2.048M positions on `shards-hf60m`, `--seed 0 --mix-shards 8 --compile`, full 10k puzzles):
+      - `muon` (`Muon + AdamW`): `val_pol 1.7884`, `val_acc 45.05%`, `val_aux 0.0592`, puzzles **54.76%**, `4,042 pos/s`
+      - `mars` (`MARSMuon + AdEMAMix`): `val_pol 2.1049`, `val_acc 37.24%`, `val_aux 0.3136`, puzzles **36.71%** (AdEMAMix slow-EMA destabilized value/aux heads at `adam_lr=3e-3` during decay at step 1600)
+      - **`mars_muon` (`MARSMuon + AdamW`, new default):** `val_pol 1.7832`, `val_acc 45.18%`, `val_aux 0.0585`, puzzles **54.91%** (`1600–2799`: `36.6% / 18.6% / 6.9%` vs `35.3% / 17.5% / 6.3%`), `4,114 pos/s`
 - [ ] Rust export (`src/net.rs`) parity + searchless-vs-MCTS compare (docs/09 Stage 3)
 - [ ] Stockfish 19 limited-strength matches + repetition audit (docs/09 §9.4)
 
@@ -140,7 +149,7 @@ restarted from `last.pt` at a shorter horizon if the slice completes early).
 ## Deviations from docs/09 (recorded deliberately)
 
 1. Exclusion key drops the ep field (3 fields, not 4) — see Data above.
-2. Trainer streams shard-sequentially instead of one global permutation.
+2. Trainer mixes across `--mix-shards 8` shuffled shards (not a single global permutation over all 56M+ rows).
 3. `backbone_bf16` residual stream (upstream MLX block dtype) instead of
    fp32-residual autocast — profiled faster; heads remain fp32.
 4. Muon LR 0.012 fixed (docs/09 sweep range 0.01–0.015); re-sweep only if the

@@ -5,9 +5,11 @@ Loss = full-4096-way CE vs MultiPV-5 win-probability targets (tau=0.02)
      + 0.5 * BCE(value, wp_best)
      + lambda_aux(t) * (BCE(per-square aux bitboards) + 0.25 * BCE(flags)),
 lambda_aux 0.08 stable -> 0.01 over the final 25% (docs/09 §8.2).
-Optimizers: Muon (2D block matrices qkv/proj/up/down) + AdamW (everything
-else, betas 0.9/0.95); WSD schedule — 500-step warmup, constant, linear
-decay over the final 25%. Backbone bf16 autocast, heads fp32 (in-model).
+Optimizers: default `mars_muon` (`MARSMuon` on 2D block matrices + `AdamW` on
+everything else, betas 0.9/0.95); `--optimizer muon` (`Muon+AdamW`) and
+`--optimizer mars` (`MARSMuon+AdEMAMix`, lower `adam-lr` only) also supported.
+WSD schedule — 500-step warmup, constant, linear decay over the final 25%.
+Backbone bf16 autocast, heads fp32 (in-model).
 
 Data streams across a rotating window of shuffled shards (`--mix-shards`,
 sorted indices within each shard for sequential memmap IO) with pinned-memory
@@ -33,6 +35,7 @@ import torch.nn.functional as F
 from eval_pawn import puzzle_accuracy
 from model_pawn import (PawnTransformer, count_params, pawn_config,
                         save_checkpoint, trackb_config)
+from optim_pawn import AdEMAMix, MARSMuon
 
 REC_DT = np.dtype([
     ("boards", "u1", (64,)), ("aux", "u1", (2,)), ("pol_idx", "<u2", (5,)),
@@ -227,6 +230,8 @@ def main():
     ap.add_argument("--batch", type=int, default=1024)
     ap.add_argument("--mix-shards", type=int, default=8,
                     help="number of shuffled shards interleaved per window")
+    ap.add_argument("--optimizer", choices=["muon", "mars_muon", "mars"], default="mars_muon",
+                    help="mars_muon = MARSMuon+AdamW (default); muon = Muon+AdamW; mars = MARSMuon+AdEMAMix")
     ap.add_argument("--muon-lr", type=float, default=None)
     ap.add_argument("--adam-lr", type=float, default=3e-3)
     ap.add_argument("--value-weight", type=float, default=0.5)
@@ -273,19 +278,35 @@ def main():
         is_block_mat = (name.startswith("blocks.") and p.ndim == 2 and
                         any(k in name for k in (".qkv.", ".proj.", ".up.", ".down.")))
         (muon_params if is_block_mat else adam_params).append(p)
-    opt_muon = torch.optim.Muon(muon_params, lr=muon_lr, momentum=0.95,
-                                nesterov=True, ns_steps=5, weight_decay=0.0,
-                                adjust_lr_fn="original")
-    opt_adam = torch.optim.AdamW(adam_params, lr=args.adam_lr, betas=(0.9, 0.95),
-                                 weight_decay=0.0)
-    print(f"muon tensors={len(muon_params)} adam tensors={len(adam_params)} "
-          f"muon_lr={muon_lr} adam_lr={args.adam_lr}", flush=True)
+    if args.optimizer == "mars":
+        opt_muon = MARSMuon(muon_params, lr=muon_lr, momentum=0.95, gamma=0.025,
+                            nesterov=True, ns_steps=5, weight_decay=0.0)
+        opt_adam = AdEMAMix(adam_params, lr=args.adam_lr,
+                            betas=(0.9, 0.95, 0.9995), alpha=3.0,
+                            alpha_warmup_steps=200, weight_decay=0.0)
+    elif args.optimizer == "mars_muon":
+        opt_muon = MARSMuon(muon_params, lr=muon_lr, momentum=0.95, gamma=0.025,
+                            nesterov=True, ns_steps=5, weight_decay=0.0)
+        opt_adam = torch.optim.AdamW(adam_params, lr=args.adam_lr,
+                                     betas=(0.9, 0.95), weight_decay=0.0)
+    else:
+        opt_muon = torch.optim.Muon(muon_params, lr=muon_lr, momentum=0.95,
+                                    nesterov=True, ns_steps=5, weight_decay=0.0,
+                                    adjust_lr_fn="original")
+        opt_adam = torch.optim.AdamW(adam_params, lr=args.adam_lr,
+                                     betas=(0.9, 0.95), weight_decay=0.0)
+    print(f"optimizer={args.optimizer} muon tensors={len(muon_params)} "
+          f"adam tensors={len(adam_params)} muon_lr={muon_lr} adam_lr={args.adam_lr}",
+          flush=True)
 
     step = 0
     best_val = float("inf")
     start_pass, start_group, start_group_step = 0, 0, 0
     if args.resume:
         payload = torch.load(args.resume, map_location=dev, weights_only=True)
+        prev_opt = payload.get("optimizer", "muon")
+        assert prev_opt == args.optimizer, \
+            f"resume optimizer mismatch: ckpt={prev_opt} vs --optimizer={args.optimizer}"
         model.load_state_dict(payload["sd"], strict=False)
         opt_muon.load_state_dict(payload["opt_muon"])
         opt_adam.load_state_dict(payload["opt_adam"])
@@ -385,6 +406,7 @@ def main():
             best_val = pl
             save_checkpoint(model, os.path.join(args.out, "best.pt"))
         save_checkpoint(model, os.path.join(args.out, "last.pt"), {
+            "optimizer": args.optimizer,
             "opt_muon": opt_muon.state_dict(),
             "opt_adam": opt_adam.state_dict(),
             "step": step,

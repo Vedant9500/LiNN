@@ -124,7 +124,11 @@ single-file memmap if val curves look order-sensitive).
 - [x] Full-run launch (2026-12-08): 56.54M HF positions, `--positions 56541000`,
       compiled-default, log `/mnt/games/linn-trackb/runs-trackb1.log`,
       checkpoints `training/runs/trackb1/` (best/last every 2000 steps)
-- [ ] Full run finish → puzzles.csv gate (target >70%; pawn 0.94M/180M = 74.6%)
+- [x] Full run finish (2026-12-08): **val_acc 54.46%, val_pol 1.4791,
+      DeepMind puzzles 76.27%** (full 10k) — beats pawn 180M (53.96% / 74.64%)
+      at 56.5M positions, in every rating band (400–799: 98.7%, 800–1199: 94.5%,
+      1200–1599: 86.0%, 1600–1999: 67.8%, 2000–2399: 40.0%, 2400–2799: 15.0%).
+      Champion filed: `nets/trackb1.pt` (+sha256/provenance; H2H gate pending)
 - [ ] Rust export (`src/net.rs`) parity + searchless-vs-MCTS compare (docs/09 Stage 3)
 - [ ] Stockfish 19 limited-strength matches + repetition audit (docs/09 §9.4)
 

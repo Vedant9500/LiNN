@@ -55,6 +55,12 @@ threefolds for A/B -> corrected=raw. Ship A. SEE one-ply approx. WARNING:
 shards + python match dump currently inaccessible; match_fast outputs in
 /mnt/data/linn-match-race/. Check disk/remount (dual-boot chkdsk) before
 relying on /mnt/games data.
+SEARCH AB (2026-12-09): A Pass1 -> triggered B escalation (tactical/
+disagree/tight-sharp), root V+lambda*logP (lambda .03; sweep WAC .02=166
+.03=.04=168), damped backup. WAC 168, mini 10/10, blind 7/9. Matches
+@2200/2500/2800/3000: .780/.620/.140/.120 raw=coded MLE 2533 (audit 0/49
+lost), avg_nn 14.1 ~160ms/move. AB strongest; A cheap fallback. Code:
+search_ab in fast_search.rs, tactics --fast=ab, match_fast --mode=ab.
 
 ## Project
 LiNN: laptop-first policy+value chess net (Nano 0.5M / Micro 2.5M) playing via PUCT-MCTS in Rust (`src/search.rs`, `src/bin/selfplay.rs`) with batched GPU eval (`training/eval_server.py`). Supervised pretrain done (`~/lily-data/linn/micro-g2.pt` Micro 2.5M, 50ep). Self-play league next. ` /mnt/data/lily` and ` /mnt/data/NNUE` are **READ ONLY** — never edit. Work dir ` /mnt/data/LiNN`.

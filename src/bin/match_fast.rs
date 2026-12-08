@@ -150,7 +150,7 @@ struct GameOut {
 
 fn play_game(
     net: &Arc<PawnNet>, task: &Task, mode: &str, sf_path: &str,
-    movetime_ms: u32, fast_budget: usize, open_plies: usize, temp: f32, seed: u64,
+    movetime_ms: u32, fast_budget: usize, fast_lambda: f32, open_plies: usize, temp: f32, seed: u64,
 ) -> GameOut {
     let mut sf = Sf::spawn(sf_path, task.level);
     let mut hist = HistoryBoard::startpos();
@@ -161,6 +161,9 @@ fn play_game(
     let opts_a = fast_search::SearchAOptions::default();
     let mut opts_b = fast_search::SearchBOptions::default();
     opts_b.budget_nn = fast_budget;
+    let mut opts_ab = fast_search::SearchABOptions::default();
+    opts_ab.budget_nn = fast_budget;
+    opts_ab.lambda = fast_lambda;
 
     while hist.plies() < 400 {
         use linn::board::GameOutcome;
@@ -179,6 +182,7 @@ fn play_game(
                 match mode {
                     "a" => fast_search::search_a(&mut ctx, Some(&hist), &board, &opts_a).0,
                     "b" => fast_search::search_b(&mut ctx, Some(&hist), &board, &opts_b).0,
+                    "ab" => fast_search::search_ab(&mut ctx, Some(&hist), &board, &opts_ab).0,
                     _ => fast_search::searchless_move(&mut ctx, Some(&hist), &board).0,
                 }
             };
@@ -245,7 +249,7 @@ fn main() {
     }
     let net_path = args[1].clone();
     let mode = arg_flag(&args, "--mode").unwrap_or("searchless").to_string();
-    assert!(["a", "b", "searchless"].contains(&mode.as_str()), "bad --mode {mode}");
+    assert!(["a", "b", "ab", "searchless"].contains(&mode.as_str()), "bad --mode {mode}");
     let levels: Vec<i32> = {
         // --levels takes every following non-flag token (or =1600,1900,...).
         let mut lv: Vec<i32> = Vec::new();
@@ -271,6 +275,7 @@ fn main() {
     let workers: usize = arg_flag(&args, "--workers").and_then(|s| s.parse().ok()).unwrap_or(8);
     let movetime_ms: u32 = arg_flag(&args, "--movetime-ms").and_then(|s| s.parse().ok()).unwrap_or(50);
     let fast_budget: usize = arg_flag(&args, "--fast-budget").and_then(|s| s.parse().ok()).unwrap_or(16);
+    let fast_lambda: f32 = arg_flag(&args, "--fast-lambda").and_then(|s| s.parse().ok()).unwrap_or(0.03);
     let open_plies: usize = arg_flag(&args, "--open-plies").and_then(|s| s.parse().ok()).unwrap_or(8);
     let temp: f32 = arg_flag(&args, "--temp").and_then(|s| s.parse().ok()).unwrap_or(0.5);
     let seed: u64 = arg_flag(&args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -295,7 +300,7 @@ fn main() {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
     let results: Vec<GameOut> = pool.install(|| {
         tasks.par_iter().map(|task| {
-            play_game(&net, task, &mode, &sf_path, movetime_ms, fast_budget, open_plies, temp, seed)
+            play_game(&net, task, &mode, &sf_path, movetime_ms, fast_budget, fast_lambda, open_plies, temp, seed)
         }).collect()
     });
     let elapsed = t0.elapsed().as_secs_f64();

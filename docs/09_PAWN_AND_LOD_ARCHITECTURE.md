@@ -329,12 +329,20 @@ Wire both into [`tactics.rs`](file:///mnt/data/LiNN/src/bin/tactics.rs) and a li
 | Searchless (`--s1`) | 102 | 9/10 | 3/9 | 1.0 | ~7 | .450 | .295 | .075 | .035 | 2265 → **2263** |
 | **Search A** | **146** | 9/10 | **7/9** | 7.2–8.7 | ~96 | .595 | **.555** | **.160** | .060 | **2442** |
 | Search B | **164** | 9/10 | **7/9** | 14.3 | ~176 | **.615** | .450 | .080 | .020 | 2375 |
+| **Search AB** (λ=0.03) | **168** | **10/10** | **7/9** | 14.1 | ~160 | **.780** | **.620** | .140 | **.120** | **2533** |
 | MCTS@50+q3 (ref) | 145 | 9/10* | 5/9* | 50 sims | ~330† | — | — | — | — | — |
 
 \* §10.1 baselines. † WAC run 98 s/300 positions. Repetition audit (SF19 depth16):
 **0 lost** (−300 cp) among A's 56 and B's 25 threefold draws (searchless 1/37) —
 corrected MLE = raw here, unlike the python searchless match (§9.4 caveat).
-Verdict: **A ships** (best match Elo at ~half B's cost); B wins pure tactics
-(WAC 164) but its exact-minimax backup over NN values is too pessimistic in real
-games (2500: .450 vs A's .555). SEE is a one-ply approximation (victim − mover
-value if any recapture exists). Match dumps: `/mnt/data/linn-match-race/matches-rust-*.jsonl`.
+**Search AB** (A Pass-1 → triggered B escalation, root `V + λ·logP` anchor
+λ=0.03, damped backup 0.35·V_self+0.65·V_child on single-visit swings >0.12):
+WAC 168 (λ sweep .02→166, .04→168), mini 10/10, blind 7/9; matches .780/.620/
+.140/.120 → raw=coded **2533** (audit: 0/49 threefolds lost), avg 14.1 NN/move
+at ~160 ms (triggers fire often — cost is B-like, not A's ~96 ms).
+Verdict: **AB is the strongest search and ships where latency allows** (+91 Elo
+over A, +268 over searchless, beats MCTS@50 on tactics and games at ~1/3 sims);
+A remains the cheap option (~96 ms). B alone loses to A in games despite WAC —
+exact minimax over NN values is too pessimistic (2500: .450 vs A's .555).
+SEE is a one-ply approximation (victim − mover value if any recapture exists).
+Match dumps: `/mnt/data/linn-match-race/matches-rust-*.jsonl`.

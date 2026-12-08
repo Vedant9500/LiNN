@@ -108,6 +108,7 @@ fn main() {
     let mut audit_thr = 0i32;
     let mut fast_mode: Option<String> = None;
     let mut fast_budget = 16usize;
+    let mut fast_lambda = 0.03f32;
     let mut guard = false;
     let mut dump_picks: Option<String> = None;
     let mut threat_planes = false;
@@ -138,6 +139,8 @@ fn main() {
             fast_mode = Some(v.to_string()); // a | b | off
         } else if let Some(v) = a.strip_prefix("--fast-budget=") {
             fast_budget = v.parse().expect("bad fast-budget");
+        } else if let Some(v) = a.strip_prefix("--fast-lambda=") {
+            fast_lambda = v.parse().expect("bad fast-lambda");
         } else if let Some(v) = a.strip_prefix("--audit=") {
             audit_thr = v.parse().expect("bad audit"); // veto threshold cp (300=ship)
         } else if a == "--guard" {
@@ -268,7 +271,13 @@ fn main() {
                     o.budget_nn = fast_budget;
                     fast_search::search_b(&mut ctx, Some(&hist), &board, &o)
                 }
-                other => panic!("bad --fast={other} (want a|b|off)"),
+                "ab" => {
+                    let mut o = fast_search::SearchABOptions::default();
+                    o.budget_nn = fast_budget;
+                    o.lambda = fast_lambda;
+                    fast_search::search_ab(&mut ctx, Some(&hist), &board, &o)
+                }
+                other => panic!("bad --fast={other} (want a|b|ab|off)"),
             };
             times_ms.push(t.elapsed().as_secs_f64() * 1000.0);
             nn_total += st.nn_evals;

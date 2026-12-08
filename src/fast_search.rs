@@ -669,8 +669,12 @@ fn create_child_chain_b(nodes: &mut Vec<NodeB>, parent: usize, edge_idx: usize) 
     cur
 }
 
-/// Exact minimax backup over the arena (children always have higher indices).
-fn backup_b(nodes: &mut Vec<NodeB>) {
+/// Minimax backup over the arena (children always have higher indices).
+/// With `confirm_drop = Some(d)` (Search AB), a non-terminal node whose
+/// hard extremum swings > d from its own NN value via a single-visit edge
+/// is damped: 0.35*V_self + 0.65*V_hard (verify-before-poisoning; exact
+/// hard min/max retained for terminals and multi-visit lines).
+fn backup_b(nodes: &mut Vec<NodeB>, confirm_drop: Option<f32>) {
     for idx in (0..nodes.len()).rev() {
         let (term, depth, eval_wp) = {
             let n = &nodes[idx];
@@ -679,16 +683,36 @@ fn backup_b(nodes: &mut Vec<NodeB>) {
         let value = if let Some(w) = term {
             Some(root_persp(w, depth))
         } else {
-            let child_vals: Vec<f32> = nodes[idx].edges.iter()
-                .filter_map(|e| e.child.and_then(|ci| nodes[ci].value_root)).collect();
-            if !child_vals.is_empty() {
-                Some(if depth % 2 == 0 {
-                    child_vals.iter().cloned().fold(f32::NEG_INFINITY, f32::max)
-                } else {
-                    child_vals.iter().cloned().fold(f32::INFINITY, f32::min)
-                })
-            } else {
-                eval_wp.map(|w| root_persp(w, depth))
+            let maximizing = depth % 2 == 0;
+            let mut hard: Option<f32> = None;
+            let mut extremum_visits = 0u32;
+            for e in &nodes[idx].edges {
+                if let Some(ci) = e.child {
+                    if let Some(v) = nodes[ci].value_root {
+                        let better = match hard {
+                            None => true,
+                            Some(h) => if maximizing { v > h } else { v < h },
+                        };
+                        if better {
+                            hard = Some(v);
+                            extremum_visits = e.visits;
+                        }
+                    }
+                }
+            }
+            match hard {
+                Some(h) => {
+                    let own = eval_wp.map(|w| root_persp(w, depth));
+                    match (own, confirm_drop) {
+                        (Some(o), Some(d))
+                            if extremum_visits <= 1 && (h - o).abs() > d =>
+                        {
+                            Some(0.35 * o + 0.65 * h)
+                        }
+                        _ => Some(h),
+                    }
+                }
+                None => eval_wp.map(|w| root_persp(w, depth)),
             }
         };
         nodes[idx].value_root = value;
@@ -697,6 +721,16 @@ fn backup_b(nodes: &mut Vec<NodeB>) {
 
 pub fn search_b(
     ctx: &mut EvalCtx, history: Option<&HistoryBoard>, board: &Board, opts: &SearchBOptions,
+) -> (Option<Move>, FastStats) {
+    search_b_impl(ctx, history, board, opts, 0.0, None)
+}
+
+/// Search B core. `anchor_lambda > 0` scores root moves by
+/// `V_backup + lambda * log P_root` (Search AB prior anchor);
+/// `confirm_drop` enables damped backup (see `backup_b`).
+fn search_b_impl(
+    ctx: &mut EvalCtx, history: Option<&HistoryBoard>, board: &Board, opts: &SearchBOptions,
+    anchor_lambda: f32, confirm_drop: Option<f32>,
 ) -> (Option<Move>, FastStats) {
     let (s_evals, s_hits) = (ctx.nn_evals, ctx.cache_hits);
     let mut stats = FastStats::from_ctx(ctx, s_evals, s_hits);
@@ -723,7 +757,7 @@ pub fn search_b(
     let root_ev = ctx.eval_one(board, &root_legal);
     let wp_root = root_ev.wp;
     nodes[0].set_eval(&root_ev);
-    backup_b(&mut nodes);
+    backup_b(&mut nodes, confirm_drop);
 
     let max_expansions = budget * 8;
     while ctx.nn_evals - s_evals < budget && stats.expansions < max_expansions {
@@ -766,16 +800,17 @@ pub fn search_b(
                 nodes[i].set_eval(ev);
             }
         }
-        backup_b(&mut nodes);
+        backup_b(&mut nodes, confirm_drop);
     }
 
-    // Root choice: best backed-up minimax value among expanded children,
-    // with mate vetoes and the repetition guard; ties by prior.
-    let mut scored: Vec<(Move, f32, f32)> = Vec::new(); // mv, value_root, prior
+    // Root choice: best backed-up value among expanded children (prior-
+    // anchored when anchor_lambda > 0), with mate vetoes + repetition guard.
+    let mut scored: Vec<(Move, f32, f32)> = Vec::new(); // mv, score, prior
     for e in &nodes[0].edges {
         if let Some(ci) = e.child {
             if let Some(v) = nodes[ci].value_root {
-                scored.push((e.mv, v, e.prior));
+                let anchored = v + anchor_lambda * e.prior.max(1e-9).ln();
+                scored.push((e.mv, anchored, e.prior));
             }
         }
     }
@@ -807,6 +842,158 @@ pub fn search_b(
     stats.nn_evals = ctx.nn_evals - s_evals;
     stats.cache_hits = ctx.cache_hits - s_hits;
     (Some(keep[pick].0), stats)
+}
+
+// ---------- Search AB: A floor + triggered B escalation ----------
+
+#[derive(Clone, Debug)]
+pub struct SearchABOptions {
+    pub lambda: f32,            // root prior anchor: V + lambda * log P_root
+    pub disagree_margin: f32,   // |best pass-1 value - wp_root| trigger
+    pub tight_margin: f32,      // top-2 pass-1 gap trigger (with sharp leaf)
+    pub confirm_drop: f32,      // damped-backup swing threshold (0.12)
+    pub budget_nn: usize,       // B-phase budget (cache hits on pass 1 are free)
+    pub mate_node_cap: u64,
+    pub rep_wp: f32,
+}
+
+impl Default for SearchABOptions {
+    fn default() -> Self {
+        Self { lambda: 0.03, disagree_margin: 0.10, tight_margin: 0.06,
+               confirm_drop: 0.12, budget_nn: 16,
+               mate_node_cap: DEFAULT_MATE_NODE_CAP, rep_wp: WINNING_REP_WP }
+    }
+}
+
+/// Fused search: always run A's symmetric Pass 1 over the top-3 priors.
+/// Escalate to B's best-first deep dive (prior-anchored root, damped
+/// backup) only on tactical triggers — a top-3 check/capture/promotion,
+/// a >margin disagreement between Pass-1 value and V(root), or a tight
+/// top-2 whose PV leaf is sharp. Quiet positions finish through Search A
+/// (delegated; Pass-1 boards are cache hits, so no NN is spent twice).
+pub fn search_ab(
+    ctx: &mut EvalCtx, history: Option<&HistoryBoard>, board: &Board, opts: &SearchABOptions,
+) -> (Option<Move>, FastStats) {
+    let (s_evals, s_hits) = (ctx.nn_evals, ctx.cache_hits);
+    let mut stats = FastStats::from_ctx(ctx, s_evals, s_hits);
+
+    let (mate_mv, nodes_used) = find_forced_mate_nodes(board, 3, opts.mate_node_cap);
+    stats.mate_oracle_nodes += nodes_used;
+    if let Some(m) = mate_mv {
+        stats.mate_move = true;
+        stats.nn_evals = ctx.nn_evals - s_evals;
+        stats.cache_hits = ctx.cache_hits - s_hits;
+        return (Some(m), stats);
+    }
+    let legal = legal_moves(board);
+    if legal.is_empty() {
+        return (None, stats);
+    }
+    if legal.len() == 1 {
+        stats.forced_nodes += 1;
+        return (Some(legal[0]), stats);
+    }
+
+    // ---- Pass 1: symmetric top-3 evaluation (Search A floor) ----
+    let root_eval = ctx.eval_one(board, &legal);
+    let wp_root = root_eval.wp;
+    let order = sorted_order(&root_eval.logits);
+    let mut cands: Vec<CandA> = Vec::new();
+    for &i in order.iter().take(3) {
+        let mv = legal[i];
+        let child = play(board, mv);
+        let child_legal = legal_moves(&child);
+        let child_term = terminal_wp_stm(&child, &child_legal);
+        let vetoed = child_term.is_none() && allows_forced_mate(&child, 3, opts.mate_node_cap);
+        if vetoed {
+            stats.vetoed += 1;
+        }
+        cands.push(CandA { mv, child, child_legal, child_term,
+                           child_wp: 0.0, child_eval: None, value_us: 0.0, vetoed });
+    }
+    if cands.iter().all(|c| c.vetoed) {
+        for c in &mut cands { c.vetoed = false; }
+    }
+    let surv: Vec<usize> = (0..cands.len()).filter(|&i| !cands[i].vetoed).collect();
+    let (p_boards, p_legals, p_pos): (Vec<Board>, Vec<Vec<Move>>, Vec<usize>) = {
+        let mut bs = Vec::new();
+        let mut ls = Vec::new();
+        let mut ps = Vec::new();
+        for (k, &ci) in surv.iter().enumerate() {
+            if cands[ci].child_term.is_none() {
+                bs.push(cands[ci].child.clone());
+                ls.push(cands[ci].child_legal.clone());
+                ps.push(k);
+            }
+        }
+        (bs, ls, ps)
+    };
+    if !p_boards.is_empty() {
+        let evals = ctx.eval_batch(&p_boards, &p_legals);
+        for (ev, &pk) in evals.iter().zip(p_pos.iter()) {
+            let ci = surv[pk];
+            cands[ci].child_wp = ev.wp;
+            cands[ci].child_eval = Some(ev.clone());
+        }
+    }
+    for &ci in &surv {
+        let c = &mut cands[ci];
+        c.value_us = match c.child_term {
+            Some(w) => 1.0 - w,
+            None => 1.0 - c.child_wp,
+        };
+    }
+
+    // ---- escalation triggers ----
+    let tactical = surv.iter().any(|&ci| {
+        let m = cands[ci].mv;
+        gives_check(board, m) || is_capture(board, m) || m.promotion.is_some()
+    });
+    let best_pass1 = surv.iter().map(|&ci| cands[ci].value_us)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let disagree = (best_pass1 - wp_root).abs() > opts.disagree_margin;
+    let tight_sharp = {
+        let mut vals: Vec<f32> = surv.iter().map(|&ci| cands[ci].value_us).collect();
+        vals.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        let tight = vals.len() >= 2 && vals[0] - vals[1] < opts.tight_margin;
+        if tight {
+            let best_ci = *surv.iter().max_by(|&&a, &&b| {
+                cands[a].value_us.partial_cmp(&cands[b].value_us).unwrap()
+            }).unwrap();
+            let child = &cands[best_ci].child;
+            legal_moves(child).iter().any(|&m| {
+                gives_check(child, m) || (is_capture(child, m) && see_approx_cp(child, m) > 0)
+            })
+        } else {
+            false
+        }
+    };
+
+    let finish = |ctx: &EvalCtx, stats: &mut FastStats, sub: &FastStats| {
+        stats.nn_evals = ctx.nn_evals - s_evals;
+        stats.cache_hits = ctx.cache_hits - s_hits;
+        stats.mate_oracle_nodes += sub.mate_oracle_nodes;
+        stats.vetoed += sub.vetoed;
+        stats.repetition_guard = sub.repetition_guard;
+        stats.early_exit = sub.early_exit;
+        stats.forced_nodes += sub.forced_nodes;
+        stats.expansions += sub.expansions;
+    };
+
+    if !tactical && !disagree && !tight_sharp {
+        // Quiet: finish through the Search A floor (pass-1 evals are hits).
+        let a_opts = SearchAOptions { mate_node_cap: opts.mate_node_cap, rep_wp: opts.rep_wp, ..Default::default() };
+        let (mv, sub) = search_a(ctx, history, board, &a_opts);
+        finish(ctx, &mut stats, &sub);
+        return (mv, stats);
+    }
+
+    // Sharp/contested: B deep dive, prior-anchored, damped backup.
+    let b_opts = SearchBOptions { budget_nn: opts.budget_nn, mate_node_cap: opts.mate_node_cap,
+                                  rep_wp: opts.rep_wp, ..Default::default() };
+    let (mv, sub) = search_b_impl(ctx, history, board, &b_opts, opts.lambda, Some(opts.confirm_drop));
+    finish(ctx, &mut stats, &sub);
+    (mv, stats)
 }
 
 // ---------- searchless baseline (for match runner parity) ----------
@@ -945,6 +1132,23 @@ mod tests {
         assert!(st.mate_move);
         let mut ctx = EvalCtx::new(&net, 8192);
         let (m, st) = search_b(&mut ctx, None, &b, &SearchBOptions::default());
+        assert_eq!(m, Some(mv("h5f7")));
+        assert_eq!(st.nn_evals, 0);
+    }
+
+    #[test]
+    fn search_ab_legal_and_mate() {
+        let Some(net) = load_net_if_present() else { return };
+        let b = Board::default();
+        let legal = legal_moves(&b);
+        let mut ctx = EvalCtx::new(&net, 8192);
+        let (m, st) = search_ab(&mut ctx, None, &b, &SearchABOptions::default());
+        assert!(legal.contains(&m.unwrap()), "search AB illegal move");
+        assert!(st.nn_evals <= 24, "search AB evals {}", st.nn_evals);
+        // Mate-in-1 short-circuits before any NN eval.
+        let b2: Board = "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4".parse().unwrap();
+        let mut ctx = EvalCtx::new(&net, 8192);
+        let (m, st) = search_ab(&mut ctx, None, &b2, &SearchABOptions::default());
         assert_eq!(m, Some(mv("h5f7")));
         assert_eq!(st.nn_evals, 0);
     }

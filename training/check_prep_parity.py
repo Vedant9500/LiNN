@@ -145,7 +145,7 @@ def main():
         with open(inp, "w") as f:
             for l in lines:
                 f.write(json.dumps(l) + "\n")
-        subprocess.run([prep_bin, inp, outd, "--val-pos", "50",
+        subprocess.run([prep_bin, inp, outd, "--val-pos", "50", "--val-stride", "1",
                         "--min-depth", "0", "--max-pos", "100000"],
                        check=True, capture_output=True, text=True)
         recs = []
@@ -166,17 +166,18 @@ def main():
             r = recs[i]
             assert (r["boards"] == toks).all(), (i, fen)
             assert r["aux"][0] == c and r["aux"][1] == e, (i, fen, r["aux"], c, e)
-            wps, idxs = [], []
-            best_norm = None
-            for pv in l["evals"][0]["pvs"][:5]:
+            cands = []
+            for pv in l["evals"][0]["pvs"]:
                 wpw = pv_wp_white(pv)
                 wp = 1.0 - wpw if flip else wpw
                 mv0 = pv["line"].split()[0]
                 mv0n = normalize_castle_uci(mv0, toks, flip)
-                if best_norm is None:
-                    best_norm = mv0n
-                wps.append(wp)
-                idxs.append(uci_to_idx(mv0n, flip))
+                cands.append((wp, uci_to_idx(mv0n, flip), mv0n))
+            cands.sort(key=lambda x: x[0], reverse=True)
+            cands = cands[:5]
+            wps = [c[0] for c in cands]
+            idxs = [c[1] for c in cands]
+            best_norm = cands[0][2]
             best = max(wps)
             w = np.exp([(x - best) / 0.02 for x in wps])
             w = w / w.sum()

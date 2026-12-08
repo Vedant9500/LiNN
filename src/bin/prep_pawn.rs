@@ -4,8 +4,8 @@
 //! Usage:
 //!   prep_pawn INPUT.jsonl.zst OUT_DIR [--puzzles puzzles.csv]
 //!             [--exclude-epd wac.epd,blindspots.epd,mini.epd]
-//!             [--max-pos 60000000] [--val-pos 200000] [--shard-pos 2000000]
-//!             [--min-depth 16] [--max-lines 0]
+//!             [--max-pos 60000000] [--val-pos 200000] [--val-stride 0]
+//!             [--shard-pos 2000000] [--min-depth 16] [--max-lines 0]
 //!   INPUT "-" reads stdin (e.g. `curl -s ... | zstd -dc | prep_pawn - OUT`).
 //!   For the HuggingFace parquet dump use `prep_pawn_parquet` instead.
 
@@ -74,6 +74,7 @@ fn main() {
     };
     let max_pos: u64 = get("--max-pos", "0").parse().unwrap_or(0);
     let val_pos: u64 = get("--val-pos", "200000").parse().unwrap_or(200000);
+    let val_stride: u64 = get("--val-stride", "0").parse().unwrap_or(0);
     let shard_pos: u64 = get("--shard-pos", "2000000").parse().unwrap_or(2000000);
     let min_depth: i64 = get("--min-depth", "16").parse().unwrap_or(16);
     let max_lines: u64 = get("--max-lines", "0").parse().unwrap_or(0);
@@ -99,7 +100,8 @@ fn main() {
         Box::new(std::fs::File::open(&input).unwrap())
     };
 
-    let mut writer = RecordWriter::new(&out_dir, val_pos, shard_pos, max_pos, exclude);
+    let mut writer = RecordWriter::with_val_stride(
+        &out_dir, val_pos, shard_pos, max_pos, exclude, val_stride);
     let t0 = Instant::now();
     let mut lines_read = 0u64;
     let mut parse_none = 0u64;

@@ -68,7 +68,7 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x):
-        return F.rms_norm(x, (x.shape[-1],), self.weight.to(x.dtype), self.eps)
+        return F.rms_norm(x.float(), (x.shape[-1],), self.weight.float(), self.eps).to(x.dtype)
 
 
 class GAB(nn.Module):
@@ -196,13 +196,14 @@ class PawnTransformer(nn.Module):
         if self.think is not None:
             x = torch.cat([x, self.think.unsqueeze(0).expand(B, -1, -1)], dim=1)
         # Upstream pawn precision split, self-contained in forward: blocks run
-        # bf16 (residual stream included — avoids an autocast cast at every
-        # norm/linear), embeddings/heads stay fp32. Callers need not autocast.
-        if self.cfg.backbone_bf16:
+        # bf16 on CUDA (residual stream included — avoids an autocast cast at
+        # every norm/linear), embeddings/heads stay fp32. CPU runs pure fp32.
+        use_bf16 = self.cfg.backbone_bf16 and x.device.type == "cuda"
+        if use_bf16:
             x = x.bfloat16()
         v0 = None
         with torch.autocast(device_type=x.device.type, dtype=torch.bfloat16,
-                            enabled=self.cfg.backbone_bf16):
+                            enabled=use_bf16):
             for blk in self.blocks:
                 x, v0 = blk(x, self.templates, v0)
         # Heads in fp32 even under bf16 autocast (logits exceed 100).

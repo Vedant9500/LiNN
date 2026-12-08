@@ -373,11 +373,15 @@ pub fn build_record(fen: &str, depth: i64, pvs: &[PvIn], min_depth: i64) -> Opti
     let flip = board.side_to_move() == Color::Black;
     let stm = if flip { 1usize } else { 0usize };
 
-    // MultiPV targets (upstream slice-then-skip, K=5).
-    let mut moves: Vec<String> = Vec::new();
-    let mut wps: Vec<f64> = Vec::new();
-    let mut best_first: Option<&str> = None;
-    for pv in pvs.iter().take(K) {
+    // MultiPV targets: collect valid PVs, sort descending by STM win probability,
+    // and keep the top K so cands[0] is always the true best move.
+    struct Cand<'a> {
+        mv: String,
+        raw_first: &'a str,
+        wp: f64,
+    }
+    let mut cands: Vec<Cand<'_>> = Vec::with_capacity(pvs.len().min(8));
+    for pv in pvs.iter() {
         if pv.first.is_empty() {
             continue;
         }
@@ -390,17 +394,20 @@ pub fn build_record(fen: &str, depth: i64, pvs: &[PvIn], min_depth: i64) -> Opti
             }
         };
         let mv = normalize_castle(&pv.first, &board);
-        if best_first.is_none() {
-            best_first = Some(&pv.first);
-        }
-        wps.push(if flip { 1.0 - wp_white } else { wp_white });
-        moves.push(mv);
+        cands.push(Cand {
+            mv,
+            raw_first: pv.first.as_str(),
+            wp: if flip { 1.0 - wp_white } else { wp_white },
+        });
     }
-    if moves.is_empty() {
+    if cands.is_empty() {
         return None;
     }
-    let best_wp = wps.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    let weights: Vec<f64> = wps.iter().map(|w| ((w - best_wp) / TAU).exp()).collect();
+    cands.sort_by(|a, b| b.wp.total_cmp(&a.wp));
+    cands.truncate(K);
+    let best_first = Some(cands[0].raw_first);
+    let best_wp = cands[0].wp;
+    let weights: Vec<f64> = cands.iter().map(|c| ((c.wp - best_wp) / TAU).exp()).collect();
     let wsum: f64 = weights.iter().sum();
     if !(wsum > 0.0) {
         return None;
@@ -439,15 +446,15 @@ pub fn build_record(fen: &str, depth: i64, pvs: &[PvIn], min_depth: i64) -> Opti
     rec[64] = castle_bits;
     rec[65] = ep_bits;
     for i in 0..K {
-        let (idx, p) = if i < moves.len() {
-            (uci_idx(&moves[i], flip), (weights[i] / wsum) as f32)
+        let (idx, p) = if i < cands.len() {
+            (uci_idx(&cands[i].mv, flip), (weights[i] / wsum) as f32)
         } else {
             (u16::MAX, 0.0f32)
         };
         rec[66 + 2 * i..68 + 2 * i].copy_from_slice(&idx.to_le_bytes());
         rec[76 + 2 * i..78 + 2 * i].copy_from_slice(&f32_to_f16_bits(p).to_le_bytes());
     }
-    rec[86..88].copy_from_slice(&f32_to_f16_bits(wps[0] as f32).to_le_bytes());
+    rec[86..88].copy_from_slice(&f32_to_f16_bits(best_wp as f32).to_le_bytes());
 
     // Aux masks/flags (original coordinates, mirrored below if flip).
     let mut gives_check = 0u64;
@@ -601,9 +608,19 @@ pub fn arg_flag(args: &[String], name: &str) -> Option<String> {
 
 // ---------- shard writer (val first, then rolling train shards) ----------
 
+fn fnv1a_key(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 pub struct RecordWriter {
     out_dir: String,
     val_pos: u64,
+    val_stride: u64,
     shard_pos: u64,
     max_pos: u64,
     exclude: HashSet<String>,
@@ -618,12 +635,32 @@ pub struct RecordWriter {
 }
 
 impl RecordWriter {
+    /// Create a shard writer. `val_stride == 0` selects an automatic stride
+    /// across the expected stream length so `val.bin` is uniformly stratified
+    /// rather than biased to the start of the dump (`val_stride == 1` restores
+    /// sequential first-N behavior).
     pub fn new(out_dir: &str, val_pos: u64, shard_pos: u64, max_pos: u64,
                exclude: HashSet<String>) -> Self {
+        Self::with_val_stride(out_dir, val_pos, shard_pos, max_pos, exclude, 0)
+    }
+
+    pub fn with_val_stride(out_dir: &str, val_pos: u64, shard_pos: u64, max_pos: u64,
+                           exclude: HashSet<String>, val_stride: u64) -> Self {
         std::fs::create_dir_all(out_dir).unwrap();
+        let effective_stride = if val_pos == 0 {
+            1
+        } else if val_stride > 0 {
+            val_stride
+        } else if max_pos > 0 {
+            ((max_pos + val_pos) / val_pos).max(1)
+        } else {
+            200
+        };
         Self {
             out_dir: out_dir.to_string(),
-            val_pos, shard_pos, max_pos, exclude,
+            val_pos,
+            val_stride: effective_stride,
+            shard_pos, max_pos, exclude,
             val_keys: HashSet::new(),
             val_writer: None, train_writer: None,
             shard_idx: 0, in_shard: 0,
@@ -633,11 +670,13 @@ impl RecordWriter {
 
     /// Write one record. Returns true once --max-pos train rows are written.
     pub fn write(&mut self, key: &str, rec: &[u8; REC]) -> bool {
-        if self.val_written < self.val_pos {
-            if self.exclude.contains(key) {
-                self.skipped += 1;
-                return false;
-            }
+        if self.exclude.contains(key) || self.val_keys.contains(key) {
+            self.skipped += 1;
+            return false;
+        }
+        // Hash-strided val assignment keeps all occurrences of a pos_key
+        // consistently routed to val (zero train/val overlap by construction).
+        if self.val_written < self.val_pos && (fnv1a_key(key) % self.val_stride == 0) {
             if self.val_writer.is_none() {
                 self.val_writer = Some(BufWriter::with_capacity(1 << 20,
                     File::create(format!("{}/val.bin", self.out_dir)).unwrap()));
@@ -645,10 +684,6 @@ impl RecordWriter {
             self.val_writer.as_mut().unwrap().write_all(rec).unwrap();
             self.val_keys.insert(key.to_string());
             self.val_written += 1;
-            return false;
-        }
-        if self.exclude.contains(key) || self.val_keys.contains(key) {
-            self.skipped += 1;
             return false;
         }
         if self.train_writer.is_none() || self.in_shard >= self.shard_pos {
@@ -730,6 +765,49 @@ mod tests {
     fn fool_mate_side_in_check() {
         let (rec, _) = masks_of("rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3");
         assert_eq!(rec[120] & 1, 1);
+    }
+
+    #[test]
+    fn unsorted_pvs_sorted_by_stm_wp() {
+        // First PV is a weak quiet move (cp=-100); second PV is a strong check (cp=+400).
+        // For Black to move, cp=+400 is bad and cp=-100 is good! Verify both sides.
+        let fen_w = "4k3/8/8/8/8/8/8/3Q3K w - - 0 1";
+        let pvs = vec![
+            PvIn { cp: Some(-100), mate: None, first: "d1d2".to_string() },
+            PvIn { cp: Some(400), mate: None, first: "d1d8".to_string() },
+        ];
+        let (_, rec_w) = build_record(fen_w, 20, &pvs, 0).unwrap();
+        // White picks d1d8 (3*64 + 59) as pol_idx[0], and best_is_check (bit 2) = 1.
+        assert_eq!(u16::from_le_bytes(rec_w[66..68].try_into().unwrap()), 3 * 64 + 59);
+        assert_ne!(rec_w[120] & 4, 0);
+
+        // With Black to move, wp_black = 1 - wp_white, so cp=-100 is BEST for Black.
+        let fen_b = "4k3/8/8/8/8/8/3q4/7K b - - 0 1";
+        let pvs_b = vec![
+            PvIn { cp: Some(400), mate: None, first: "d2d3".to_string() },
+            PvIn { cp: Some(-100), mate: None, first: "d2d7".to_string() },
+        ];
+        let (_, rec_b) = build_record(fen_b, 20, &pvs_b, 0).unwrap();
+        // Black mirrored: d2 (11^56 = 51) -> d7 (51^56 = 11) => 51*64 + 11.
+        assert_eq!(u16::from_le_bytes(rec_b[66..68].try_into().unwrap()), 51 * 64 + 11);
+    }
+
+    #[test]
+    fn stratified_writer_disjoint_val_train() {
+        let dir = std::env::temp_dir().join("linn_test_stratified_writer");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut w = RecordWriter::with_val_stride(dir.to_str().unwrap(), 20, 100, 200, HashSet::new(), 0);
+        let rec = [0u8; REC];
+        for i in 0..250u64 {
+            let key = format!("pos_{i}");
+            if w.write(&key, &rec) {
+                break;
+            }
+        }
+        assert!(w.val_written > 0 && w.val_written <= 20, "val={}", w.val_written);
+        assert!(w.train_written > 0);
+        w.finish();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

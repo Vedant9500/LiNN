@@ -77,50 +77,55 @@ def puzzle_accuracy(model, device="cuda", path="puzzles.csv", limit=None,
                     batch: int = 512):
     """DeepMind protocol (upstream pawn/engine.py), plus Lichess theme
     breakdown when the csv carries a Themes column (docs/09 §9.2)."""
-    with open(path) as f:
-        rows = list(csv.DictReader(f))[:limit]
-    engine = Engine(model, device=device, batch=batch)
-    boards = [chess.Board(r["FEN"]) for r in rows]
-    moves = [r["Moves"].split() for r in rows]
-    solved = [None] * len(rows)
-    ply = 0
-    while True:
-        active = [i for i in range(len(rows)) if solved[i] is None]
-        if not active:
-            break
-        need = []
-        for i in active:
-            if ply >= len(moves[i]):
-                solved[i] = True
-            elif ply % 2 == 0:
-                boards[i].push_uci(moves[i][ply])
-            else:
-                need.append(i)
-        for i, mv in zip(need, engine.best_moves([boards[i] for i in need])):
-            boards[i].push(mv)
-            if mv.uci() != moves[i][ply]:
-                solved[i] = boards[i].is_checkmate()
-        ply += 1
-    ratings = np.array([int(r["Rating"]) for r in rows])
-    solved = np.array(solved, dtype=bool)
-    bands = {}
-    for lo in range(0, 3200, 400):
-        m = (ratings >= lo) & (ratings < lo + 400)
-        if m.any():
-            bands[f"{lo}-{lo + 399}"] = (float(solved[m].mean()), int(m.sum()))
-    result = {"acc": float(solved.mean()), "n": int(len(rows)), "bands": bands}
-    if rows and "Themes" in rows[0]:
-        from collections import defaultdict
-        tot, hit = defaultdict(int), defaultdict(int)
-        for r, s in zip(rows, solved):
-            for t in r["Themes"].split():
-                tot[t] += 1
-                hit[t] += int(s)
-        key_themes = ["mate", "fork", "pin", "skewer", "discoveredAttack",
-                      "crushing", "hangingPiece", "endgame", "middlegame"]
-        result["themes"] = {t: (hit[t] / tot[t], tot[t])
-                            for t in key_themes if tot.get(t, 0) >= 20}
-    return result
+    was_training = model.training
+    model.eval()
+    try:
+        with open(path) as f:
+            rows = list(csv.DictReader(f))[:limit]
+        engine = Engine(model, device=device, batch=batch)
+        boards = [chess.Board(r["FEN"]) for r in rows]
+        moves = [r["Moves"].split() for r in rows]
+        solved = [None] * len(rows)
+        ply = 0
+        while True:
+            active = [i for i in range(len(rows)) if solved[i] is None]
+            if not active:
+                break
+            need = []
+            for i in active:
+                if ply >= len(moves[i]):
+                    solved[i] = True
+                elif ply % 2 == 0:
+                    boards[i].push_uci(moves[i][ply])
+                else:
+                    need.append(i)
+            for i, mv in zip(need, engine.best_moves([boards[i] for i in need])):
+                boards[i].push(mv)
+                if mv.uci() != moves[i][ply]:
+                    solved[i] = boards[i].is_checkmate()
+            ply += 1
+        ratings = np.array([int(r["Rating"]) for r in rows])
+        solved = np.array(solved, dtype=bool)
+        bands = {}
+        for lo in range(0, 3200, 400):
+            m = (ratings >= lo) & (ratings < lo + 400)
+            if m.any():
+                bands[f"{lo}-{lo + 399}"] = (float(solved[m].mean()), int(m.sum()))
+        result = {"acc": float(solved.mean()), "n": int(len(rows)), "bands": bands}
+        if rows and "Themes" in rows[0]:
+            from collections import defaultdict
+            tot, hit = defaultdict(int), defaultdict(int)
+            for r, s in zip(rows, solved):
+                for t in r["Themes"].split():
+                    tot[t] += 1
+                    hit[t] += int(s)
+            key_themes = ["mate", "fork", "pin", "skewer", "discoveredAttack",
+                          "crushing", "hangingPiece", "endgame", "middlegame"]
+            result["themes"] = {t: (hit[t] / tot[t], tot[t])
+                                for t in key_themes if tot.get(t, 0) >= 20}
+        return result
+    finally:
+        model.train(was_training)
 
 
 def main():

@@ -117,9 +117,77 @@ def test_overfit_smoke():
     assert losses[-1] < 0.6 * losses[0], losses
 
 
+def test_sdpa_bf16_and_cpu_fp32():
+    if torch.cuda.is_available():
+        m = PawnTransformer(trackb_config()).to("cuda")
+        boards = torch.randint(0, 13, (4, 64), device="cuda")
+        aux = torch.zeros(4, 2, dtype=torch.long, device="cuda")
+        orig_sdpa = F.scaled_dot_product_attention
+        seen = []
+        def wrap(q, k, v, **kw):
+            seen.append((q.dtype, k.dtype, v.dtype, kw["attn_mask"].dtype))
+            return orig_sdpa(q, k, v, **kw)
+        F.scaled_dot_product_attention = wrap
+        try:
+            with torch.no_grad():
+                m(boards, aux, return_aux=True)
+        finally:
+            F.scaled_dot_product_attention = orig_sdpa
+        assert all(dt == torch.bfloat16 for tup in seen for dt in tup), seen
+    # CPU inference must stay fp32 even when backbone_bf16=True.
+    mc = PawnTransformer(trackb_config()).cpu().eval()
+    pol, val = mc(torch.randint(0, 13, (2, 64)), torch.zeros(2, 2, dtype=torch.long))
+    assert pol.dtype == torch.float32 and val.dtype == torch.float32
+    print("sdpa bf16 + cpu fp32 ok")
+
+
+def test_multishard_and_resume():
+    import itertools, os, subprocess, sys, tempfile
+    from train_pawn import REC_DT, iter_mixed_batches
+    with tempfile.TemporaryDirectory() as td:
+        rng = np.random.default_rng(7)
+        for name in ["val.bin", "train_00000.bin", "train_00001.bin", "train_00002.bin"]:
+            arr = np.zeros(64, dtype=REC_DT)
+            arr["boards"] = rng.integers(0, 13, size=(64, 64), dtype=np.uint8)
+            arr["pol_idx"][:, 0] = rng.integers(0, 4096, size=64, dtype=np.uint16)
+            arr["pol_idx"][:, 1:] = 65535
+            arr["pol_p"][:, 0] = np.float16(1.0)
+            arr["value"] = np.float16(0.5)
+            arr["masks"] = rng.integers(0, 2**63, size=(64, 4), dtype=np.uint64)
+            arr["flags"] = rng.integers(0, 8, size=64, dtype=np.uint8)
+            arr.tofile(os.path.join(td, name))
+        files = sorted(os.path.join(td, f"train_{i:05d}.bin") for i in range(3))
+        # Verify deterministic resume of iter_mixed_batches.
+        full = list(itertools.islice(iter_mixed_batches(files, batch_size=32, mix_shards=2, seed=11), 6))
+        p, g, gs, _ = full[2]
+        resumed = list(itertools.islice(iter_mixed_batches(
+            files, batch_size=32, mix_shards=2, seed=11,
+            start_pass=p, start_group=g, start_group_step=gs), 3))
+        assert len(resumed) == 3
+        for a, b in zip(full[3:6], resumed):
+            assert a[0] == b[0] and a[1] == b[1] and a[2] == b[2]
+            for ta, tb in zip(a[3], b[3]):
+                assert torch.equal(ta, tb)
+        # End-to-end train + resume via CLI (4 steps -> resume -> 6 steps).
+        out = os.path.join(td, "run")
+        cmd = [sys.executable, os.path.join(os.path.dirname(__file__), "train_pawn.py"),
+               "--data", td, "--preset", "pawn", "--batch", "32", "--mix-shards", "2",
+               "--eval-every", "2", "--log-every", "2", "--out", out]
+        subprocess.run(cmd + ["--positions", "128"], check=True, capture_output=True)
+        ck1 = torch.load(os.path.join(out, "last.pt"), map_location="cpu", weights_only=True)
+        assert ck1["step"] == 4 and "best_val" in ck1
+        subprocess.run(cmd + ["--positions", "192", "--resume", os.path.join(out, "last.pt")],
+                       check=True, capture_output=True)
+        ck2 = torch.load(os.path.join(out, "last.pt"), map_location="cpu", weights_only=True)
+        assert ck2["step"] == 6
+    print("multishard + resume ok")
+
+
 if __name__ == "__main__":
     test_param_counts()
     test_forward_shapes()
+    test_sdpa_bf16_and_cpu_fp32()
     test_encode_parity()
     test_overfit_smoke()
+    test_multishard_and_resume()
     print("ALL OK")

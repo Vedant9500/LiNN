@@ -10,6 +10,7 @@ pub mod board;
 pub mod net;
 pub mod openings;
 pub mod policy;
+pub mod prep_common;
 pub mod search;
 
 pub use board::{HistoryBoard, GameOutcome};

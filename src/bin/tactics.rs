@@ -277,7 +277,14 @@ fn main() {
                     o.lambda = fast_lambda;
                     fast_search::search_ab(&mut ctx, Some(&hist), &board, &o)
                 }
-                other => panic!("bad --fast={other} (want a|b|ab|off)"),
+                "ab2" => {
+                    let mut o = fast_search::SearchABOptions::default();
+                    o.budget_nn = fast_budget;
+                    o.lambda = fast_lambda;
+                    o.tight_gate = true;
+                    fast_search::search_ab(&mut ctx, Some(&hist), &board, &o)
+                }
+                other => panic!("bad --fast={other} (want a|b|ab|ab2|off)"),
             };
             times_ms.push(t.elapsed().as_secs_f64() * 1000.0);
             nn_total += st.nn_evals;

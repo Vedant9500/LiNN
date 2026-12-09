@@ -10,7 +10,7 @@
 //!   For the HuggingFace parquet dump use `prep_pawn_parquet` instead.
 
 use linn::prep_common::{arg_flag, build_record, exclusion_from_epd,
-                        exclusion_from_puzzles, PvIn, RecordWriter};
+                        exclusion_from_puzzles, PrepOpts, PvIn, RecordWriter};
 use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -33,10 +33,12 @@ fn parse_json_line(line: &str) -> Option<(String, i64, Vec<PvIn>)> {
             )
         })?;
     let depth = ev.get("depth").and_then(Value::as_i64).unwrap_or(0);
+    let knodes = ev.get("knodes").and_then(Value::as_i64).unwrap_or(0);
     let pvs_arr = ev.get("pvs")?.as_array()?;
     let pvs = pvs_arr
         .iter()
         .map(|pv| PvIn {
+            knodes,
             cp: pv.get("cp").and_then(Value::as_i64),
             mate: pv.get("mate").and_then(Value::as_i64),
             first: pv
@@ -77,6 +79,13 @@ fn main() {
     let val_stride: u64 = get("--val-stride", "0").parse().unwrap_or(0);
     let shard_pos: u64 = get("--shard-pos", "2000000").parse().unwrap_or(2000000);
     let min_depth: i64 = get("--min-depth", "16").parse().unwrap_or(16);
+    let prep_opts = PrepOpts {
+        min_depth,
+        min_pvs: get("--min-pvs", "0").parse().unwrap_or(0),
+        min_knodes: get("--min-knodes", "0").parse().unwrap_or(0),
+        decided_drop: get("--decided-drop", "0").parse().unwrap_or(0.0),
+        opening_drop: get("--opening-drop", "0").parse().unwrap_or(0.0),
+    };
     let max_lines: u64 = get("--max-lines", "0").parse().unwrap_or(0);
 
     let mut exclude = HashSet::new();
@@ -128,7 +137,7 @@ fn main() {
             .par_iter()
             .map(|l| {
                 let (fen, depth, pvs) = parse_json_line(l)?;
-                build_record(&fen, depth, &pvs, min_depth)
+                build_record(&fen, depth, &pvs, &prep_opts)
             })
             .collect();
         for r in results {

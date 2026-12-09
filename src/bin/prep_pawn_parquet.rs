@@ -16,7 +16,7 @@
 use arrow::array::{Array, Int16Array, Int32Array, Int64Array, Int8Array,
                    StringArray, UInt32Array, UInt64Array, UInt8Array};
 use linn::prep_common::{arg_flag, build_record, exclusion_from_epd,
-                        exclusion_from_puzzles, PvIn, RecordWriter, REC};
+                        exclusion_from_puzzles, PrepOpts, PvIn, RecordWriter, REC};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rayon::prelude::*;
 use std::collections::HashSet;
@@ -104,6 +104,13 @@ fn main() {
     let val_stride: u64 = get("--val-stride", "0").parse().unwrap_or(0);
     let shard_pos: u64 = get("--shard-pos", "2000000").parse().unwrap_or(2000000);
     let min_depth: i64 = get("--min-depth", "16").parse().unwrap_or(16);
+    let prep_opts = PrepOpts {
+        min_depth,
+        min_pvs: get("--min-pvs", "0").parse().unwrap_or(0),
+        min_knodes: get("--min-knodes", "0").parse().unwrap_or(0),
+        decided_drop: get("--decided-drop", "0").parse().unwrap_or(0.0),
+        opening_drop: get("--opening-drop", "0").parse().unwrap_or(0.0),
+    };
     let max_lines: u64 = get("--max-lines", "0").parse().unwrap_or(0);
 
     let mut exclude = HashSet::new();
@@ -133,7 +140,7 @@ fn main() {
             if !$cands.is_empty() {
                 let results: Vec<Option<(String, [u8; REC])>> = $cands
                     .par_iter()
-                    .map(|(fen, depth, pvs)| build_record(fen, *depth, pvs, min_depth))
+                    .map(|(fen, depth, pvs)| build_record(fen, *depth, pvs, &prep_opts))
                     .collect();
                 for r in results {
                     match r {
@@ -178,6 +185,7 @@ fn main() {
                 }
                 rows_read += 1;
                 let pv = PvIn {
+                    knodes: get_i64(knodes_col, r).unwrap_or(0),
                     cp: get_i64(cp_col, r),
                     mate: get_i64(mate_col, r),
                     first: line_col.value(r)

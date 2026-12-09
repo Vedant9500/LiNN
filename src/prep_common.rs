@@ -359,14 +359,48 @@ pub struct PvIn {
     pub cp: Option<i64>,
     pub mate: Option<i64>,
     pub first: String,
+    pub knodes: i64,
+}
+
+/// Data-quality filters for the trackb2+ prep runs (all default-off so the
+/// jsonl path and parity fixtures keep their original behavior).
+#[derive(Clone, Debug)]
+pub struct PrepOpts {
+    pub min_depth: i64,
+    pub min_pvs: usize,
+    pub min_knodes: i64,
+    /// Probability of dropping decided non-mate positions (wp_best outside
+    /// [0.02, 0.98]), deterministic by FEN hash. 0 = keep all.
+    pub decided_drop: f32,
+    /// Probability of dropping full-material opening positions (piece
+    /// count >= 31), deterministic by FEN hash. 0 = keep all.
+    pub opening_drop: f32,
+}
+
+impl Default for PrepOpts {
+    fn default() -> Self {
+        Self { min_depth: 0, min_pvs: 0, min_knodes: 0, decided_drop: 0.0, opening_drop: 0.0 }
+    }
+}
+
+fn fnv1a(s: &str) -> u64 {
+    let mut h: u64 = 0xCBF29CE484222325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001B3);
+    }
+    h
 }
 
 /// Build one 121-byte record from a FEN + its PV list (best first).
 /// Returns (pos_key, record). Depth filter applied here (`depth < min_depth`
 /// -> None). Mask semantics are on the original board, mirrored to
 /// STM-canonical coordinates when black is to move.
-pub fn build_record(fen: &str, depth: i64, pvs: &[PvIn], min_depth: i64) -> Option<(String, [u8; REC])> {
-    if depth < min_depth {
+pub fn build_record(fen: &str, depth: i64, pvs: &[PvIn], opts: &PrepOpts) -> Option<(String, [u8; REC])> {
+    if depth < opts.min_depth {
+        return None;
+    }
+    if opts.min_knodes > 0 && pvs.first().map_or(0, |p| p.knodes) < opts.min_knodes {
         return None;
     }
     let board = parse_board(fen)?;
@@ -379,6 +413,7 @@ pub fn build_record(fen: &str, depth: i64, pvs: &[PvIn], min_depth: i64) -> Opti
         mv: String,
         raw_first: &'a str,
         wp: f64,
+        mate: bool,
     }
     let mut cands: Vec<Cand<'_>> = Vec::with_capacity(pvs.len().min(8));
     for pv in pvs.iter() {
@@ -398,6 +433,7 @@ pub fn build_record(fen: &str, depth: i64, pvs: &[PvIn], min_depth: i64) -> Opti
             mv,
             raw_first: pv.first.as_str(),
             wp: if flip { 1.0 - wp_white } else { wp_white },
+            mate: pv.mate.is_some(),
         });
     }
     if cands.is_empty() {
@@ -405,6 +441,9 @@ pub fn build_record(fen: &str, depth: i64, pvs: &[PvIn], min_depth: i64) -> Opti
     }
     cands.sort_by(|a, b| b.wp.total_cmp(&a.wp));
     cands.truncate(K);
+    if cands.len() < opts.min_pvs {
+        return None;
+    }
     let best_first = Some(cands[0].raw_first);
     let best_wp = cands[0].wp;
     let weights: Vec<f64> = cands.iter().map(|c| ((c.wp - best_wp) / TAU).exp()).collect();
@@ -455,6 +494,21 @@ pub fn build_record(fen: &str, depth: i64, pvs: &[PvIn], min_depth: i64) -> Opti
         rec[76 + 2 * i..78 + 2 * i].copy_from_slice(&f32_to_f16_bits(p).to_le_bytes());
     }
     rec[86..88].copy_from_slice(&f32_to_f16_bits(best_wp as f32).to_le_bytes());
+
+    // Stratification downsampling (deterministic by FEN hash, opt-in):
+    // decided non-mate positions carry diffuse targets; full-material
+    // openings are massively over-represented in natural frequencies.
+    if opts.decided_drop > 0.0 && !cands[0].mate && (best_wp > 0.98 || best_wp < 0.02) {
+        if fnv1a(fen) % 1000 < (opts.decided_drop * 1000.0) as u64 {
+            return None;
+        }
+    }
+    if opts.opening_drop > 0.0 {
+        let piece_count = rec[..64].iter().filter(|&&t| t != 0).count();
+        if piece_count >= 31 && (fnv1a(fen) ^ 0x9E3779B97F4A7C15) % 1000 < (opts.opening_drop * 1000.0) as u64 {
+            return None;
+        }
+    }
 
     // Aux masks/flags (original coordinates, mirrored below if flip).
     let mut gives_check = 0u64;
@@ -709,8 +763,8 @@ mod tests {
     use super::*;
 
     fn masks_of(fen: &str) -> ([u8; REC], Board) {
-        let pvs = vec![PvIn { cp: Some(10), mate: None, first: "e2e4".to_string() }];
-        let (_, rec) = build_record(fen, 20, &pvs, 0).unwrap();
+        let pvs = vec![PvIn { knodes: 0, cp: Some(10), mate: None, first: "e2e4".to_string() }];
+        let (_, rec) = build_record(fen, 20, &pvs, &PrepOpts::default()).unwrap();
         (rec, parse_board(fen).unwrap())
     }
 
@@ -753,8 +807,8 @@ mod tests {
         // Both lichess king-takes-rook and standard spellings must flag it.
         let fen = "r1bqk2r/ppp2ppp/2n2n2/2bpp3/8/3P1NP1/PPP1PPBP/RNBQK2R w KQkq - 0 1";
         for first in ["e1h1", "e1g1"] {
-            let pvs = vec![PvIn { cp: Some(10), mate: None, first: first.to_string() }];
-            let (_, rec) = build_record(fen, 20, &pvs, 0).unwrap();
+            let pvs = vec![PvIn { knodes: 0, cp: Some(10), mate: None, first: first.to_string() }];
+            let (_, rec) = build_record(fen, 20, &pvs, &PrepOpts::default()).unwrap();
             assert_ne!(rec[120] & 2, 0, "opp_has_check_reply after O-O via {first}");
             // pol_idx keeps the standard pawn form e1g1 = 4*64+6.
             assert_eq!(u16::from_le_bytes(rec[66..68].try_into().unwrap()), 4 * 64 + 6);
@@ -773,10 +827,10 @@ mod tests {
         // For Black to move, cp=+400 is bad and cp=-100 is good! Verify both sides.
         let fen_w = "4k3/8/8/8/8/8/8/3Q3K w - - 0 1";
         let pvs = vec![
-            PvIn { cp: Some(-100), mate: None, first: "d1d2".to_string() },
-            PvIn { cp: Some(400), mate: None, first: "d1d8".to_string() },
+            PvIn { knodes: 0, cp: Some(-100), mate: None, first: "d1d2".to_string() },
+            PvIn { knodes: 0, cp: Some(400), mate: None, first: "d1d8".to_string() },
         ];
-        let (_, rec_w) = build_record(fen_w, 20, &pvs, 0).unwrap();
+        let (_, rec_w) = build_record(fen_w, 20, &pvs, &PrepOpts::default()).unwrap();
         // White picks d1d8 (3*64 + 59) as pol_idx[0], and best_is_check (bit 2) = 1.
         assert_eq!(u16::from_le_bytes(rec_w[66..68].try_into().unwrap()), 3 * 64 + 59);
         assert_ne!(rec_w[120] & 4, 0);
@@ -784,10 +838,10 @@ mod tests {
         // With Black to move, wp_black = 1 - wp_white, so cp=-100 is BEST for Black.
         let fen_b = "4k3/8/8/8/8/8/3q4/7K b - - 0 1";
         let pvs_b = vec![
-            PvIn { cp: Some(400), mate: None, first: "d2d3".to_string() },
-            PvIn { cp: Some(-100), mate: None, first: "d2d7".to_string() },
+            PvIn { knodes: 0, cp: Some(400), mate: None, first: "d2d3".to_string() },
+            PvIn { knodes: 0, cp: Some(-100), mate: None, first: "d2d7".to_string() },
         ];
-        let (_, rec_b) = build_record(fen_b, 20, &pvs_b, 0).unwrap();
+        let (_, rec_b) = build_record(fen_b, 20, &pvs_b, &PrepOpts::default()).unwrap();
         // Black mirrored: d2 (11^56 = 51) -> d7 (51^56 = 11) => 51*64 + 11.
         assert_eq!(u16::from_le_bytes(rec_b[66..68].try_into().unwrap()), 51 * 64 + 11);
     }

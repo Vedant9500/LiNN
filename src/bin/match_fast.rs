@@ -164,6 +164,7 @@ fn play_game(
     let mut opts_ab = fast_search::SearchABOptions::default();
     opts_ab.budget_nn = fast_budget;
     opts_ab.lambda = fast_lambda;
+    opts_ab.tight_gate = mode == "ab2";
 
     while hist.plies() < 400 {
         use linn::board::GameOutcome;
@@ -182,7 +183,7 @@ fn play_game(
                 match mode {
                     "a" => fast_search::search_a(&mut ctx, Some(&hist), &board, &opts_a).0,
                     "b" => fast_search::search_b(&mut ctx, Some(&hist), &board, &opts_b).0,
-                    "ab" => fast_search::search_ab(&mut ctx, Some(&hist), &board, &opts_ab).0,
+                    "ab" | "ab2" => fast_search::search_ab(&mut ctx, Some(&hist), &board, &opts_ab).0,
                     _ => fast_search::searchless_move(&mut ctx, Some(&hist), &board).0,
                 }
             };
@@ -249,7 +250,7 @@ fn main() {
     }
     let net_path = args[1].clone();
     let mode = arg_flag(&args, "--mode").unwrap_or("searchless").to_string();
-    assert!(["a", "b", "ab", "searchless"].contains(&mode.as_str()), "bad --mode {mode}");
+    assert!(["a", "b", "ab", "ab2", "searchless"].contains(&mode.as_str()), "bad --mode {mode}");
     let levels: Vec<i32> = {
         // --levels takes every following non-flag token (or =1600,1900,...).
         let mut lv: Vec<i32> = Vec::new();

@@ -855,13 +855,18 @@ pub struct SearchABOptions {
     pub budget_nn: usize,       // B-phase budget (cache hits on pass 1 are free)
     pub mate_node_cap: u64,
     pub rep_wp: f32,
+    /// Tightened gate (AB2): escalate only on disagree>0.08, anchored-tight
+    /// top-2 (<0.06), or forcing top-3 (check/promo/risky capture); quiet
+    /// positions exit after Pass 1 by anchored score (~4 evals).
+    pub tight_gate: bool,
 }
 
 impl Default for SearchABOptions {
     fn default() -> Self {
         Self { lambda: 0.03, disagree_margin: 0.10, tight_margin: 0.06,
                confirm_drop: 0.12, budget_nn: 16,
-               mate_node_cap: DEFAULT_MATE_NODE_CAP, rep_wp: WINNING_REP_WP }
+               mate_node_cap: DEFAULT_MATE_NODE_CAP, rep_wp: WINNING_REP_WP,
+               tight_gate: false }
     }
 }
 
@@ -899,7 +904,9 @@ pub fn search_ab(
     let wp_root = root_eval.wp;
     let order = sorted_order(&root_eval.logits);
     let mut cands: Vec<CandA> = Vec::new();
+    let mut cand_prior: Vec<f32> = Vec::new();
     for &i in order.iter().take(3) {
+        cand_prior.push(root_eval.probs[i]);
         let mv = legal[i];
         let child = play(board, mv);
         let child_legal = legal_moves(&child);
@@ -980,7 +987,37 @@ pub fn search_ab(
         stats.expansions += sub.expansions;
     };
 
-    if !tactical && !disagree && !tight_sharp {
+    if opts.tight_gate {
+        // AB2 tightened gate: escalate only on a real surprise, a genuinely
+        // tied anchored top-2, or a forcing/risky top-3 move. Equal
+        // recaptures (SEE ~ 0) do not trigger; quiet positions exit here
+        // by anchored Pass-1 score at ~4 evals (root + 3 children).
+        let anchored: Vec<f32> = surv.iter()
+            .map(|&ci| cands[ci].value_us + opts.lambda * cand_prior[ci].max(1e-9).ln())
+            .collect();
+        let t_disagree = (best_pass1 - wp_root).abs() > 0.08;
+        let t_tight = {
+            let mut a = anchored.clone();
+            a.sort_by(|x, y| y.partial_cmp(x).unwrap());
+            a.len() >= 2 && a[0] - a[1] < 0.06
+        };
+        let t_forcing = surv.iter().any(|&ci| {
+            let m = cands[ci].mv;
+            gives_check(board, m) || m.promotion.is_some()
+                || (is_capture(board, m) && (see_approx_cp(board, m) < 0 || see_approx_cp(board, m) >= 200))
+        });
+        if !t_disagree && !t_tight && !t_forcing {
+            let scored: Vec<(Move, f32)> = surv.iter().zip(anchored.iter())
+                .map(|(&ci, &s)| (cands[ci].mv, s)).collect();
+            let (pick, applied) = guard_pick(history, board, wp_root, opts.rep_wp, &scored);
+            stats.repetition_guard = applied;
+            stats.early_exit = true;
+            stats.nn_evals = ctx.nn_evals - s_evals;
+            stats.cache_hits = ctx.cache_hits - s_hits;
+            return (Some(scored[pick].0), stats);
+        }
+        // Triggered: fall through to the B escalation below.
+    } else if !tactical && !disagree && !tight_sharp {
         // Quiet: finish through the Search A floor (pass-1 evals are hits).
         let a_opts = SearchAOptions { mate_node_cap: opts.mate_node_cap, rep_wp: opts.rep_wp, ..Default::default() };
         let (mv, sub) = search_a(ctx, history, board, &a_opts);
@@ -1151,5 +1188,21 @@ mod tests {
         let (m, st) = search_ab(&mut ctx, None, &b2, &SearchABOptions::default());
         assert_eq!(m, Some(mv("h5f7")));
         assert_eq!(st.nn_evals, 0);
+    }
+
+    #[test]
+    fn search_ab2_legal_within_budget() {
+        let Some(net) = load_net_if_present() else { return };
+        // Startpos has a tight anchored top-2 (e4/d4/Nf3), so escalation is
+        // legitimate there; assert legality + budget only. Gate efficacy
+        // (avg NN/move) is measured on tactics/matches, not here.
+        let b = Board::default();
+        let legal = legal_moves(&b);
+        let mut ctx = EvalCtx::new(&net, 8192);
+        let mut o = SearchABOptions::default();
+        o.tight_gate = true;
+        let (m, st) = search_ab(&mut ctx, None, &b, &o);
+        assert!(legal.contains(&m.unwrap()));
+        assert!(st.nn_evals <= 24, "ab2 startpos evals {}", st.nn_evals);
     }
 }

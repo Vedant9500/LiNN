@@ -61,6 +61,21 @@ disagree/tight-sharp), root V+lambda*logP (lambda .03; sweep WAC .02=166
 @2200/2500/2800/3000: .780/.620/.140/.120 raw=coded MLE 2533 (audit 0/49
 lost), avg_nn 14.1 ~160ms/move. AB strongest; A cheap fallback. Code:
 search_ab in fast_search.rs, tactics --fast=ab, match_fast --mode=ab.
+AB2 tight-gate variant: wash (MLE 2542, avg_nn unchanged ~14.5 - tight
+top2 fires almost everywhere). Not shipped; --fast=ab2 kept opt-in.
+TRACKB2 CURRICULUM (launched 2026-12-09, Balanced ~5.5h @7.3-7.8k pos/s
+after perf commit 4d23d0b): S1 depth>=10 pool shards-tb2-s1 (200M recs,
+cap) seen 100M -> S2 strict depth>=20 pool shards-tb2-phase1 (74.4M,
+depth20+knodes10k+multipv3+decided/opening drops) seen 40M -> S3 depth>=30
+pool shards-tb2-phase2 (11.8M) seen all. Prep filters are opt-in PrepOpts
+in prep_common (--min-pvs/--min-knodes/--decided-drop/--opening-drop);
+trainer --sharp-alpha 1.0 upweights wp-gap>0.15 forks 2x (policy loss).
+Stage transitions MUST use cumulative --positions (S2: 140M, S3: 151.8M)
+or resumed step >= total_steps trains nothing; LR via --muon-lr/--adam-lr
+args (S2 0.006/0.0015, S3 0.0025/0.0006), optimizer mars_muon throughout.
+S1 log: /mnt/games/linn-trackb/train-tb2-s1.log, ckpts runs/trackb2-s1.
+SF binary: /home/vedant/sf-src/src/stockfish (built from sf_19 tag;
+GitHub release CDN stalls from this network, /tmp copies get wiped).
 
 ## Project
 LiNN: laptop-first policy+value chess net (Nano 0.5M / Micro 2.5M) playing via PUCT-MCTS in Rust (`src/search.rs`, `src/bin/selfplay.rs`) with batched GPU eval (`training/eval_server.py`). Supervised pretrain done (`~/lily-data/linn/micro-g2.pt` Micro 2.5M, 50ep). Self-play league next. ` /mnt/data/lily` and ` /mnt/data/NNUE` are **READ ONLY** — never edit. Work dir ` /mnt/data/LiNN`.

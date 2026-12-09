@@ -119,7 +119,7 @@ def test_overfit_smoke():
 
 def test_sdpa_bf16_and_cpu_fp32():
     if torch.cuda.is_available():
-        m = PawnTransformer(trackb_config()).to("cuda")
+        m = PawnTransformer(trackb_config(), use_triton_attn=False).to("cuda")
         boards = torch.randint(0, 13, (4, 64), device="cuda")
         aux = torch.zeros(4, 2, dtype=torch.long, device="cuda")
         orig_sdpa = F.scaled_dot_product_attention
@@ -133,12 +133,56 @@ def test_sdpa_bf16_and_cpu_fp32():
                 m(boards, aux, return_aux=True)
         finally:
             F.scaled_dot_product_attention = orig_sdpa
-        assert all(dt == torch.bfloat16 for tup in seen for dt in tup), seen
+        assert seen and all(dt == torch.bfloat16 for tup in seen for dt in tup), seen
     # CPU inference must stay fp32 even when backbone_bf16=True.
     mc = PawnTransformer(trackb_config()).cpu().eval()
     pol, val = mc(torch.randint(0, 13, (2, 64)), torch.zeros(2, 2, dtype=torch.long))
     assert pol.dtype == torch.float32 and val.dtype == torch.float32
     print("sdpa bf16 + cpu fp32 ok")
+
+
+def test_triton_attn_and_unpack_parity():
+    if not torch.cuda.is_available():
+        return
+    import copy
+    from train_pawn import REC_DT, pack_host_batch, to_device_batch, unpack_raw_records_gpu
+    torch.manual_seed(123)
+    m_sdpa = PawnTransformer(trackb_config(), use_triton_attn=False).to("cuda")
+    m_triton = copy.deepcopy(m_sdpa)
+    for b in m_triton.blocks:
+        b.use_triton_attn = True
+    boards = torch.randint(0, 13, (8, 64), device="cuda")
+    aux = torch.zeros(8, 2, dtype=torch.long, device="cuda")
+    p1, v1, a1, f1 = m_sdpa(boards, aux, return_aux=True)
+    p2, v2, a2, f2 = m_triton(boards, aux, return_aux=True)
+    assert (p1 - p2).abs().max().item() < 0.15, (p1 - p2).abs().max().item()
+    assert (v1 - v2).abs().max().item() < 1e-2, (v1 - v2).abs().max().item()
+    (p1.mean() + v1.mean() + a1.mean() + f1.mean()).backward()
+    (p2.mean() + v2.mean() + a2.mean() + f2.mean()).backward()
+    assert (m_sdpa.blocks[0].qkv.weight.grad - m_triton.blocks[0].qkv.weight.grad).abs().max().item() < 1e-2
+
+    # Bit-exact parity of GPU uint8 struct unpack vs pack_host_batch
+    rng = np.random.default_rng(9)
+    arr = np.zeros(16, dtype=REC_DT)
+    arr["boards"] = rng.integers(0, 13, size=(16, 64), dtype=np.uint8)
+    arr["aux"][:, 0] = rng.integers(0, 16, size=16, dtype=np.uint8)
+    arr["aux"][:, 1] = rng.integers(0, 9, size=16, dtype=np.uint8)
+    arr["pol_idx"][:, :3] = rng.integers(0, 4096, size=(16, 3), dtype=np.uint16)
+    arr["pol_idx"][:, 3:] = 65535
+    arr["pol_p"][:, :3] = np.float16(0.33)
+    arr["value"] = np.float16(0.625)
+    arr["masks"] = rng.integers(0, 2**63, size=(16, 4), dtype=np.uint64)
+    arr["flags"] = rng.integers(0, 8, size=16, dtype=np.uint8)
+    hb = to_device_batch(pack_host_batch(arr, pin=False), "cuda")
+    gb = unpack_raw_records_gpu(torch.from_numpy(arr.view(np.uint8).reshape(16, 121)).to("cuda"))
+    assert torch.equal(hb[0].long(), gb[0])
+    assert torch.equal(hb[1].long(), gb[1])
+    assert torch.equal(hb[2].long().masked_fill(hb[2].long() == 65535, 0), gb[2])
+    assert torch.equal(hb[3].float(), gb[3])
+    assert torch.equal(hb[4].float(), gb[4])
+    assert torch.equal(hb[5], gb[5])
+    assert torch.equal(hb[6], gb[6])
+    print("triton attn + gpu unpack parity ok")
 
 
 def test_multishard_and_resume():
@@ -214,6 +258,7 @@ if __name__ == "__main__":
     test_param_counts()
     test_forward_shapes()
     test_sdpa_bf16_and_cpu_fp32()
+    test_triton_attn_and_unpack_parity()
     test_encode_parity()
     test_overfit_smoke()
     test_mars_optimizer_smoke()

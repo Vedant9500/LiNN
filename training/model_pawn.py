@@ -29,6 +29,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from pawn_board import N_CASTLE, N_EP, N_PIECE
+from triton_pawn import HAS_TRITON, triton_attn_bthd
 
 
 @dataclass
@@ -93,11 +94,12 @@ class GAB(nn.Module):
 
 
 class Block(nn.Module):
-    def __init__(self, cfg: PawnConfig, layer_idx: int):
+    def __init__(self, cfg: PawnConfig, layer_idx: int, use_triton_attn: bool = True):
         super().__init__()
         self.cfg = cfg
         self.h = cfg.heads
         self.head_dim = cfg.dim // cfg.heads
+        self.use_triton_attn = use_triton_attn and HAS_TRITON
         self.n1 = RMSNorm(cfg.dim)
         self.qkv = nn.Linear(cfg.dim, 3 * cfg.dim, bias=False)
         self.qn = RMSNorm(self.head_dim)
@@ -118,9 +120,9 @@ class Block(nn.Module):
     def forward(self, x, templates, v0):
         B, T, D = x.shape
         y = self.n1(x)
-        # (B,T,3,H,hd) -> (3,B,H,T,hd) for unpacking (upstream layout).
-        qkv = self.qkv(y).reshape(B, T, 3, self.h, self.head_dim).permute(2, 0, 3, 1, 4)
-        q, k, v = self.qn(qkv[0]), self.kn(qkv[1]), qkv[2]
+        # Apply QK-RMSNorm on contiguous (B, T, H, hd) before any head transpose.
+        qkv = self.qkv(y).reshape(B, T, 3, self.h, self.head_dim)
+        q, k, v = self.qn(qkv[:, :, 0]), self.kn(qkv[:, :, 1]), qkv[:, :, 2]
         v0_out = v0
         if self.cfg.value_residual:
             if v0 is None:
@@ -128,21 +130,24 @@ class Block(nn.Module):
             else:
                 lam = torch.sigmoid(self.vr_logit)
                 v = (1.0 - lam) * v + lam * v0
-        bias = None
-        if self.gab is not None:
-            bias = self.gab(y[:, :64], templates)          # (B,H,64,64)
-            if T != 64:                                      # registers: zero bias
-                bias = F.pad(bias, (0, T - 64, 0, T - 64))
-            bias = bias.to(q.dtype)
-        a = F.scaled_dot_product_attention(q, k, v, attn_mask=bias,
-                                           scale=self.head_dim ** -0.5)
-        x = x + self.proj(a.transpose(1, 2).reshape(B, T, D))
+        bias = self.gab(y[:, :64], templates).to(q.dtype) if self.gab is not None else None
+        if (self.use_triton_attn and q.is_cuda and self.head_dim == 32 and T <= 128
+                and q.dtype in (torch.bfloat16, torch.float16)):
+            a_flat = triton_attn_bthd(q, k, v, bias).reshape(B, T, D)
+        else:
+            b_mask = F.pad(bias, (0, T - 64, 0, T - 64)) if (bias is not None and T != 64) else bias
+            a = F.scaled_dot_product_attention(
+                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+                attn_mask=b_mask, scale=self.head_dim ** -0.5,
+            )
+            a_flat = a.transpose(1, 2).reshape(B, T, D)
+        x = x + self.proj(a_flat)
         g, u = self.up(self.n2(x)).chunk(2, dim=-1)
         return x + self.down(F.silu(g) * u), v0_out
 
 
 class PawnTransformer(nn.Module):
-    def __init__(self, cfg: PawnConfig):
+    def __init__(self, cfg: PawnConfig, use_triton_attn: bool = True):
         super().__init__()
         self.cfg = cfg
         d = cfg.dim
@@ -161,7 +166,9 @@ class PawnTransformer(nn.Module):
             nn.init.zeros_(self.templates.bias)
         else:
             self.templates = None
-        self.blocks = nn.ModuleList(Block(cfg, i) for i in range(cfg.layers))
+        self.blocks = nn.ModuleList(
+            Block(cfg, i, use_triton_attn=use_triton_attn) for i in range(cfg.layers)
+        )
         self.norm = RMSNorm(d)
         self.pq = nn.Linear(d, cfg.policy_dim)
         self.pk = nn.Linear(d, cfg.policy_dim)

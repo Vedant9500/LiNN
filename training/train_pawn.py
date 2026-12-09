@@ -387,6 +387,8 @@ def main():
     ap.add_argument("--aux-final-weight", type=float, default=0.01)
     ap.add_argument("--warmup", type=int, default=500)
     ap.add_argument("--decay-frac", type=float, default=0.25)
+    ap.add_argument("--cycles", type=int, default=1,
+                    help="LR decay/rewarm cycles (SGDR); 1 = plain WSD (default)")
     ap.add_argument("--eval-every", type=int, default=2000)
     ap.add_argument("--puzzles", default="")
     ap.add_argument("--puzzles-every", type=int, default=10000)
@@ -486,6 +488,17 @@ def main():
     def lr_factor(s):
         if s < args.warmup:
             return (s + 1) / max(1, args.warmup)
+        if args.cycles > 1:
+            # SGDR-style: linear decay per cycle (to 12% except final cycle
+            # to 0), rewarm to peak at cycle boundaries. Each decay harvests
+            # the plateau bump; rewarm escapes to a wider basin. Default
+            # cycles=1 keeps the exact WSD behavior below.
+            cycle_len = max(1, (total_steps - args.warmup) // args.cycles)
+            pos = s - args.warmup
+            cyc = min(pos // cycle_len, args.cycles - 1)
+            frac = min(1.0, (pos - cyc * cycle_len) / max(1, cycle_len))
+            floor = 0.0 if cyc == args.cycles - 1 else 0.12
+            return 1.0 - (1.0 - floor) * frac
         if s < decay_start:
             return 1.0
         return max(0.0, 1.0 - (s - decay_start) / max(1, total_steps - decay_start))

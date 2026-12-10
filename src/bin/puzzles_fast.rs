@@ -83,6 +83,14 @@ fn solve_one(
     opts_c.budget_nn = fast_budget;
     opts_c.c_puct = fast_cpuct;
     opts_c.fpu_reduction = fast_fpu;
+    // Screening toggles (env): LINN_C_MATE1/SOLVER/REUSE=0 disables,
+    // LINN_C_WIDEN=n sets widen_base, LINN_C_ROOTQ=1 robust-Q root.
+    let env_on = |k: &str| std::env::var(k).map_or(true, |v| v != "0");
+    opts_c.use_mate1 = env_on("LINN_C_MATE1");
+    opts_c.use_solver = env_on("LINN_C_SOLVER");
+    opts_c.use_reuse = env_on("LINN_C_REUSE");
+    opts_c.widen_base = std::env::var("LINN_C_WIDEN").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    opts_c.root_mode = std::env::var("LINN_C_ROOTQ").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.root_mode);
 
     let mut ply = 0usize;
     loop {

@@ -172,6 +172,13 @@ fn play_game(
     opts_c.budget_nn = fast_budget;
     opts_c.c_puct = fast_cpuct;
     opts_c.fpu_reduction = fast_fpu;
+    // Screening toggles (env), same as puzzles_fast.
+    let env_on = |k: &str| std::env::var(k).map_or(true, |v| v != "0");
+    opts_c.use_mate1 = env_on("LINN_C_MATE1");
+    opts_c.use_solver = env_on("LINN_C_SOLVER");
+    opts_c.use_reuse = env_on("LINN_C_REUSE");
+    opts_c.widen_base = std::env::var("LINN_C_WIDEN").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    opts_c.root_mode = std::env::var("LINN_C_ROOTQ").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.root_mode);
 
     while hist.plies() < 400 {
         use linn::board::GameOutcome;

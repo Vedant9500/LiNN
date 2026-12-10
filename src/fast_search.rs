@@ -1108,6 +1108,8 @@ struct EdgeC {
     visits: u32,
     w: f64, // summed backed-up values, parent-stm win prob
     child: Option<usize>,
+    rank: u16,      // prior rank at expansion (0 = top prior); widening gate
+    child_hash: u64, // hash of play(parent, mv), computed once at expansion
 }
 
 struct NodeC {
@@ -1181,13 +1183,25 @@ pub struct SearchCOptions {
     pub use_solver: bool,      // proof propagation + solver-aware selection/root
     pub use_mate1: bool,       // exact mate-in-1 check before NN (leaf value)
     pub use_reuse: bool,       // re-root the persistent tree across moves
+    /// Progressive widening: 0 = all moves eligible (default). Otherwise an
+    /// unvisited, unlinked edge is selectable only if its prior rank is
+    /// below max(widen_base, sqrt(parent visits)) — focuses small budgets.
+    pub widen_base: usize,
+    /// Root choice: 0 = most visits; 1 = robust-Q (best Q among edges with
+    /// at least half the max visits). 1 is the measured default: it beats
+    /// most-visits at every budget tested (puzzles @64-400 +3..+9,
+    /// match_fast @200 score .885->.940, @100 .855->.880, @400 no
+    /// regression) — at low visit counts the mean-Q of a well-visited
+    /// edge is a better move selector than the visit argmax.
+    pub root_mode: u32,
 }
 
 impl Default for SearchCOptions {
     fn default() -> Self {
         Self { budget_nn: 200, c_puct: 1.5, fpu_reduction: 0.3,
                mate_node_cap: DEFAULT_MATE_NODE_CAP, rep_wp: WINNING_REP_WP,
-               use_solver: true, use_mate1: true, use_reuse: true }
+               use_solver: true, use_mate1: true, use_reuse: true,
+               widen_base: 0, root_mode: 1 }
     }
 }
 
@@ -1232,7 +1246,8 @@ fn expand_node_c(
     }
     if tree.nodes[idx].legal.len() == 1 {
         let mv = tree.nodes[idx].legal[0];
-        tree.nodes[idx].edges = vec![EdgeC { mv, prior: 1.0, visits: 0, w: 0.0, child: None }];
+        let ch = play(&tree.nodes[idx].board, mv).hash();
+        tree.nodes[idx].edges = vec![EdgeC { mv, prior: 1.0, visits: 0, w: 0.0, child: None, rank: 0, child_hash: ch }];
         tree.nodes[idx].expanded = true;
         stats.expansions += 1;
         stats.forced_nodes += 1;
@@ -1243,8 +1258,19 @@ fn expand_node_c(
     let ev = ctx.eval_one(&board, &legal);
     let node = &mut tree.nodes[idx];
     node.eval_wp = Some(ev.wp);
-    node.edges = legal.iter().zip(ev.probs.iter())
-        .map(|(&mv, &p)| EdgeC { mv, prior: p, visits: 0, w: 0.0, child: None })
+    // Prior ranks (for widening) and child hashes (so selection never has
+    // to play the move just to test path repetition).
+    let mut order: Vec<usize> = (0..legal.len()).collect();
+    order.sort_by(|&a, &b| ev.probs[b].partial_cmp(&ev.probs[a]).unwrap());
+    let mut ranks = vec![0u16; legal.len()];
+    for (r, &i) in order.iter().enumerate() {
+        ranks[i] = r.min(u16::MAX as usize) as u16;
+    }
+    node.edges = legal.iter().zip(ev.probs.iter()).enumerate()
+        .map(|(i, (&mv, &p))| EdgeC {
+            mv, prior: p, visits: 0, w: 0.0, child: None,
+            rank: ranks[i], child_hash: play(&board, mv).hash(),
+        })
         .collect();
     node.expanded = true;
     stats.expansions += 1;
@@ -1258,10 +1284,20 @@ fn select_edge_c(tree: &CTree, idx: usize, opts: &SearchCOptions) -> usize {
     let visited_prior_sum: f32 = node.edges.iter().filter(|e| e.visits > 0).map(|e| e.prior).sum();
     let fpu = est - opts.fpu_reduction * visited_prior_sum.sqrt();
     let sqrt_parent = ((node.visits as f32) + 1.0).sqrt();
+    // Progressive widening gate (off when widen_base == 0): fresh edges
+    // beyond the current width are not selectable yet.
+    let widen_limit = if opts.widen_base == 0 {
+        usize::MAX
+    } else {
+        opts.widen_base.max(sqrt_parent as usize)
+    };
     let mut best = 0usize;
     let mut best_score = f32::NEG_INFINITY;
     let mut best_prior = f32::NEG_INFINITY;
     for (ei, e) in node.edges.iter().enumerate() {
+        if e.visits == 0 && e.child.is_none() && (e.rank as usize) >= widen_limit {
+            continue;
+        }
         let q = match e.child {
             Some(ci) if opts.use_solver => tree.nodes[ci].solver.wp01().map(|w| 1.0 - w)
                 .unwrap_or_else(|| edge_q_c(tree, e, fpu)),
@@ -1442,9 +1478,7 @@ pub fn search_c(
                 break;
             }
             let ei = select_edge_c(tree, cur, opts);
-            let child_mv = tree.nodes[cur].edges[ei].mv;
-            let child_board = play(&tree.nodes[cur].board, child_mv);
-            let child_hash = child_board.hash();
+            let child_hash = tree.nodes[cur].edges[ei].child_hash;
             let on_path = tree.nodes[root].hash == child_hash
                 || path.iter().any(|&(ni, _)| tree.nodes[ni].hash == child_hash)
                 || tree.nodes[cur].hash == child_hash;
@@ -1514,6 +1548,15 @@ pub fn search_c(
             }
         }
         if cands.iter().any(|c| c.1 > 0) {
+            if opts.root_mode == 1 {
+                // Robust-Q: among edges with >= half the max visits, take
+                // the best backed-up Q (visits/prior as tie-breaks).
+                let maxv = cands.iter().map(|c| c.1).max().unwrap_or(0);
+                return Some(cands.iter().enumerate()
+                    .filter(|(_, c)| c.1 * 2 >= maxv)
+                    .max_by(|a, b| (a.1 .2, a.1 .1, a.1 .3).partial_cmp(&(b.1 .2, b.1 .1, b.1 .3)).unwrap())
+                    .map(|(i, _)| i).unwrap());
+            }
             return Some(cands.iter().enumerate()
                 .max_by(|a, b| (a.1 .1, a.1 .2, a.1 .3).partial_cmp(&(b.1 .1, b.1 .2, b.1 .3)).unwrap())
                 .map(|(i, _)| i).unwrap());

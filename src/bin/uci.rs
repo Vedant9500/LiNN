@@ -1,4 +1,8 @@
-//! Minimal UCI engine over the Track B pawn net + AB search (src/fast_search.rs).
+//! Minimal UCI engine over the Track B pawn net + AB / Mode-C search
+//! (src/fast_search.rs). Default search is Mode C (persistent PUCT,
+//! robust-Q root) — it beat AB head-to-head at equal blitz clock by
+//! ~+120 Elo (SPRT, 76g) and scores 65% vs Blunder 8.5.5 at 10+0.1;
+//! set the `Search` option to `ab` for the previous AB search.
 //!
 //! Usage: `linn-uci` (net path: `--net=<path>` arg, `LINN_NET` env, or the
 //! UCI `Net` string option; default `nets/trackb2-s2.bin` relative to cwd).
@@ -124,7 +128,7 @@ fn main() {
     }
     let mut cache_cap: usize = linn::fast_search::DEFAULT_CACHE_CAP;
     let mut always_esc_opt: Option<bool> = None;
-    let mut search_mode: String = std::env::var("LINN_SEARCH").unwrap_or_else(|_| "ab".to_string());
+    let mut search_mode: String = std::env::var("LINN_SEARCH").unwrap_or_else(|_| "c".to_string());
     let mut ms_per_eval: f64 = 2.6;
     let stats_on = std::env::var_os("LINN_UCI_STATS").is_some();
     let mut net_ref: Option<&'static PawnNet> = None;
@@ -150,7 +154,7 @@ fn main() {
                 let _ = writeln!(out, "option name Net type string default {net_path}");
                 let _ = writeln!(out, "option name Hash type spin default 8 min 1 max 1024");
                 let _ = writeln!(out, "option name AlwaysEscalate type check default true");
-                let _ = writeln!(out, "option name Search type string default ab");
+                let _ = writeln!(out, "option name Search type string default c");
                 let _ = writeln!(out, "uciok");
                 let _ = out.flush();
             }

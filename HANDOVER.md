@@ -74,6 +74,14 @@ Stage transitions MUST use cumulative --positions (S2: 140M, S3: 151.8M)
 or resumed step >= total_steps trains nothing; LR via --muon-lr/--adam-lr
 args (S2 0.006/0.0015, S3 0.0025/0.0006), optimizer mars_muon throughout.
 S1 log: /mnt/games/linn-trackb/train-tb2-s1.log, ckpts runs/trackb2-s1.
+TRACKB2 DONE (2026-12-10): S1 puzzles 77.30% -> S2 80.56% (champion,
+nets/trackb2.pt) -> S3 79.68% (rejected; WAC-AB 195 vs S2 191 not enough).
+Champion gates: WAC s1 153/AB 191, mini 9/10, blind 7/9, DeepMind puzzles
+s1 80.54% / AB 91.24%, AB match MLE 2536 raw=coded (audit 0/53).
+AB2 tight-gate: wash (2542 on trackb1). Soup sweep abandoned (s1 WAC
+154/153/156, no endpoint gain). Next levers: INT8 VNNI kernel, AB2-style
+trigger redesign (drop tight-top2), more data (pool exhausted at strict
+floors), bigger net under 15MB.
 SF binary: /home/vedant/sf-src/src/stockfish (built from sf_19 tag;
 GitHub release CDN stalls from this network, /tmp copies get wiped).
 

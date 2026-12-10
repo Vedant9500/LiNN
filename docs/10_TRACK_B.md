@@ -139,7 +139,13 @@ temporary `val_pol` bump at shards 14–16 where `mean_pvs` dipped 2.25→1.51.)
       - `muon` (`Muon + AdamW`): `val_pol 1.7884`, `val_acc 45.05%`, `val_aux 0.0592`, puzzles **54.76%**, `4,042 pos/s`
       - `mars` (`MARSMuon + AdEMAMix`): `val_pol 2.1049`, `val_acc 37.24%`, `val_aux 0.3136`, puzzles **36.71%** (AdEMAMix slow-EMA destabilized value/aux heads at `adam_lr=3e-3` during decay at step 1600)
       - **`mars_muon` (`MARSMuon + AdamW`, new default):** `val_pol 1.7832`, `val_acc 45.18%`, `val_aux 0.0585`, puzzles **54.91%** (`1600–2799`: `36.6% / 18.6% / 6.9%` vs `35.3% / 17.5% / 6.3%`), `4,114 pos/s`
-- [ ] Rust export (`src/net.rs`) parity + searchless-vs-MCTS compare (docs/09 Stage 3)
+- [x] Rust export + search gates (docs/09 §10): PAWN1/PAWN2 parity verified;
+      Search AB races documented in docs/09 §10.5. **Trackb2 curriculum done
+      (2026-12-10)**: champion = stage-2 checkpoint (`nets/trackb2.pt`):
+      puzzles searchless 80.56% / +AB 91.24%, WAC s1 153 / +AB 191,
+      AB match MLE 2536 raw=coded (audit 0/53 lost). Stage-3 depth≥30
+      cooldown rejected (puzzles 79.68/90.20, WAC-AB 195) — see
+      `nets/trackb2.pt.provenance.txt`.
 - [x] Stockfish 19 limited-strength matches + repetition audit (docs/09 §9.4),
       2026-12-08 (`play_pawn_vs_sf.py`, 400 games, 50 ms/move, avoid-repetition on):
       vs 1600 .915 (86/11/3) · 1900 .840 (77/14/9) · 2200 .685 (54/29/17) ·

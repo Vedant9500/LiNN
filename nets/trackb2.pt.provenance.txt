@@ -1,0 +1,38 @@
+trackb2 — Track B curriculum run #2 champion = stage-2 checkpoint (docs/10_TRACK_B.md)
+Promoted over trackb1 on puzzle + match gates below. Stage 3 (depth>=30 cooldown)
+was evaluated and rejected as champion (see gates); its checkpoint remains in
+training/runs/trackb2-s3/.
+
+Model: identical PawnTransformer to trackb1 (dim192 L8 H6, GAB, ValueResidual,
+4 think, fp32 bilinear/value heads; aux stripped in .bin exports).
+Params: 3,160,911 (6.32 MB bf16 / 12.64 MB PAWN1 fp32 bin, ~3.16 MB int8).
+
+Curriculum (all MARSMuon+AdamW, sharp-alpha 1.0, compile default, batch 1024):
+  S1: depth>=10 pool (200M recs cap; knodes>=1000, decided-drop .5, opening .3),
+      seen 100.0M, muon_lr 0.012. Final: val_acc 53.40% (own depth>=10 val),
+      val_pol 1.4735, puzzles full 77.30%.
+  S2: strict depth>=20 pool (74.38M recs; knodes>=10k, multipv>=3,
+      decided-drop .75, opening-drop .5), seen +40M (cumulative 140M),
+      muon_lr 0.006 adam_lr 0.0015. Final: val_acc 47.93% (strict val),
+      val_pol 1.7623, puzzles full 80.56%.  <- CHAMPION checkpoint (this file)
+  S3: depth>=30 pool (11.78M recs), seen +11.8M (cumulative 151.8M),
+      muon_lr 0.0025 adam_lr 0.0006. Final: puzzles 79.68% (rejected).
+Data: HF Lichess/chess-position-evaluations all 20 files (1,003M rows),
+  prep_pawn_parquet with puzzle/WAC/blind/mini decontamination; prep yields
+  above are the full filtered pools (strict floors yield far less than
+  the 150M+ hoped: multipv>=3 is the binding cut).
+
+Gates for champion (S2, Rust PAWN1 bin, CPU):
+  Searchless: WAC 153/300, DeepMind puzzles 80.54% (Rust cross-check vs
+    torch trainer eval 80.56%).
+  Search AB: WAC 191/300, mini 9/10, blindspots 7/9, DeepMind puzzles
+    91.24% (9124/10000), avg_nn ~14.3/move.
+  Matches (match_fast, 400g @SF2200/2500/2800/3000, 50ms): scores
+    .760/.665/.130/.115, raw MLE 2536; SF16 repetition audit 0/53 lost
+    -> corrected = raw 2536 (trackb1+AB was 2533).
+Rejected alternatives: S3 (puzzles AB 90.20%, WAC-AB 195, mini 8/10,
+  blind 8/9); S2/S3 weight soups (searchless WAC 154/153/156 - no gain
+  over endpoints, sweep abandoned per user decision).
+Bins: nets/trackb2.bin (PAWN1 fp32, from trackb2-s2 export). Plots:
+  /mnt/games/linn-trackb/plots-s1-final, plots-s2. Match dumps:
+  /mnt/data/linn-match-race/matches-rust-trackb2-s2-ab.jsonl.

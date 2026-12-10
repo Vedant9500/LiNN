@@ -1,0 +1,176 @@
+//! DeepMind 10k-puzzle evaluator with fast-search modes (docs/09 §9.2 protocol).
+//!
+//! Exact-sequence scoring: Moves[0] is the opponent's move, the model plays
+//! every odd ply and must match the solution exactly, except any checkmating
+//! move also counts as solved. Modes: `s1` (searchless argmax), `a`, `ab`,
+//! `ab2` (fast_search), `mcts` (search::Searcher, --sims/--qdepth/--qweight).
+//! Puzzles are independent: evaluated in parallel across workers, each with
+//! its own HistoryBoard + NN cache (cache persists across plies of a puzzle).
+//!
+//! Usage: `puzzles_fast <net.bin> <puzzles.csv> --mode=ab [--limit=0] [--workers=8]`
+//!   `[--fast-lambda=0.03] [--sims=50] [--qdepth=3] [--qweight=0.7]`
+
+use cozy_chess::{Board, Color, Move};
+use linn::{fast_search, pawn_net, search, HistoryBoard};
+use rayon::prelude::*;
+use std::sync::Arc;
+
+fn parse_uci(board: &Board, tok: &str) -> Move {
+    cozy_chess::util::parse_uci_move(board, tok)
+        .unwrap_or_else(|_| panic!("bad uci {tok} at {board}"))
+}
+
+struct Puzzle {
+    rating: i32,
+    fen: String,
+    moves: Vec<String>,
+}
+
+fn load_puzzles(path: &str, limit: usize) -> Vec<Puzzle> {
+    let text = std::fs::read_to_string(path).expect("read puzzles csv");
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if i == 0 || line.trim().is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split(',').collect();
+        if parts.len() < 6 {
+            continue;
+        }
+        // Header: PuzzleId,Rating,PGN,Solution,FEN,Moves — extra commas can
+        // only appear in PGN/Solution (before FEN), so index from the end.
+        let n = parts.len();
+        let fen = parts[n - 2].trim().to_string();
+        let moves: Vec<String> = parts[n - 1].split_whitespace().map(str::to_string).collect();
+        let rating: i32 = parts[1].trim().parse().unwrap_or(0);
+        if moves.is_empty() {
+            continue;
+        }
+        out.push(Puzzle { rating, fen, moves });
+        if limit > 0 && out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+fn solve_one(
+    net: &Arc<pawn_net::PawnNet>, pz: &Puzzle, mode: &str,
+    fast_lambda: f32, sims: usize, qdepth: usize, qweight: f32,
+) -> bool {
+    let board0: Board = pz.fen.parse().expect("bad puzzle fen");
+    let mut hist = HistoryBoard::from_board(board0);
+    let mut ctx = fast_search::EvalCtx::new(net, fast_search::DEFAULT_CACHE_CAP);
+    let model = pawn_net::Model::Pawn(net.as_ref().clone());
+    let mut searcher = if mode == "mcts" {
+        Some(search::Searcher::new(
+            search::local_eval(&model),
+            search::SearchOptions {
+                sims, c_puct: 1.5, dirichlet_alpha: 0.0, dirichlet_eps: 0.0,
+                seed: 42, top_k: 16, n_min: 20, entropy_thresh: 1.5,
+                contempt: 0.0, qdepth, qweight, value_head: search::ValueHead::Wdl,
+            },
+        ))
+    } else {
+        None
+    };
+    let opts_a = fast_search::SearchAOptions::default();
+    let mut opts_ab = fast_search::SearchABOptions::default();
+    opts_ab.lambda = fast_lambda;
+    opts_ab.tight_gate = mode == "ab2";
+
+    let mut ply = 0usize;
+    loop {
+        if ply >= pz.moves.len() {
+            return true;
+        }
+        if ply % 2 == 0 {
+            let mv = parse_uci(hist.board(), &pz.moves[ply]);
+            hist.play(mv);
+        } else {
+            let board = hist.board().clone();
+            let legal = hist.legal_moves();
+            if legal.is_empty() {
+                return false;
+            }
+            let pick = match mode {
+                "s1" => {
+                    let (logits, _) = net.eval_legal(&board, &legal);
+                    let best = logits.iter().enumerate()
+                        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0;
+                    legal[best]
+                }
+                "a" => fast_search::search_a(&mut ctx, Some(&hist), &board, &opts_a).0.unwrap(),
+                "ab" | "ab2" => fast_search::search_ab(&mut ctx, Some(&hist), &board, &opts_ab).0.unwrap(),
+                "mcts" => {
+                    let s = searcher.as_mut().unwrap();
+                    let (dist, _) = s.run_with_stats(&board, sims);
+                    dist.iter().max_by_key(|&&(_, n)| n).map(|&(m, _)| m)
+                        .expect("mcts returned no move")
+                }
+                other => panic!("bad --mode {other} (want s1|a|ab|ab2|mcts)"),
+            };
+            let correct = pick == parse_uci(&board, &pz.moves[ply]);
+            hist.play(pick);
+            if !correct {
+                let mate = hist.legal_moves().is_empty() && fast_search::in_check(hist.board());
+                return mate;
+            }
+        }
+        ply += 1;
+    }
+}
+
+fn arg_flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter().position(|a| a == name)
+        .map(|i| args[i + 1].as_str())
+        .or_else(|| args.iter().find_map(|a| a.strip_prefix(&format!("{name}="))))
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 3 {
+        eprintln!("usage: puzzles_fast <net.bin> <puzzles.csv> --mode=s1|a|ab|ab2|mcts [--limit=N] [--workers=8] [--fast-lambda=0.03] [--sims=50]");
+        std::process::exit(2);
+    }
+    let net_path = args[1].clone();
+    let csv_path = args[2].clone();
+    let mode = arg_flag(&args, "--mode").unwrap_or("s1").to_string();
+    let limit: usize = arg_flag(&args, "--limit").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let workers: usize = arg_flag(&args, "--workers").and_then(|s| s.parse().ok()).unwrap_or(8);
+    let fast_lambda: f32 = arg_flag(&args, "--fast-lambda").and_then(|s| s.parse().ok()).unwrap_or(0.03);
+    let sims: usize = arg_flag(&args, "--sims").and_then(|s| s.parse().ok()).unwrap_or(50);
+    let qdepth: usize = arg_flag(&args, "--qdepth").and_then(|s| s.parse().ok()).unwrap_or(3);
+    let qweight: f32 = arg_flag(&args, "--qweight").and_then(|s| s.parse().ok()).unwrap_or(0.7);
+
+    let net = match pawn_net::Model::load(&net_path).expect("load net") {
+        pawn_net::Model::Pawn(pn) => Arc::new(pn),
+        pawn_net::Model::Nano(_) => panic!("puzzles_fast needs a PAWN net"),
+    };
+    let puzzles = load_puzzles(&csv_path, limit);
+    println!("puzzles_fast mode={mode} n={} workers={workers}", puzzles.len());
+    let t0 = std::time::Instant::now();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
+    let solved: Vec<bool> = pool.install(|| {
+        puzzles.par_iter()
+            .map(|pz| solve_one(&net, pz, &mode, fast_lambda, sims, qdepth, qweight))
+            .collect()
+    });
+    let elapsed = t0.elapsed().as_secs_f64();
+    let total: usize = solved.iter().filter(|&&s| s).count();
+    println!("puzzles mode={mode}: solved={total}/{} ({:.2}%) in {elapsed:.0}s",
+        solved.len(), 100.0 * total as f64 / solved.len().max(1) as f64);
+    for lo in (0..3200).step_by(400) {
+        let (mut hit, mut n) = (0usize, 0usize);
+        for (pz, &s) in puzzles.iter().zip(solved.iter()) {
+            if pz.rating >= lo && pz.rating < lo + 400 {
+                n += 1;
+                hit += s as usize;
+            }
+        }
+        if n > 0 {
+            println!("  band {lo}-{}: {hit}/{n} ({:.1}%)", lo + 399, 100.0 * hit as f64 / n as f64);
+        }
+    }
+    let _ = Color::White; // silence unused-import style lints on some toolchains
+}

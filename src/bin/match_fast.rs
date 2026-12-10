@@ -19,9 +19,11 @@ use linn::fast_search::{self, EvalCtx};
 use linn::pawn_net::{self, PawnNet};
 use linn::HistoryBoard;
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 // ---------- minimal UCI client ----------
@@ -219,6 +221,68 @@ fn play_game(
     }
 }
 
+/// Live progress: per-level W/D/L updated on each game completion,
+/// printed every 10 games with elapsed/ETA (tail -f friendly).
+struct Progress {
+    done: AtomicUsize,
+    total: usize,
+    levels: Vec<i32>,
+    t0: Instant,
+    stats: Mutex<HashMap<i32, (usize, usize, usize, usize, usize, f64)>>, // w,d,l,nn,model_moves,ms
+}
+
+fn fmt_dur(secs: f64) -> String {
+    let s = secs.round() as u64;
+    if s < 3600 {
+        format!("{}m{:02}s", s / 60, s % 60)
+    } else {
+        format!("{}h{}m", s / 3600, (s % 3600) / 60)
+    }
+}
+
+impl Progress {
+    fn new(levels: Vec<i32>, total: usize) -> Self {
+        Self { done: AtomicUsize::new(0), total, levels, t0: Instant::now(),
+               stats: Mutex::new(HashMap::new()) }
+    }
+
+    fn on_complete(&self, out: &GameOut) {
+        let model_won = (out.model_white && out.res == "1-0")
+            || (!out.model_white && out.res == "0-1");
+        {
+            let mut st = self.stats.lock().unwrap();
+            let e = st.entry(out.level).or_insert((0, 0, 0, 0, 0, 0.0));
+            if out.res == "1/2-1/2" {
+                e.1 += 1;
+            } else if model_won {
+                e.0 += 1;
+            } else {
+                e.2 += 1;
+            }
+            e.3 += out.nn_evals;
+            e.4 += out.model_moves;
+            e.5 += out.model_ms;
+        }
+        let done = self.done.fetch_add(1, Ordering::Relaxed) + 1;
+        if done % 10 == 0 || done == self.total {
+            let el = self.t0.elapsed().as_secs_f64();
+            let eta = if done > 0 { el / done as f64 * (self.total - done) as f64 } else { 0.0 };
+            let st = self.stats.lock().unwrap();
+            let parts: Vec<String> = self.levels.iter().map(|lvl| {
+                let (w, d, l, nn, mm, ms) = st.get(lvl).copied().unwrap_or((0, 0, 0, 0, 0, 0.0));
+                let n = w + d + l;
+                let score = if n > 0 { (w as f64 + 0.5 * d as f64) / n as f64 } else { 0.0 };
+                format!("SF{lvl}: +{w} ={d} -{l} ({score:.3}, nn {:.1}, {:.0}ms)",
+                    nn as f64 / mm.max(1) as f64, ms / mm.max(1) as f64)
+            }).collect();
+            println!("progress {done}/{} ({:.0}%) elapsed {} eta ~{} | {}",
+                self.total, 100.0 * done as f64 / self.total.max(1) as f64,
+                fmt_dur(el), fmt_dur(eta), parts.join(" | "));
+            let _ = std::io::stdout().flush();
+        }
+    }
+}
+
 fn mle_elo(results: &[(i32, f64, usize)]) -> i32 {
     let mut best = 0i32;
     let mut best_ll = f64::NEG_INFINITY;
@@ -296,12 +360,15 @@ fn main() {
             idx += 1;
         }
     }
-    println!("match_fast mode={mode} games/level={games} levels={levels:?} workers={workers} movetime={movetime_ms}ms");
+    println!("match_fast mode={mode} budget={fast_budget} lambda={fast_lambda} net={net_path} games/level={games} levels={levels:?} workers={workers} movetime={movetime_ms}ms total_games={}", tasks.len());
+    let progress = Arc::new(Progress::new(levels.clone(), tasks.len()));
     let t0 = Instant::now();
     let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
     let results: Vec<GameOut> = pool.install(|| {
         tasks.par_iter().map(|task| {
-            play_game(&net, task, &mode, &sf_path, movetime_ms, fast_budget, fast_lambda, open_plies, temp, seed)
+            let out = play_game(&net, task, &mode, &sf_path, movetime_ms, fast_budget, fast_lambda, open_plies, temp, seed);
+            progress.on_complete(&out);
+            out
         }).collect()
     });
     let elapsed = t0.elapsed().as_secs_f64();

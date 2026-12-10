@@ -475,7 +475,7 @@ impl PawnNet {
         let mut gu = vec![0.0f32; total_t * 2 * self.hid];
         let mut swiglu = vec![0.0f32; total_t * self.hid];
         let mut down_out = vec![0.0f32; total_t * d];
-        let mut scores = vec![0.0f32; t_len];
+        let mut scores = vec![0.0f32; 4 * t_len];
         let mut kpack = vec![0.0f32; t_len.next_multiple_of(16) * hd];
         // INT8 activation scratch (offset u8, row stride = k padded to 4).
         let aq_stride = d.max(self.hid).next_multiple_of(4);
@@ -838,6 +838,11 @@ fn gelu(x: f32) -> f32 {
 }
 
 fn rms_norm_row(x: &[f32], w: &[f32], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if avx512f_available() {
+        unsafe { rms_norm512(x, w, out) };
+        return;
+    }
     let n = x.len();
     let mut ss = 0.0f32;
     for &v in x {
@@ -846,6 +851,36 @@ fn rms_norm_row(x: &[f32], w: &[f32], out: &mut [f32]) {
     let inv = 1.0 / (ss / n as f32 + EPS).sqrt();
     for i in 0..n {
         out[i] = x[i] * inv * w[i];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma")]
+unsafe fn rms_norm512(x: &[f32], w: &[f32], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let mut acc = _mm512_setzero_ps();
+    let mut xc = x.chunks_exact(16);
+    for ch in &mut xc {
+        let v = _mm512_loadu_ps(ch.as_ptr());
+        acc = _mm512_fmadd_ps(v, v, acc);
+    }
+    let mut ss = hsum512(acc);
+    for &v in xc.remainder() {
+        ss += v * v;
+    }
+    let inv = 1.0 / (ss / n as f32 + EPS).sqrt();
+    let inv_v = _mm512_set1_ps(inv);
+    let mut oc = out.chunks_exact_mut(16);
+    let mut wc = w.chunks_exact(16);
+    let mut xc = x.chunks_exact(16);
+    for ((ov, wv), xv) in (&mut oc).zip(&mut wc).zip(&mut xc) {
+        let v = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xv.as_ptr()), inv_v), _mm512_loadu_ps(wv.as_ptr()));
+        _mm512_storeu_ps(ov.as_mut_ptr(), v);
+    }
+    let (xr, wr, orr) = (xc.remainder(), wc.remainder(), oc.into_remainder());
+    for (((&xv, &wv), ov)) in xr.iter().zip(wr.iter()).zip(orr.iter_mut()) {
+        *ov = xv * inv * wv;
     }
 }
 
@@ -1033,20 +1068,120 @@ unsafe fn dot512(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
+/// QK^T for a block of `MT` query rows: lanes over keys (16 per vector),
+/// packed-K loads shared across the block. Writes scores rows
+/// (`scores[r * t_len + tj]`, r < MT) and per-row maxima.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma")]
+unsafe fn qk_block512<const MT: usize>(
+    q: &[f32], kpack: &[f32], bias: &[f32], t_len: usize, hd: usize, tp: usize,
+    scale: f32, ti0: usize, scores: &mut [f32], smax: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let has_bias = !bias.is_empty();
+    let scale_v = _mm512_set1_ps(scale);
+    for r in 0..MT {
+        smax[r] = f32::NEG_INFINITY;
+    }
+    let mut tj0 = 0usize;
+    while tj0 < t_len {
+        let rem = t_len - tj0;
+        let mask: __mmask16 = if rem >= 16 { u16::MAX } else { ((1u32 << rem) - 1) as u16 };
+        let mut acc = [_mm512_setzero_ps(); MT];
+        for c in 0..hd {
+            let kv = _mm512_loadu_ps(kpack.as_ptr().add(c * tp + tj0));
+            for r in 0..MT {
+                let av = _mm512_set1_ps(*q.get_unchecked((ti0 + r) * hd + c));
+                acc[r] = _mm512_fmadd_ps(av, kv, acc[r]);
+            }
+        }
+        for r in 0..MT {
+            let mut a = _mm512_mul_ps(acc[r], scale_v);
+            let ti = ti0 + r;
+            if has_bias && ti < SQ {
+                let brem = SQ.saturating_sub(tj0).min(rem).min(16);
+                let bmask: __mmask16 = ((1u32 << brem) - 1) as u16;
+                let bv = _mm512_maskz_loadu_ps(bmask, bias.as_ptr().add(ti * SQ + tj0));
+                a = _mm512_add_ps(a, bv);
+            }
+            _mm512_mask_storeu_ps(scores.as_mut_ptr().add(r * t_len + tj0), mask, a);
+            for tj in tj0..(tj0 + rem).min(tj0 + 16) {
+                let sv = scores[r * t_len + tj];
+                if sv > smax[r] {
+                    smax[r] = sv;
+                }
+            }
+        }
+        tj0 += 16;
+    }
+}
+
+/// P@V for a block of `MT` query rows: V vectors shared across the block,
+/// MT x 2 independent accumulator chains on the 32-wide path.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma")]
+unsafe fn pv_block512<const MT: usize>(
+    v: &[f32], scores: &[f32], inv: &[f32], t_len: usize, hd: usize, d: usize,
+    ti0: usize, out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let mut c0 = 0usize;
+    while c0 + 32 <= hd {
+        let mut acc = [[_mm512_setzero_ps(); 2]; MT];
+        for tj in 0..t_len {
+            let base = v.as_ptr().add(tj * hd + c0);
+            let v0 = _mm512_loadu_ps(base);
+            let v1 = _mm512_loadu_ps(base.add(16));
+            for r in 0..MT {
+                let p = _mm512_set1_ps(scores[r * t_len + tj] * inv[r]);
+                acc[r][0] = _mm512_fmadd_ps(p, v0, acc[r][0]);
+                acc[r][1] = _mm512_fmadd_ps(p, v1, acc[r][1]);
+            }
+        }
+        for r in 0..MT {
+            _mm512_storeu_ps(out.as_mut_ptr().add((ti0 + r) * d + c0), acc[r][0]);
+            _mm512_storeu_ps(out.as_mut_ptr().add((ti0 + r) * d + c0 + 16), acc[r][1]);
+        }
+        c0 += 32;
+    }
+    while c0 + 16 <= hd {
+        let mut acc = [_mm512_setzero_ps(); MT];
+        for tj in 0..t_len {
+            let vv = _mm512_loadu_ps(v.as_ptr().add(tj * hd + c0));
+            for r in 0..MT {
+                let p = _mm512_set1_ps(scores[r * t_len + tj] * inv[r]);
+                acc[r] = _mm512_fmadd_ps(p, vv, acc[r]);
+            }
+        }
+        for r in 0..MT {
+            _mm512_storeu_ps(out.as_mut_ptr().add((ti0 + r) * d + c0), acc[r]);
+        }
+        c0 += 16;
+    }
+    while c0 < hd {
+        for r in 0..MT {
+            let mut acc = 0.0f32;
+            for tj in 0..t_len {
+                acc += scores[r * t_len + tj] * inv[r] * v[tj * hd + c0];
+            }
+            out[(ti0 + r) * d + c0] = acc;
+        }
+        c0 += 1;
+    }
+}
+
 /// One attention head: Q@K^T (+GAB bias) -> softmax (exp512) -> P@V.
 /// `q`/`k`/`v` are [t_len, hd] for this head; `out` is [t_len, d] with the
 /// head's hd-wide segment at column offset 0. `bias` is [64, 64] or empty.
-/// `kpack` is caller scratch of `align16(t_len) * hd` floats holding K
-/// transposed to [hd, align16(t_len)] (zero-padded keys), so QK^T runs
-/// with lanes over keys and needs no horizontal reductions.
+/// `scores` is scratch for 4 rows of t_len; `kpack` is caller scratch of
+/// `align16(t_len) * hd` floats holding K transposed to
+/// [hd, align16(t_len)] (zero-padded keys), rebuilt once per head.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx2,fma")]
 unsafe fn attn_head_avx512(
     q: &[f32], k: &[f32], v: &[f32], bias: &[f32], t_len: usize, hd: usize, d: usize,
     scale: f32, scores: &mut [f32], out: &mut [f32], kpack: &mut [f32],
 ) {
-    use std::arch::x86_64::*;
-    let has_bias = !bias.is_empty();
     let tp = t_len.next_multiple_of(16);
     // Transpose K into packed layout (once per head).
     for tj in 0..t_len {
@@ -1059,74 +1194,28 @@ unsafe fn attn_head_avx512(
             kpack[c * tp + tj] = 0.0;
         }
     }
-    let scale_v = _mm512_set1_ps(scale);
-    for ti in 0..t_len {
-        let qi = &q[ti * hd..(ti + 1) * hd];
-        let mut smax = f32::NEG_INFINITY;
-        let mut tj0 = 0usize;
-        while tj0 < t_len {
-            let rem = t_len - tj0;
-            let mask: __mmask16 = if rem >= 16 { u16::MAX } else { ((1u32 << rem) - 1) as u16 };
-            let mut acc = _mm512_setzero_ps();
-            let kp = kpack.as_ptr().add(tj0);
-            for c in 0..hd {
-                let av = _mm512_set1_ps(*qi.get_unchecked(c));
-                let kv = _mm512_loadu_ps(kp.add(c * tp));
-                acc = _mm512_fmadd_ps(av, kv, acc);
-            }
-            let mut acc = _mm512_mul_ps(acc, scale_v);
-            if has_bias && ti < SQ {
-                let brem = SQ.saturating_sub(tj0).min(rem);
-                let bmask: __mmask16 = ((1u32 << brem.min(16)) - 1) as u16;
-                let bv = _mm512_maskz_loadu_ps(bmask, bias.as_ptr().add(ti * SQ + tj0));
-                acc = _mm512_add_ps(acc, bv);
-            }
-            _mm512_mask_storeu_ps(scores.as_mut_ptr().add(tj0), mask, acc);
-            for tj in tj0..(tj0 + rem).min(tj0 + 16) {
-                if scores[tj] > smax {
-                    smax = scores[tj];
-                }
-            }
-            tj0 += 16;
+    let mut ti0 = 0usize;
+    while ti0 < t_len {
+        let mt = (t_len - ti0).min(4);
+        let mut smax = [f32::NEG_INFINITY; 4];
+        match mt {
+            4 => qk_block512::<4>(q, kpack, bias, t_len, hd, tp, scale, ti0, scores, &mut smax),
+            3 => qk_block512::<3>(q, kpack, bias, t_len, hd, tp, scale, ti0, scores, &mut smax),
+            2 => qk_block512::<2>(q, kpack, bias, t_len, hd, tp, scale, ti0, scores, &mut smax),
+            _ => qk_block512::<1>(q, kpack, bias, t_len, hd, tp, scale, ti0, scores, &mut smax),
         }
-        let sum = softmax_exp512(&mut scores[..t_len], smax);
-        let inv = 1.0 / sum;
-        // P@V: 32-column blocks, two independent accumulator chains
-        // sharing one probability broadcast per key; then 16-wide, then
-        // scalar remainder columns.
-        let mut c0 = 0usize;
-        while c0 + 32 <= hd {
-            let vp = v.as_ptr().add(c0);
-            let mut acc0 = _mm512_setzero_ps();
-            let mut acc1 = _mm512_setzero_ps();
-            for tj in 0..t_len {
-                let p = _mm512_set1_ps(scores[tj] * inv);
-                let base = vp.add(tj * hd);
-                acc0 = _mm512_fmadd_ps(p, _mm512_loadu_ps(base), acc0);
-                acc1 = _mm512_fmadd_ps(p, _mm512_loadu_ps(base.add(16)), acc1);
-            }
-            _mm512_storeu_ps(out.as_mut_ptr().add(ti * d + c0), acc0);
-            _mm512_storeu_ps(out.as_mut_ptr().add(ti * d + c0 + 16), acc1);
-            c0 += 32;
+        let mut inv = [0.0f32; 4];
+        for r in 0..mt {
+            let sum = softmax_exp512(&mut scores[r * t_len..(r + 1) * t_len], smax[r]);
+            inv[r] = 1.0 / sum;
         }
-        while c0 + 16 <= hd {
-            let mut acc = _mm512_setzero_ps();
-            for tj in 0..t_len {
-                let p = _mm512_set1_ps(scores[tj] * inv);
-                let vv = _mm512_loadu_ps(v.as_ptr().add(tj * hd + c0));
-                acc = _mm512_fmadd_ps(p, vv, acc);
-            }
-            _mm512_storeu_ps(out.as_mut_ptr().add(ti * d + c0), acc);
-            c0 += 16;
+        match mt {
+            4 => pv_block512::<4>(v, scores, &inv, t_len, hd, d, ti0, out),
+            3 => pv_block512::<3>(v, scores, &inv, t_len, hd, d, ti0, out),
+            2 => pv_block512::<2>(v, scores, &inv, t_len, hd, d, ti0, out),
+            _ => pv_block512::<1>(v, scores, &inv, t_len, hd, d, ti0, out),
         }
-        while c0 < hd {
-            let mut acc = 0.0f32;
-            for tj in 0..t_len {
-                acc += scores[tj] * inv * v[tj * hd + c0];
-            }
-            out[ti * d + c0] = acc;
-            c0 += 1;
-        }
+        ti0 += mt;
     }
 }
 
@@ -1733,7 +1822,7 @@ mod tests {
                 }
                 let mut got = vec![0.0f32; t_len * d];
                 let mut kpack = vec![0.0f32; t_len.next_multiple_of(16) * hd];
-                let mut scores = vec![0.0f32; t_len];
+                let mut scores = vec![0.0f32; 4 * t_len];
                 unsafe {
                     attn_head_avx512(&q, &k, &v, if use_bias { &bias } else { &[] },
                                      t_len, hd, d, scale, &mut scores, &mut got, &mut kpack);

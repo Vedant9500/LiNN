@@ -2,9 +2,10 @@
 //!
 //! Usage: `linn-uci` (net path: `--net=<path>` arg, `LINN_NET` env, or the
 //! UCI `Net` string option; default `nets/trackb2-s2.bin` relative to cwd).
-//! Single-threaded search. Time controls convert to a node budget at
-//! ~2.6ms/eval (measured AB effective rate) guarded by a hard deadline in
-//! the search, so `go wtime/btime` plays near the requested clock share.
+//! Single-threaded search. Time controls convert to a node budget at a
+//! rolling measured ms/eval (EMA, init 2.6ms) guarded by a hard deadline
+//! in the search, so `go wtime/btime` plays near the requested clock share
+//! (remaining/22 + 3/4 increment, capped at remaining/3).
 //! Options: `Net` (string), `Hash` (spin, cache slots ~= MB*1024, clamped).
 
 use std::io::{BufRead, Write};
@@ -81,10 +82,10 @@ fn parse_go(tokens: &[&str]) -> GoParams {
     p
 }
 
-/// (node_budget, deadline) from clock params. ~2.6ms per NN eval (AB
-/// effective rate incl. cache hits on this CPU class); the deadline is
-/// the hard guard, the node budget is the soft target.
-fn budget_for(p: &GoParams, stm_white: bool) -> (usize, Option<Instant>) {
+/// (node_budget, deadline) from clock params at the rolling measured
+/// ms/eval rate; the deadline is the hard guard, the node budget the
+/// soft target (searches also exit early on quiet positions).
+fn budget_for(p: &GoParams, stm_white: bool, ms_per_eval: f64) -> (usize, Option<Instant>) {
     if let Some(n) = p.nodes {
         return (n.max(1), None);
     }
@@ -100,16 +101,16 @@ fn budget_for(p: &GoParams, stm_white: bool) -> (usize, Option<Instant>) {
     } else if remaining > 0 {
         let base = match p.movestogo {
             Some(mtg) if mtg > 0 => remaining / mtg,
-            _ => remaining / 28,
+            _ => remaining / 22,
         };
         let want = base + inc * 3 / 4;
-        // Never spend more than half the remaining clock (min 10ms).
-        want.min((remaining / 2).max(10))
+        // Never spend more than a third of the remaining clock (min 10ms).
+        want.min((remaining / 3).max(10))
     } else {
         100
     };
     let budget_ms = budget_ms.max(5);
-    let nodes = ((budget_ms as f64 / 2.6) as usize).clamp(8, 1024);
+    let nodes = ((budget_ms as f64 / ms_per_eval) as usize).clamp(8, 1024);
     let deadline = Instant::now() + Duration::from_millis((budget_ms as f64 * 0.92) as u64).max(Duration::from_millis(5));
     (nodes, Some(deadline))
 }
@@ -123,6 +124,8 @@ fn main() {
     }
     let mut cache_cap: usize = linn::fast_search::DEFAULT_CACHE_CAP;
     let mut always_esc_opt: Option<bool> = None;
+    let mut ms_per_eval: f64 = 2.6;
+    let stats_on = std::env::var_os("LINN_UCI_STATS").is_some();
     let mut net_ref: Option<&'static PawnNet> = None;
     let mut ctx: Option<EvalCtx<'static>> = None;
     let mut hist = HistoryBoard::startpos();
@@ -199,14 +202,27 @@ fn main() {
                     Some(legal[0])
                 } else if ensure_ctx(&mut net_ref, &mut ctx, &net_path, cache_cap) {
                     let c = ctx.as_mut().unwrap();
-                    let (nodes, deadline) = budget_for(&params, board.side_to_move() == Color::White);
+                    let (nodes, deadline) = budget_for(&params, board.side_to_move() == Color::White, ms_per_eval);
                     c.deadline = deadline;
                     let mut opts = SearchABOptions { budget_nn: nodes, ..Default::default() };
                     // Clock play: spend the allocation (always escalate)
                     // unless the user forced the quiet exits off via option.
                     opts.always_escalate = always_esc_opt.unwrap_or(deadline.is_some());
-                    let (mv, _stats) = search_ab(c, Some(&hist), &board, &opts);
+                    let t0 = Instant::now();
+                    let ev0 = c.nn_evals;
+                    let (mv, stats) = search_ab(c, Some(&hist), &board, &opts);
                     c.deadline = None;
+                    if stats_on {
+                        eprintln!("stats nn={} expansions={} hits={} ms={:.0} budget_nodes={} rate={:.2}",
+                            stats.nn_evals, stats.expansions, stats.cache_hits,
+                            t0.elapsed().as_secs_f64() * 1000.0, nodes, ms_per_eval);
+                    }
+                    // Rolling effective ms/eval (misses only) for next move.
+                    let dn = c.nn_evals - ev0;
+                    if dn > 0 {
+                        let inst = t0.elapsed().as_secs_f64() * 1000.0 / dn as f64;
+                        ms_per_eval = (0.7 * ms_per_eval + 0.3 * inst).clamp(0.6, 12.0);
+                    }
                     mv.or(Some(legal[0]))
                 } else {
                     Some(legal[0]) // net failed to load: legal fallback, never hang

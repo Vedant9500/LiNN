@@ -56,7 +56,7 @@ fn load_puzzles(path: &str, limit: usize) -> Vec<Puzzle> {
 
 fn solve_one(
     net: &Arc<pawn_net::PawnNet>, pz: &Puzzle, mode: &str,
-    fast_lambda: f32, sims: usize, qdepth: usize, qweight: f32,
+    fast_lambda: f32, fast_budget: usize, sims: usize, qdepth: usize, qweight: f32,
 ) -> bool {
     let board0: Board = pz.fen.parse().expect("bad puzzle fen");
     let mut hist = HistoryBoard::from_board(board0);
@@ -77,6 +77,7 @@ fn solve_one(
     let opts_a = fast_search::SearchAOptions::default();
     let mut opts_ab = fast_search::SearchABOptions::default();
     opts_ab.lambda = fast_lambda;
+    opts_ab.budget_nn = fast_budget;
     opts_ab.tight_gate = mode == "ab2";
 
     let mut ply = 0usize;
@@ -139,6 +140,7 @@ fn main() {
     let limit: usize = arg_flag(&args, "--limit").and_then(|s| s.parse().ok()).unwrap_or(0);
     let workers: usize = arg_flag(&args, "--workers").and_then(|s| s.parse().ok()).unwrap_or(8);
     let fast_lambda: f32 = arg_flag(&args, "--fast-lambda").and_then(|s| s.parse().ok()).unwrap_or(0.03);
+    let fast_budget: usize = arg_flag(&args, "--fast-budget").and_then(|s| s.parse().ok()).unwrap_or(16);
     let sims: usize = arg_flag(&args, "--sims").and_then(|s| s.parse().ok()).unwrap_or(50);
     let qdepth: usize = arg_flag(&args, "--qdepth").and_then(|s| s.parse().ok()).unwrap_or(3);
     let qweight: f32 = arg_flag(&args, "--qweight").and_then(|s| s.parse().ok()).unwrap_or(0.7);
@@ -153,7 +155,7 @@ fn main() {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
     let solved: Vec<bool> = pool.install(|| {
         puzzles.par_iter()
-            .map(|pz| solve_one(&net, pz, &mode, fast_lambda, sims, qdepth, qweight))
+            .map(|pz| solve_one(&net, pz, &mode, fast_lambda, fast_budget, sims, qdepth, qweight))
             .collect()
     });
     let elapsed = t0.elapsed().as_secs_f64();

@@ -768,6 +768,7 @@ fn search_b_impl(
     backup_b(&mut nodes, confirm_drop);
 
     let max_expansions = budget * 8;
+    let mut empty_batches = 0usize;
     while ctx.nn_evals - s_evals < budget && stats.expansions < max_expansions && !ctx.deadline_exceeded() {
         // Select a small batch of frontier edges (visits increment during
         // selection acts as the batch virtual-loss diversification).
@@ -790,8 +791,17 @@ fn search_b_impl(
             }
         }
         if targets.is_empty() {
-            break;
+            // Selections terminated at already-expanded edges (e.g. mate
+            // lines): visits were still incremented (virtual loss), so a
+            // few more rounds usually surface a live frontier edge. Only
+            // give up after many consecutive empty batches.
+            empty_batches += 1;
+            if empty_batches >= 16 {
+                break;
+            }
+            continue;
         }
+        empty_batches = 0;
         let mut eval_nodes: Vec<usize> = Vec::new();
         for (p, e) in targets {
             let f = create_child_chain_b(&mut nodes, p, e);

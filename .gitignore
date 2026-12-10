@@ -33,3 +33,4 @@ perf.data*
 experiments/lightweight-eval/p3/tools/
 experiments/lightweight-eval/p3/data/
 experiments/lightweight-eval/p4/pilot/*.txt
+config.json

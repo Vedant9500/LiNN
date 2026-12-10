@@ -34,7 +34,7 @@ CONCURRENCY="${CONCURRENCY:-4}"
 SEARCH_MODE="${SEARCH_MODE:-ab}"
 
 "$FASTCHESS" \
-  -engine cmd=./target/release/uci name=LiNN-s2 option.Net=$(pwd)/nets/trackb2-s2.bin option.Search="$SEARCH_MODE" \
+  -engine cmd=./target/release/uci name=LiNN option.Net=$(pwd)/nets/lily_v2.bin option.Search="$SEARCH_MODE" \
   -engine cmd="$OPP_BIN" name="$OPP_NAME" \
   -each proto=uci tc="$TC" \
   -rounds "$ROUNDS" -games 2 -repeat -concurrency "$CONCURRENCY" -recover \

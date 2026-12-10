@@ -1,6 +1,6 @@
 # Regression case: Nf6+ sacrifice blindness (2026-12-10)
 
-Quality regression marker — a position where the trackb2-s2 net +
+Quality regression marker — a position where the lily_v2 net +
 Mode C search systematically talks itself into a losing sacrifice.
 Use it to judge future nets/search changes (does the move flip to
 Rxe1 without breaking puzzles/match results?).
@@ -37,7 +37,7 @@ Game prefix (C400-rootQ White vs Stockfish3000 @650ms, seed777;
   `20.Nf6+ gxf6 21.Bxf6+`, SF's best defense is `21...Bg4!`
   (d7g4, interposes on the queen's g-file vs the discovered check),
   +416cp for Black.
-- **LiNN Mode C (trackb2-s2): `20.Nf6+` (d5f6)** — knight sacrificed
+- **LiNN Mode C (lily_v2): `20.Nf6+` (d5f6)** — knight sacrificed
   for a pawn; loses ~421cp (SF depth 18: +111 -> -310). Reproduces
   in isolation at budgets 400, 1600, and 4000 (fresh UCI process,
   `position fen ...`, `go nodes N`), so it is not reuse/history.

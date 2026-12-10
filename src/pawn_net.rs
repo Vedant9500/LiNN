@@ -1935,7 +1935,7 @@ mod tests {
         if !vnni_available() {
             return;
         }
-        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/nets/trackb2-s2.bin");
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/nets/lily_v2.bin");
         if !std::path::Path::new(p).exists() {
             return;
         }

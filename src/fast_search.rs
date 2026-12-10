@@ -1816,7 +1816,7 @@ mod tests {
         assert_eq!(st3.nn_evals, 0);
     }
 
-    /// Regression marker (KNOWN FAILURE as of 2026-12-10): trackb2-s2 +
+    /// Regression marker (KNOWN FAILURE as of 2026-12-10): lily_v2 +
     /// Mode C picks the losing knight sac d5f6 (20.Nf6+) instead of
     /// Rxe1 — policy prior 0.69 on the sac, leaf values blind to the
     /// ...Bg4 interposition refutation. Stockfish plays d1e1 (+116cp).
@@ -1824,7 +1824,7 @@ mod tests {
     #[test]
     #[ignore = "known blindness: 20.Nf6+ sac chosen over Rxe1 (see regression/nf6-sac-blindness.md)"]
     fn regression_nf6_sac_blindness() {
-        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/nets/trackb2-s2.bin");
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/nets/lily_v2.bin");
         if !std::path::Path::new(p).exists() {
             return;
         }

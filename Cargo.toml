@@ -2,7 +2,7 @@
 name = "linn"
 version = "0.1.0"
 edition = "2021"
-description = "LiNN (Lily's Neural Network) — guarded chess engine: trackb2-s2 PAWN net + Mode C search (UCI binary)."
+description = "LiNN (Lily's Neural Network) — guarded chess engine: lily_v2 PAWN net + Mode C search (UCI binary)."
 license = "MIT"
 
 [dependencies]

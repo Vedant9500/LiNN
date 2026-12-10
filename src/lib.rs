@@ -2,7 +2,7 @@
 //! strategy is learned. `cozy-chess` movegen is ground truth; the net
 //! only ever proposes moves from the legal list.
 //!
-//! Current champion: trackb2-s2 PAWN net (`pawn_net`, AVX-512 INT8
+//! Current champion: lily_v2 PAWN net (`pawn_net`, AVX-512 INT8
 //! kernels) + Mode C persistent PUCT search (`fast_search`, default in
 //! the UCI binary `src/bin/uci.rs`). Bench tools: `infer` (eval timing /
 //! dumps), `puzzles_fast`, `match_fast`. Legacy training/selfplay code

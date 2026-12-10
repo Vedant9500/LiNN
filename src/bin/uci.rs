@@ -5,7 +5,7 @@
 //! set the `Search` option to `ab` for the previous AB search.
 //!
 //! Usage: `linn-uci` (net path: `--net=<path>` arg, `LINN_NET` env, or the
-//! UCI `Net` string option; default `nets/trackb2-s2.bin` relative to cwd).
+//! UCI `Net` string option; default `nets/lily_v2.bin` relative to cwd).
 //! Single-threaded search. Time controls convert to a node budget at a
 //! rolling measured ms/eval (EMA, init 2.6ms) guarded by a hard deadline
 //! in the search, so `go wtime/btime` plays near the requested clock share
@@ -120,7 +120,7 @@ fn budget_for(p: &GoParams, stm_white: bool, ms_per_eval: f64) -> (usize, Option
 }
 
 fn main() {
-    let mut net_path = std::env::var("LINN_NET").unwrap_or_else(|_| "nets/trackb2-s2.bin".to_string());
+    let mut net_path = std::env::var("LINN_NET").unwrap_or_else(|_| "nets/lily_v2.bin".to_string());
     for a in std::env::args().skip(1) {
         if let Some(v) = a.strip_prefix("--net=") {
             net_path = v.to_string();

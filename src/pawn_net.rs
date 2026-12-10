@@ -176,6 +176,9 @@ pub struct PawnNet {
     /// Transposed templates (`[gab_templates, SQ*SQ]`) for the AVX512
     /// lanes-over-n GAB kernel; built at load from `templates_w`.
     templates_t: Option<Vec<f32>>,
+    /// Row stride of `templates_t` (SQ*SQ + 64 padding: a power-of-two
+    /// stride makes all k-rows collide in the same L1 cache sets).
+    templates_t_stride: usize,
     templates_b: Option<Vec<f32>>,
     blocks: Vec<BlockWeights>,
     norm_w: Vec<f32>,
@@ -305,10 +308,11 @@ impl PawnNet {
             if let Some(tw) = map.remove("templates.weight") {
                 let gt = tw.dims[1];
                 let nn = tw.dims[0];
-                let mut tt = vec![0.0f32; tw.data.len()];
+                let tstride = nn + 64;
+                let mut tt = vec![0.0f32; gt * tstride];
                 for ni in 0..nn {
                     for ki in 0..gt {
-                        tt[ki * nn + ni] = tw.data[ni * gt + ki];
+                        tt[ki * tstride + ni] = tw.data[ni * gt + ki];
                     }
                 }
                 let tb = take_tensor(&mut map, "templates.bias")?.data;
@@ -394,12 +398,13 @@ impl PawnNet {
             }
         };
 
+        let templates_t_stride = if templates_t.is_some() { SQ * SQ + 64 } else { 0 };
         let use_int8 = std::env::var_os("LINN_NO_INT8").is_none();
         Ok(Self {
             dim, layers, heads, head_dim, hid, n_think, policy_dim,
             gab_pool, gab_hidden, gab_templates,
             piece: piece.data, square, castle, ep, think,
-            templates_w, templates_t, templates_b, blocks, norm_w,
+            templates_w, templates_t, templates_b, templates_t_stride, blocks, norm_w,
             pq_w: pq_w_t.data, pq_b, pk_w, pk_b, value_head,
             use_int8,
         })
@@ -532,6 +537,9 @@ impl PawnNet {
                 let stride = d / self.gab_pool;
                 let inv_stride = 1.0 / stride as f32;
                 let zp_stride = SQ * self.gab_pool;
+                if avx512f_available() {
+                    unsafe { pool512(&y, &mut z_pool, bs, t_len, d, self.gab_pool, stride) };
+                } else {
                 for bi in 0..bs {
                     let y_b = &y[bi * t_len * d..];
                     let zp_b = &mut z_pool[bi * zp_stride..(bi + 1) * zp_stride];
@@ -545,6 +553,7 @@ impl PawnNet {
                             zp_b[sq * self.gab_pool + gp] = sum * inv_stride;
                         }
                     }
+                }
                 }
                 matmul_nt_ex(&z_pool, &gab.compress_w, Some(&gab.compress_b), &mut z1,
                              bs, self.gab_hidden, zp_stride, parallel);
@@ -569,7 +578,7 @@ impl PawnNet {
                 }
                 if avx512f_available() {
                     // SAFETY: tt is templates_w transposed ([k, n]); see matmul_tn512.
-                    unsafe { matmul_tn512(&z2, tt, Some(tb), &mut bias_64, bh_tot, SQ * SQ, self.gab_templates, parallel) };
+                    unsafe { matmul_tn512(&z2, tt, self.templates_t_stride, Some(tb), &mut bias_64, bh_tot, SQ * SQ, self.gab_templates, parallel) };
                 } else {
                     matmul_nt_ex(&z2, tw, Some(tb), &mut bias_64, bh_tot, SQ * SQ, self.gab_templates, parallel);
                 }
@@ -881,6 +890,35 @@ unsafe fn rms_norm512(x: &[f32], w: &[f32], out: &mut [f32]) {
     let (xr, wr, orr) = (xc.remainder(), wc.remainder(), oc.into_remainder());
     for (((&xv, &wv), ov)) in xr.iter().zip(wr.iter()).zip(orr.iter_mut()) {
         *ov = xv * inv * wv;
+    }
+}
+
+/// GAB average-pool: `z[bi, sq, gp] = mean(y[bi, sq, gp*stride..(gp+1)*stride])`
+/// over the 64 square tokens of each board. AVX512F; caller checks support.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma")]
+unsafe fn pool512(y: &[f32], z: &mut [f32], bs: usize, t_len: usize, d: usize, gp_count: usize, stride: usize) {
+    use std::arch::x86_64::*;
+    let inv = 1.0 / stride as f32;
+    let full = stride / 16;
+    let rem = stride % 16;
+    let rmask: __mmask16 = ((1u32 << rem) - 1) as u16;
+    for bi in 0..bs {
+        for sq in 0..SQ {
+            let row = &y[(bi * t_len + sq) * d..(bi * t_len + sq + 1) * d];
+            let out = &mut z[(bi * SQ + sq) * gp_count..(bi * SQ + sq + 1) * gp_count];
+            for gp in 0..gp_count {
+                let seg = row.as_ptr().add(gp * stride);
+                let mut acc = _mm512_setzero_ps();
+                for c in 0..full {
+                    acc = _mm512_add_ps(acc, _mm512_loadu_ps(seg.add(c * 16)));
+                }
+                if rem > 0 {
+                    acc = _mm512_add_ps(acc, _mm512_maskz_loadu_ps(rmask, seg.add(full * 16)));
+                }
+                out[gp] = hsum512(acc) * inv;
+            }
+        }
     }
 }
 
@@ -1226,20 +1264,20 @@ unsafe fn attn_head_avx512(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx2,fma")]
 unsafe fn matmul_tn512(
-    a: &[f32], bt: &[f32], bias: Option<&[f32]>, c: &mut [f32],
+    a: &[f32], bt: &[f32], bt_stride: usize, bias: Option<&[f32]>, c: &mut [f32],
     m: usize, n: usize, k: usize, parallel: bool,
 ) {
     let run_rows = |m0: usize, m_cnt: usize, c_slice: &mut [f32]| {
         let mut mi = 0usize;
         while mi < m_cnt {
             if mi + 4 <= m_cnt {
-                matmul_tn_tile512::<4>(a, bt, bias, c_slice, m0 + mi, mi, n, k);
+                matmul_tn_tile512::<4>(a, bt, bt_stride, bias, c_slice, m0 + mi, mi, n, k);
                 mi += 4;
             } else if mi + 2 <= m_cnt {
-                matmul_tn_tile512::<2>(a, bt, bias, c_slice, m0 + mi, mi, n, k);
+                matmul_tn_tile512::<2>(a, bt, bt_stride, bias, c_slice, m0 + mi, mi, n, k);
                 mi += 2;
             } else {
-                matmul_tn_tile512::<1>(a, bt, bias, c_slice, m0 + mi, mi, n, k);
+                matmul_tn_tile512::<1>(a, bt, bt_stride, bias, c_slice, m0 + mi, mi, n, k);
                 mi += 1;
             }
         }
@@ -1258,7 +1296,7 @@ unsafe fn matmul_tn512(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx2,fma")]
 unsafe fn matmul_tn_tile512<const MR: usize>(
-    a: &[f32], bt: &[f32], bias: Option<&[f32]>, c: &mut [f32],
+    a: &[f32], bt: &[f32], bt_stride: usize, bias: Option<&[f32]>, c: &mut [f32],
     a_row0: usize, c_row0: usize, n: usize, k: usize,
 ) {
     use std::arch::x86_64::*;
@@ -1269,9 +1307,9 @@ unsafe fn matmul_tn_tile512<const MR: usize>(
         let mut acc = [_mm512_setzero_ps(); MR];
         for kk in 0..k {
             let bv = if rem >= 16 {
-                _mm512_loadu_ps(bt.as_ptr().add(kk * n + ni))
+                _mm512_loadu_ps(bt.as_ptr().add(kk * bt_stride + ni))
             } else {
-                _mm512_maskz_loadu_ps(mask, bt.as_ptr().add(kk * n + ni))
+                _mm512_maskz_loadu_ps(mask, bt.as_ptr().add(kk * bt_stride + ni))
             };
             for r in 0..MR {
                 let av = _mm512_set1_ps(*a.get_unchecked((a_row0 + r) * k + kk));
@@ -1773,7 +1811,7 @@ mod tests {
             matmul_nt_scalar(&a, &b, Some(&bias), &mut c_ref, m, n, k);
             for parallel in [false, true] {
                 let mut c = vec![0.0f32; m * n];
-                unsafe { matmul_tn512(&a, &bt, Some(&bias), &mut c, m, n, k, parallel) };
+                unsafe { matmul_tn512(&a, &bt, n, Some(&bias), &mut c, m, n, k, parallel) };
                 for (x, y) in c.iter().zip(c_ref.iter()) {
                     assert!((x - y).abs() < 1e-3 * (1.0 + y.abs()), "tn512 m={m} n={n} k={k} par={parallel}: {x} vs {y}");
                 }

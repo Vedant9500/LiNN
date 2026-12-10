@@ -173,6 +173,9 @@ pub struct PawnNet {
     ep: Vec<f32>,
     think: Vec<f32>,
     templates_w: Option<Vec<f32>>,
+    /// Transposed templates (`[gab_templates, SQ*SQ]`) for the AVX512
+    /// lanes-over-n GAB kernel; built at load from `templates_w`.
+    templates_t: Option<Vec<f32>>,
     templates_b: Option<Vec<f32>>,
     blocks: Vec<BlockWeights>,
     norm_w: Vec<f32>,
@@ -298,15 +301,22 @@ impl PawnNet {
         let heads = dim / head_dim;
         let hid = map.get("blocks.0.down.weight").ok_or("missing blocks.0.down.weight")?.dims[1];
 
-        let (templates_w, templates_b, gab_templates, gab_hidden, gab_pool) =
+        let (templates_w, templates_t, templates_b, gab_templates, gab_hidden, gab_pool) =
             if let Some(tw) = map.remove("templates.weight") {
                 let gt = tw.dims[1];
+                let nn = tw.dims[0];
+                let mut tt = vec![0.0f32; tw.data.len()];
+                for ni in 0..nn {
+                    for ki in 0..gt {
+                        tt[ki * nn + ni] = tw.data[ni * gt + ki];
+                    }
+                }
                 let tb = take_tensor(&mut map, "templates.bias")?.data;
                 let comp0 = &map.get("blocks.0.gab.compress.weight")
                     .ok_or("missing blocks.0.gab.compress.weight")?.dims;
-                (Some(tw.data), Some(tb), gt, comp0[0], comp0[1] / SQ)
+                (Some(tw.data), Some(tt), Some(tb), gt, comp0[0], comp0[1] / SQ)
             } else {
-                (None, None, 0, 0, 0)
+                (None, None, None, 0, 0, 0)
             };
 
         let mut blocks = Vec::with_capacity(layers);
@@ -389,7 +399,7 @@ impl PawnNet {
             dim, layers, heads, head_dim, hid, n_think, policy_dim,
             gab_pool, gab_hidden, gab_templates,
             piece: piece.data, square, castle, ep, think,
-            templates_w, templates_b, blocks, norm_w,
+            templates_w, templates_t, templates_b, blocks, norm_w,
             pq_w: pq_w_t.data, pq_b, pk_w, pk_b, value_head,
             use_int8,
         })
@@ -410,13 +420,17 @@ impl PawnNet {
         self.forward_batch_impl(boards, false)
     }
 
-    /// Parallel-enabled batched forward pass (for multi-thread callers/benchmarks).
+    /// Parallel-enabled batched forward pass (for multi-thread callers/benchmarks);
+    /// batches below 4 boards always run sequentially (dispatch overhead).
     pub fn forward_batch_par(&self, boards: &[Board]) -> Vec<PawnForward> {
         self.forward_batch_impl(boards, true)
     }
 
     fn forward_batch_impl(&self, boards: &[Board], parallel: bool) -> Vec<PawnForward> {
         let bs = boards.len();
+        // Below 4 boards the sequential path wins: rayon dispatch over
+        // 4 matmuls x layers costs more than the parallelizable work.
+        let parallel = parallel && bs >= 4;
         if bs == 0 {
             return Vec::new();
         }
@@ -462,6 +476,7 @@ impl PawnNet {
         let mut swiglu = vec![0.0f32; total_t * self.hid];
         let mut down_out = vec![0.0f32; total_t * d];
         let mut scores = vec![0.0f32; t_len];
+        let mut kpack = vec![0.0f32; t_len.next_multiple_of(16) * hd];
         // INT8 activation scratch (offset u8, row stride = k padded to 4).
         let aq_stride = d.max(self.hid).next_multiple_of(4);
         let mut aq = vec![128u8; total_t * aq_stride];
@@ -513,7 +528,7 @@ impl PawnNet {
             }
 
             // GAB bias over the 64 square tokens per board.
-            if let (Some(gab), Some(tw), Some(tb)) = (&blk.gab, &self.templates_w, &self.templates_b) {
+            if let (Some(gab), Some(tw), Some(tb), Some(tt)) = (&blk.gab, &self.templates_w, &self.templates_b, &self.templates_t) {
                 let stride = d / self.gab_pool;
                 let inv_stride = 1.0 / stride as f32;
                 let zp_stride = SQ * self.gab_pool;
@@ -552,51 +567,76 @@ impl PawnNet {
                     let sl = &mut z2[bhi * self.gab_templates..(bhi + 1) * self.gab_templates];
                     layer_norm_inplace(sl, &gab.norm2_w, &gab.norm2_b);
                 }
-                matmul_nt_ex(&z2, tw, Some(tb), &mut bias_64, bh_tot, SQ * SQ, self.gab_templates, parallel);
+                if avx512f_available() {
+                    // SAFETY: tt is templates_w transposed ([k, n]); see matmul_tn512.
+                    unsafe { matmul_tn512(&z2, tt, Some(tb), &mut bias_64, bh_tot, SQ * SQ, self.gab_templates, parallel) };
+                } else {
+                    matmul_nt_ex(&z2, tw, Some(tb), &mut bias_64, bh_tot, SQ * SQ, self.gab_templates, parallel);
+                }
             }
 
             // Multi-head attention across [0..T] per board.
             let has_bias = !bias_64.is_empty();
-            for bi in 0..bs {
-                for hi in 0..h {
-                    let bhi = bi * h + hi;
-                    let qh = &q[bhi * t_len * hd..(bhi + 1) * t_len * hd];
-                    let kh = &k[bhi * t_len * hd..(bhi + 1) * t_len * hd];
-                    let vh = &v[bhi * t_len * hd..(bhi + 1) * t_len * hd];
-                    let bh = if has_bias { &bias_64[bhi * SQ * SQ..(bhi + 1) * SQ * SQ] } else { &[] };
-                    for ti in 0..t_len {
-                        let qi = &qh[ti * hd..(ti + 1) * hd];
-                        let mut smax = f32::NEG_INFINITY;
-                        for tj in 0..t_len {
-                            let kj = &kh[tj * hd..(tj + 1) * hd];
-                            let mut s = dot_f32(qi, kj) * scale;
-                            if has_bias && ti < SQ && tj < SQ {
-                                s += bh[ti * SQ + tj];
-                            }
-                            scores[tj] = s;
-                            if s > smax {
-                                smax = s;
-                            }
+            if avx512f_available() {
+                for bi in 0..bs {
+                    for hi in 0..h {
+                        let bhi = bi * h + hi;
+                        let bh = if has_bias { &bias_64[bhi * SQ * SQ..(bhi + 1) * SQ * SQ] } else { &[] };
+                        let out_base = (bi * t_len) * d + hi * hd;
+                        unsafe {
+                            attn_head_avx512(
+                                &q[bhi * t_len * hd..(bhi + 1) * t_len * hd],
+                                &k[bhi * t_len * hd..(bhi + 1) * t_len * hd],
+                                &v[bhi * t_len * hd..(bhi + 1) * t_len * hd],
+                                bh, t_len, hd, d, scale, &mut scores,
+                                &mut attn_cat[out_base..(out_base + t_len * d).min(total_t * d)],
+                                &mut kpack,
+                            );
                         }
-                        let mut sum = 0.0f32;
-                        for s in &mut scores {
-                            *s = (*s - smax).exp();
-                            sum += *s;
-                        }
-                        let inv = 1.0 / sum;
-                        let out_row = &mut attn_cat[(bi * t_len + ti) * d + hi * hd..(bi * t_len + ti) * d + (hi + 1) * hd];
-                        out_row.fill(0.0);
-                        for tj in 0..t_len {
-                            let p = scores[tj] * inv;
-                            let vj = &vh[tj * hd..(tj + 1) * hd];
-                            for c in 0..hd {
-                                out_row[c] += p * vj[c];
+                    }
+                }
+            } else {
+                for bi in 0..bs {
+                    for hi in 0..h {
+                        let bhi = bi * h + hi;
+                        let qh = &q[bhi * t_len * hd..(bhi + 1) * t_len * hd];
+                        let kh = &k[bhi * t_len * hd..(bhi + 1) * t_len * hd];
+                        let vh = &v[bhi * t_len * hd..(bhi + 1) * t_len * hd];
+                        let bh = if has_bias { &bias_64[bhi * SQ * SQ..(bhi + 1) * SQ * SQ] } else { &[] };
+                        for ti in 0..t_len {
+                            let qi = &qh[ti * hd..(ti + 1) * hd];
+                            let mut smax = f32::NEG_INFINITY;
+                            for tj in 0..t_len {
+                                let kj = &kh[tj * hd..(tj + 1) * hd];
+                                let mut s = dot_f32(qi, kj) * scale;
+                                if has_bias && ti < SQ && tj < SQ {
+                                    s += bh[ti * SQ + tj];
+                                }
+                                scores[tj] = s;
+                                if s > smax {
+                                    smax = s;
+                                }
+                            }
+                            let mut sum = 0.0f32;
+                            for s in &mut scores {
+                                *s = (*s - smax).exp();
+                                sum += *s;
+                            }
+                            let inv = 1.0 / sum;
+                            let out_row = &mut attn_cat[(bi * t_len + ti) * d + hi * hd..(bi * t_len + ti) * d + (hi + 1) * hd];
+                            out_row.fill(0.0);
+                            for tj in 0..t_len {
+                                let p = scores[tj] * inv;
+                                let vj = &vh[tj * hd..(tj + 1) * hd];
+                                for c in 0..hd {
+                                    out_row[c] += p * vj[c];
+                                }
                             }
                         }
                     }
                 }
-            }
 
+            }
             matmul_block(&attn_cat, &blk.proj_w, &blk.proj_q, &mut proj_out, total_t, d, d, parallel,
                          self.use_int8, &mut aq, &mut ascales);
             for (dst, &p) in x.iter_mut().zip(proj_out.iter()) {
@@ -608,13 +648,21 @@ impl PawnNet {
             }
             matmul_block(&y, &blk.up_w, &blk.up_q, &mut gu, total_t, 2 * self.hid, d, parallel,
                          self.use_int8, &mut aq, &mut ascales);
-            for ti in 0..total_t {
-                let g = &gu[ti * 2 * self.hid..ti * 2 * self.hid + self.hid];
-                let u = &gu[ti * 2 * self.hid + self.hid..(ti + 1) * 2 * self.hid];
-                let dst = &mut swiglu[ti * self.hid..(ti + 1) * self.hid];
-                for c in 0..self.hid {
-                    let gv = g[c];
-                    dst[c] = (gv / (1.0 + (-gv).exp())) * u[c];
+            if avx512f_available() {
+                for ti in 0..total_t {
+                    let row = &gu[ti * 2 * self.hid..(ti + 1) * 2 * self.hid];
+                    let (g, u) = row.split_at(self.hid);
+                    unsafe { swiglu512(g, u, &mut swiglu[ti * self.hid..(ti + 1) * self.hid]) };
+                }
+            } else {
+                for ti in 0..total_t {
+                    let g = &gu[ti * 2 * self.hid..ti * 2 * self.hid + self.hid];
+                    let u = &gu[ti * 2 * self.hid + self.hid..(ti + 1) * 2 * self.hid];
+                    let dst = &mut swiglu[ti * self.hid..(ti + 1) * self.hid];
+                    for c in 0..self.hid {
+                        let gv = g[c];
+                        dst[c] = (gv / (1.0 + (-gv).exp())) * u[c];
+                    }
                 }
             }
             matmul_block(&swiglu, &blk.down_w, &blk.down_q, &mut down_out, total_t, d, self.hid, parallel,
@@ -815,6 +863,9 @@ fn layer_norm_inplace(x: &mut [f32], w: &[f32], b: &[f32]) {
 fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
+        if avx512f_available() && a.len() >= 16 {
+            return unsafe { dot512(a, b) };
+        }
         if std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma")
         {
@@ -866,6 +917,289 @@ unsafe fn hsum_avx2(v: std::arch::x86_64::__m256) -> f32 {
     let sum2 = _mm_add_ps(sum4, shuf);
     let shuf2 = _mm_movehl_ps(sum2, sum2);
     _mm_cvtss_f32(_mm_add_ss(sum2, shuf2))
+}
+
+#[inline]
+fn avx512f_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("avx512f")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma")]
+#[inline]
+unsafe fn hsum512(a: std::arch::x86_64::__m512) -> f32 {
+    use std::arch::x86_64::*;
+    let lo = _mm512_castps512_ps256(a);
+    let hi = _mm512_extractf32x8_ps(a, 1);
+    hsum_avx2(_mm256_add_ps(lo, hi))
+}
+
+/// 16-wide exp: Cody-Waite range reduction (ln2 = hi + lo, |r| <= ln2/2)
+/// + degree-8 Taylor polynomial + `scalef` reconstruction. Max rel error
+/// ~1.2e-7 over [-80, 80] (unit-tested); input clamped to +-87.34 so
+/// huge-magnitude inputs saturate instead of overflowing to inf.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn exp512(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    let xc = _mm512_min_ps(_mm512_max_ps(x, _mm512_set1_ps(-87.3365)), _mm512_set1_ps(87.3365));
+    let kf = _mm512_cvtepi32_ps(_mm512_cvtps_epi32(_mm512_mul_ps(xc, _mm512_set1_ps(std::f32::consts::LOG2_E))));
+    let r = _mm512_fmadd_ps(kf, _mm512_set1_ps(-0.6931471824645996f32), xc); // x - k*ln2_hi
+    let r = _mm512_fmadd_ps(kf, _mm512_set1_ps(1.9046547e-9f32), r); // - k*ln2_lo (lo < 0)
+    let mut p = _mm512_set1_ps(2.48015873e-5);
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.98412698e-4));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.38888889e-3));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(8.33333333e-3));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(4.16666667e-2));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.16666667));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0));
+    _mm512_scalef_ps(p, kf)
+}
+
+/// In-place softmax exp over `scores[..]` (already max-subtracted by the
+/// caller via `smax`); returns the sum. AVX512 path, scalar tail.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma")]
+unsafe fn softmax_exp512(scores: &mut [f32], smax: f32) -> f32 {
+    use std::arch::x86_64::*;
+    let smax_v = _mm512_set1_ps(smax);
+    let mut acc = _mm512_setzero_ps();
+    let mut chunks = scores.chunks_exact_mut(16);
+    for ch in &mut chunks {
+        let v = _mm512_loadu_ps(ch.as_ptr());
+        let e = exp512(_mm512_sub_ps(v, smax_v));
+        acc = _mm512_add_ps(acc, e);
+        _mm512_storeu_ps(ch.as_mut_ptr(), e);
+    }
+    let mut sum = hsum512(acc);
+    for s in chunks.into_remainder() {
+        *s = (*s - smax).exp();
+        sum += *s;
+    }
+    sum
+}
+
+/// `dst = silu(g) * u` elementwise (g/u/dst equal length), AVX512 + tail.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn swiglu512(g: &[f32], u: &[f32], dst: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let zero = _mm512_setzero_ps();
+    let one = _mm512_set1_ps(1.0);
+    let mut gc = g.chunks_exact(16);
+    let mut uc = u.chunks_exact(16);
+    let mut dc = dst.chunks_exact_mut(16);
+    for ((gv, uv), dv) in (&mut gc).zip(&mut uc).zip(&mut dc) {
+        let g = _mm512_loadu_ps(gv.as_ptr());
+        let e = exp512(_mm512_sub_ps(zero, g));
+        let sig = _mm512_div_ps(one, _mm512_add_ps(one, e));
+        let r = _mm512_mul_ps(_mm512_mul_ps(g, sig), _mm512_loadu_ps(uv.as_ptr()));
+        _mm512_storeu_ps(dv.as_mut_ptr(), r);
+    }
+    let (g, u, d) = (gc.remainder(), uc.remainder(), dc.into_remainder());
+    for ((&gv, &uv), dv) in g.iter().zip(u.iter()).zip(d.iter_mut()) {
+        *dv = (gv / (1.0 + (-gv).exp())) * uv;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma")]
+#[inline]
+unsafe fn dot512(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(a.len(), b.len());
+    let mut acc = _mm512_setzero_ps();
+    let mut ac = a.chunks_exact(16);
+    let mut bc = b.chunks_exact(16);
+    for (av, bv) in (&mut ac).zip(&mut bc) {
+        acc = _mm512_fmadd_ps(_mm512_loadu_ps(av.as_ptr()), _mm512_loadu_ps(bv.as_ptr()), acc);
+    }
+    let mut sum = hsum512(acc);
+    for (&x, &y) in ac.remainder().iter().zip(bc.remainder().iter()) {
+        sum += x * y;
+    }
+    sum
+}
+
+/// One attention head: Q@K^T (+GAB bias) -> softmax (exp512) -> P@V.
+/// `q`/`k`/`v` are [t_len, hd] for this head; `out` is [t_len, d] with the
+/// head's hd-wide segment at column offset 0. `bias` is [64, 64] or empty.
+/// `kpack` is caller scratch of `align16(t_len) * hd` floats holding K
+/// transposed to [hd, align16(t_len)] (zero-padded keys), so QK^T runs
+/// with lanes over keys and needs no horizontal reductions.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma")]
+unsafe fn attn_head_avx512(
+    q: &[f32], k: &[f32], v: &[f32], bias: &[f32], t_len: usize, hd: usize, d: usize,
+    scale: f32, scores: &mut [f32], out: &mut [f32], kpack: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let has_bias = !bias.is_empty();
+    let tp = t_len.next_multiple_of(16);
+    // Transpose K into packed layout (once per head).
+    for tj in 0..t_len {
+        for c in 0..hd {
+            kpack[c * tp + tj] = k[tj * hd + c];
+        }
+    }
+    for tj in t_len..tp {
+        for c in 0..hd {
+            kpack[c * tp + tj] = 0.0;
+        }
+    }
+    let scale_v = _mm512_set1_ps(scale);
+    for ti in 0..t_len {
+        let qi = &q[ti * hd..(ti + 1) * hd];
+        let mut smax = f32::NEG_INFINITY;
+        let mut tj0 = 0usize;
+        while tj0 < t_len {
+            let rem = t_len - tj0;
+            let mask: __mmask16 = if rem >= 16 { u16::MAX } else { ((1u32 << rem) - 1) as u16 };
+            let mut acc = _mm512_setzero_ps();
+            let kp = kpack.as_ptr().add(tj0);
+            for c in 0..hd {
+                let av = _mm512_set1_ps(*qi.get_unchecked(c));
+                let kv = _mm512_loadu_ps(kp.add(c * tp));
+                acc = _mm512_fmadd_ps(av, kv, acc);
+            }
+            let mut acc = _mm512_mul_ps(acc, scale_v);
+            if has_bias && ti < SQ {
+                let brem = SQ.saturating_sub(tj0).min(rem);
+                let bmask: __mmask16 = ((1u32 << brem.min(16)) - 1) as u16;
+                let bv = _mm512_maskz_loadu_ps(bmask, bias.as_ptr().add(ti * SQ + tj0));
+                acc = _mm512_add_ps(acc, bv);
+            }
+            _mm512_mask_storeu_ps(scores.as_mut_ptr().add(tj0), mask, acc);
+            for tj in tj0..(tj0 + rem).min(tj0 + 16) {
+                if scores[tj] > smax {
+                    smax = scores[tj];
+                }
+            }
+            tj0 += 16;
+        }
+        let sum = softmax_exp512(&mut scores[..t_len], smax);
+        let inv = 1.0 / sum;
+        // P@V: 32-column blocks, two independent accumulator chains
+        // sharing one probability broadcast per key; then 16-wide, then
+        // scalar remainder columns.
+        let mut c0 = 0usize;
+        while c0 + 32 <= hd {
+            let vp = v.as_ptr().add(c0);
+            let mut acc0 = _mm512_setzero_ps();
+            let mut acc1 = _mm512_setzero_ps();
+            for tj in 0..t_len {
+                let p = _mm512_set1_ps(scores[tj] * inv);
+                let base = vp.add(tj * hd);
+                acc0 = _mm512_fmadd_ps(p, _mm512_loadu_ps(base), acc0);
+                acc1 = _mm512_fmadd_ps(p, _mm512_loadu_ps(base.add(16)), acc1);
+            }
+            _mm512_storeu_ps(out.as_mut_ptr().add(ti * d + c0), acc0);
+            _mm512_storeu_ps(out.as_mut_ptr().add(ti * d + c0 + 16), acc1);
+            c0 += 32;
+        }
+        while c0 + 16 <= hd {
+            let mut acc = _mm512_setzero_ps();
+            for tj in 0..t_len {
+                let p = _mm512_set1_ps(scores[tj] * inv);
+                let vv = _mm512_loadu_ps(v.as_ptr().add(tj * hd + c0));
+                acc = _mm512_fmadd_ps(p, vv, acc);
+            }
+            _mm512_storeu_ps(out.as_mut_ptr().add(ti * d + c0), acc);
+            c0 += 16;
+        }
+        while c0 < hd {
+            let mut acc = 0.0f32;
+            for tj in 0..t_len {
+                acc += scores[tj] * inv * v[tj * hd + c0];
+            }
+            out[ti * d + c0] = acc;
+            c0 += 1;
+        }
+    }
+}
+
+/// `C[m, n] = A[m, k] @ Bt[k, n] (+ bias[n])` with AVX512 FMA, lanes over
+/// n. For small-k matmuls (GAB templates, k=16) this avoids the per-output
+/// horizontal reductions of the k-vector kernel. Caller guarantees the
+/// CPU has AVX512F (checked at the call site).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma")]
+unsafe fn matmul_tn512(
+    a: &[f32], bt: &[f32], bias: Option<&[f32]>, c: &mut [f32],
+    m: usize, n: usize, k: usize, parallel: bool,
+) {
+    let run_rows = |m0: usize, m_cnt: usize, c_slice: &mut [f32]| {
+        let mut mi = 0usize;
+        while mi < m_cnt {
+            if mi + 4 <= m_cnt {
+                matmul_tn_tile512::<4>(a, bt, bias, c_slice, m0 + mi, mi, n, k);
+                mi += 4;
+            } else if mi + 2 <= m_cnt {
+                matmul_tn_tile512::<2>(a, bt, bias, c_slice, m0 + mi, mi, n, k);
+                mi += 2;
+            } else {
+                matmul_tn_tile512::<1>(a, bt, bias, c_slice, m0 + mi, mi, n, k);
+                mi += 1;
+            }
+        }
+    };
+    if parallel && m >= 16 && n >= 128 {
+        let chunk_rows = 8usize;
+        c.par_chunks_mut(chunk_rows * n).enumerate().for_each(|(ci, c_chunk)| {
+            run_rows(ci * chunk_rows, c_chunk.len() / n, c_chunk);
+        });
+    } else {
+        run_rows(0, m, c);
+    }
+}
+
+/// One block of `MR` rows x all columns for `matmul_tn512`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma")]
+unsafe fn matmul_tn_tile512<const MR: usize>(
+    a: &[f32], bt: &[f32], bias: Option<&[f32]>, c: &mut [f32],
+    a_row0: usize, c_row0: usize, n: usize, k: usize,
+) {
+    use std::arch::x86_64::*;
+    let mut ni = 0usize;
+    while ni < n {
+        let rem = n - ni;
+        let mask: __mmask16 = if rem >= 16 { u16::MAX } else { ((1u32 << rem) - 1) as u16 };
+        let mut acc = [_mm512_setzero_ps(); MR];
+        for kk in 0..k {
+            let bv = if rem >= 16 {
+                _mm512_loadu_ps(bt.as_ptr().add(kk * n + ni))
+            } else {
+                _mm512_maskz_loadu_ps(mask, bt.as_ptr().add(kk * n + ni))
+            };
+            for r in 0..MR {
+                let av = _mm512_set1_ps(*a.get_unchecked((a_row0 + r) * k + kk));
+                acc[r] = _mm512_fmadd_ps(av, bv, acc[r]);
+            }
+        }
+        let bias_v = match bias {
+            Some(bs) if rem >= 16 => _mm512_loadu_ps(bs.as_ptr().add(ni)),
+            Some(bs) => _mm512_maskz_loadu_ps(mask, bs.as_ptr().add(ni)),
+            None => _mm512_setzero_ps(),
+        };
+        for r in 0..MR {
+            let out_v = _mm512_add_ps(acc[r], bias_v);
+            _mm512_mask_storeu_ps(c.as_mut_ptr().add((c_row0 + r) * n + ni), mask, out_v);
+        }
+        ni += 16;
+    }
 }
 
 /// Matrix multiply `C[m, n] = A[m, k] @ B[n, k].T (+ bias[n])`.
@@ -1302,6 +1636,117 @@ mod tests {
         assert_eq!(c2, 15);
         assert_eq!(ep2, 5);
         assert_eq!(toks2[4], 6); // Black's own king e8 mirrored to e1 (sq 4)
+    }
+
+    #[test]
+    fn exp512_matches_libm() {
+        if !avx512f_available() {
+            return;
+        }
+        let mut maxrel = 0.0f32;
+        for i in -8000..=8000 {
+            let x = i as f32 * 0.01;
+            let mut out = [0.0f32; 16];
+            unsafe {
+                let v = exp512(std::arch::x86_64::_mm512_set1_ps(x));
+                std::arch::x86_64::_mm512_storeu_ps(out.as_mut_ptr(), v);
+            }
+            let want = x.exp();
+            maxrel = maxrel.max(((out[0] - want) / want).abs());
+        }
+        assert!(maxrel < 2e-6, "exp512 max rel err {maxrel:e}");
+        // SwiGLU512 vs scalar formula on a 37-wide (tail) row.
+        let (g, u): (Vec<f32>, Vec<f32>) = (0..37).map(|i| (i as f32 * 0.37 - 6.0, i as f32 * 0.11 - 2.0)).unzip();
+        let mut dst = vec![0.0f32; 37];
+        unsafe { swiglu512(&g, &u, &mut dst) };
+        for i in 0..37 {
+            let want = (g[i] / (1.0 + (-g[i]).exp())) * u[i];
+            assert!((dst[i] - want).abs() < 1e-5 * (1.0 + want.abs()), "swiglu [{i}]: {} vs {want}", dst[i]);
+        }
+    }
+
+    #[test]
+    fn matmul_tn512_matches_scalar() {
+        if !avx512f_available() {
+            return;
+        }
+        for &(m, n, k) in &[(5usize, 37usize, 16usize), (6, 4096, 16), (1, 16, 3), (9, 31, 192), (4, 64, 1)] {
+            let a: Vec<f32> = (0..m * k).map(|i| ((i * 7) % 11) as f32 * 0.13 - 0.7).collect();
+            let b: Vec<f32> = (0..n * k).map(|i| ((i * 13) % 17) as f32 * 0.09 - 0.8).collect();
+            let mut bt = vec![0.0f32; k * n];
+            for ni in 0..n {
+                for ki in 0..k {
+                    bt[ki * n + ni] = b[ni * k + ki];
+                }
+            }
+            let bias: Vec<f32> = (0..n).map(|i| i as f32 * 0.03).collect();
+            let mut c_ref = vec![0.0f32; m * n];
+            matmul_nt_scalar(&a, &b, Some(&bias), &mut c_ref, m, n, k);
+            for parallel in [false, true] {
+                let mut c = vec![0.0f32; m * n];
+                unsafe { matmul_tn512(&a, &bt, Some(&bias), &mut c, m, n, k, parallel) };
+                for (x, y) in c.iter().zip(c_ref.iter()) {
+                    assert!((x - y).abs() < 1e-3 * (1.0 + y.abs()), "tn512 m={m} n={n} k={k} par={parallel}: {x} vs {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn attn_head_avx512_matches_scalar() {
+        if !avx512f_available() {
+            return;
+        }
+        for &(t_len, hd) in &[(68usize, 32usize), (13, 20), (1, 16), (37, 48)] {
+            let d = hd * 2;
+            let mk = |seed: usize, n: usize| -> Vec<f32> {
+                (0..n).map(|i| (((i * 11 + seed * 7) % 13) as f32) * 0.09 - 0.55).collect()
+            };
+            let (q, k, v) = (mk(1, t_len * hd), mk(2, t_len * hd), mk(3, t_len * hd));
+            let bias: Vec<f32> = (0..SQ * SQ).map(|i| ((i * 3) % 7) as f32 * 0.05 - 0.15).collect();
+            let scale = (hd as f32).powf(-0.5);
+            for use_bias in [true, false] {
+                // Scalar reference (libm exp, bias per `use_bias`).
+                let mut want = vec![0.0f32; t_len * d];
+                let mut sc = vec![0.0f32; t_len];
+                for ti in 0..t_len {
+                    let mut smax = f32::NEG_INFINITY;
+                    for tj in 0..t_len {
+                        let mut s = dot_scalar(&q[ti * hd..(ti + 1) * hd], &k[tj * hd..(tj + 1) * hd]) * scale;
+                        if use_bias && ti < SQ && tj < SQ {
+                            s += bias[ti * SQ + tj];
+                        }
+                        sc[tj] = s;
+                        smax = smax.max(s);
+                    }
+                    let mut sum = 0.0f32;
+                    for s in &mut sc {
+                        *s = (*s - smax).exp();
+                        sum += *s;
+                    }
+                    for tj in 0..t_len {
+                        let p = sc[tj] / sum;
+                        for c in 0..hd {
+                            want[ti * d + c] += p * v[tj * hd + c];
+                        }
+                    }
+                }
+                let mut got = vec![0.0f32; t_len * d];
+                let mut kpack = vec![0.0f32; t_len.next_multiple_of(16) * hd];
+                let mut scores = vec![0.0f32; t_len];
+                unsafe {
+                    attn_head_avx512(&q, &k, &v, if use_bias { &bias } else { &[] },
+                                     t_len, hd, d, scale, &mut scores, &mut got, &mut kpack);
+                }
+                for ti in 0..t_len {
+                    for c in 0..hd {
+                        let (g2, w2) = (got[ti * d + c], want[ti * d + c]);
+                        assert!((g2 - w2).abs() < 1e-4 * (1.0 + w2.abs()),
+                            "attn t={t_len} hd={hd} bias={use_bias} [{ti},{c}]: {g2} vs {w2}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

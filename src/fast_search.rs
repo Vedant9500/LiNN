@@ -211,11 +211,14 @@ pub struct EvalCtx<'a> {
     /// Optional wall-clock deadline (UCI time management): searches check
     /// it between batches and return their current best move when passed.
     pub deadline: Option<std::time::Instant>,
+    /// Persistent Mode-C tree (subtree reuse across moves of a game).
+    /// Taken out for the duration of each `search_c` call (see there).
+    pub c_tree: Option<CTree>,
 }
 
 impl<'a> EvalCtx<'a> {
     pub fn new(net: &'a PawnNet, cache_cap: usize) -> Self {
-        Self { net, cache: NnCache::new(cache_cap), nn_evals: 0, cache_hits: 0, deadline: None }
+        Self { net, cache: NnCache::new(cache_cap), nn_evals: 0, cache_hits: 0, deadline: None, c_tree: None }
     }
 
     pub fn deadline_exceeded(&self) -> bool {
@@ -1055,6 +1058,498 @@ pub fn search_ab(
     (mv, stats)
 }
 
+// ---------- Search C: persistent B=1 PUCT + FPU + exact solver ----------
+//
+// Clean single-simulation PUCT (no Pass-1/2 beams, no damped backup, no
+// root-prior anchor) designed for budgets of 150-400+ NN evals/move:
+// - Selection: Q(parent stm) + c_puct * prior * sqrt(N_parent)/(1+N_child);
+//   unvisited children use FPU = Q_parent - fpu_reduction*sqrt(sum of
+//   visited priors) instead of an optimistic infinity.
+// - Exact solver: terminal / mate-in-1 / history-repetition leaves are
+//   proved; win/loss/draw propagate (exists Loss-child => Win; all edges
+//   expanded to Win-children => Loss; all Win/Draw => Draw). A proved
+//   root stops the search immediately.
+// - Mate-in-1 check on every frontier node BEFORE the NN eval (~usec):
+//   a node whose stm has mate-in-1 is a proved win at zero NN cost.
+// - Transposition table (hash -> node): an edge whose child board was
+//   already reached via another move order links to the existing node
+//   (DAG); repeating a board already on the current selection path is
+//   backed up as a draw for that simulation only (no persistent proof,
+//   since the cycle is path-dependent).
+// - Subtree reuse: the arena lives in `EvalCtx.c_tree` across moves;
+//   re-rooting is a hash-table lookup. Edge W/Q are stored in
+//   parent-stm perspective and solver states are stm-relative, so both
+//   survive re-rooting (2 plies/move preserves parity) unchanged.
+// Values are win probabilities in [0,1] from the stm at the named node.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SolverC {
+    #[default]
+    Unknown,
+    Win,  // stm at this node forces a win
+    Loss, // stm at this node is lost under best play
+    Draw, // stm can force at least a draw, opponent can force at least a draw
+}
+
+impl SolverC {
+    fn wp01(self) -> Option<f32> {
+        match self {
+            SolverC::Win => Some(1.0),
+            SolverC::Loss => Some(0.0),
+            SolverC::Draw => Some(0.5),
+            SolverC::Unknown => None,
+        }
+    }
+}
+
+struct EdgeC {
+    mv: Move,
+    prior: f32,
+    visits: u32,
+    w: f64, // summed backed-up values, parent-stm win prob
+    child: Option<usize>,
+}
+
+struct NodeC {
+    board: Board,
+    hash: u64,
+    legal: Vec<Move>,
+    expanded: bool,
+    eval_wp: Option<f32>,
+    terminal_wp01: Option<f32>,
+    mate1: bool,
+    solver: SolverC,
+    visits: u32,
+    value_sum: f64, // stm-at-this-node win prob, summed over sims through here
+    edges: Vec<EdgeC>,
+}
+
+impl NodeC {
+    fn new(board: Board) -> Self {
+        let hash = board.hash();
+        let legal = legal_moves(&board);
+        let terminal_wp01 = terminal_wp_stm(&board, &legal).map(|w| if w < 0.0 { 0.0 } else { w });
+        let solver = match terminal_wp01 {
+            Some(w) if w == 0.0 && legal.is_empty() && in_check(&board) => SolverC::Loss,
+            Some(_) => SolverC::Draw,
+            None => SolverC::Unknown,
+        };
+        Self { board, hash, legal, expanded: false, eval_wp: None, terminal_wp01,
+               mate1: false, solver, visits: 0, value_sum: 0.0, edges: Vec::new() }
+    }
+    /// Current stm win-prob estimate: backed-up mean if visited, else the
+    /// raw NN value (or exact terminal/solver value).
+    fn est_wp01(&self) -> f32 {
+        if let Some(w) = self.solver.wp01() {
+            return w;
+        }
+        if let Some(w) = self.terminal_wp01 {
+            return w;
+        }
+        if self.visits > 0 {
+            return (self.value_sum / self.visits as f64) as f32;
+        }
+        self.eval_wp.unwrap_or(0.5)
+    }
+}
+
+pub struct CTree {
+    nodes: Vec<NodeC>,
+    table: std::collections::HashMap<u64, usize>,
+    root: usize,
+}
+
+impl CTree {
+    /// (arena nodes, visits at the current root) for UCI telemetry.
+    pub fn telemetry(&self) -> (usize, u32) {
+        (self.nodes.len(), self.nodes[self.root].visits)
+    }
+    fn new(root_board: Board) -> Self {
+        let node = NodeC::new(root_board);
+        let hash = node.hash;
+        Self { nodes: vec![node], table: std::collections::HashMap::from([(hash, 0)]), root: 0 }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchCOptions {
+    pub budget_nn: usize,      // NN evals (misses) allowed this move
+    pub c_puct: f32,           // exploration constant (1.2-1.8 sensible)
+    pub fpu_reduction: f32,    // FPU = Q_parent - red*sqrt(visited prior sum)
+    pub mate_node_cap: u64,    // root mate oracle + per-node mate-in-1 cap
+    pub rep_wp: f32,
+    pub use_solver: bool,      // proof propagation + solver-aware selection/root
+    pub use_mate1: bool,       // exact mate-in-1 check before NN (leaf value)
+    pub use_reuse: bool,       // re-root the persistent tree across moves
+}
+
+impl Default for SearchCOptions {
+    fn default() -> Self {
+        Self { budget_nn: 200, c_puct: 1.5, fpu_reduction: 0.3,
+               mate_node_cap: DEFAULT_MATE_NODE_CAP, rep_wp: WINNING_REP_WP,
+               use_solver: true, use_mate1: true, use_reuse: true }
+    }
+}
+
+enum ExpandC {
+    Value(f32), // exact or NN leaf value, stm at the node
+    Forced,     // single-legal node expanded without NN; keep selecting
+}
+
+/// Expand a frontier node: terminal/history-repetition/mate-in-1 exact
+/// leaves first (zero NN), then the NN eval (single, B=1). Forced
+/// single-move nodes get their sole edge at prior 1 with no eval.
+#[allow(clippy::too_many_arguments)]
+fn expand_node_c(
+    ctx: &mut EvalCtx, tree: &mut CTree, idx: usize,
+    history: Option<&HistoryBoard>, opts: &SearchCOptions, stats: &mut FastStats,
+) -> ExpandC {
+    if tree.nodes[idx].terminal_wp01.is_some() {
+        stats.expansions += 1;
+        return ExpandC::Value(tree.nodes[idx].est_wp01());
+    }
+    // Third occurrence in real game history is an exact draw, checked
+    // before mate threats (the game would already be drawn).
+    let rep_count = history.map_or(0, |h| h.repetition_count(&tree.nodes[idx].board));
+    if rep_count >= 2 {
+        if opts.use_solver {
+            tree.nodes[idx].solver = SolverC::Draw;
+        }
+        stats.expansions += 1;
+        return ExpandC::Value(0.5);
+    }
+    if opts.use_mate1 {
+        let (mate_mv, nodes_used) = find_forced_mate_nodes(&tree.nodes[idx].board, 1, opts.mate_node_cap);
+        stats.mate_oracle_nodes += nodes_used;
+        if mate_mv.is_some() {
+            tree.nodes[idx].mate1 = true;
+            if opts.use_solver {
+                tree.nodes[idx].solver = SolverC::Win;
+            }
+            stats.expansions += 1;
+            return ExpandC::Value(1.0);
+        }
+    }
+    if tree.nodes[idx].legal.len() == 1 {
+        let mv = tree.nodes[idx].legal[0];
+        tree.nodes[idx].edges = vec![EdgeC { mv, prior: 1.0, visits: 0, w: 0.0, child: None }];
+        tree.nodes[idx].expanded = true;
+        stats.expansions += 1;
+        stats.forced_nodes += 1;
+        return ExpandC::Forced;
+    }
+    let board = tree.nodes[idx].board.clone();
+    let legal = tree.nodes[idx].legal.clone();
+    let ev = ctx.eval_one(&board, &legal);
+    let node = &mut tree.nodes[idx];
+    node.eval_wp = Some(ev.wp);
+    node.edges = legal.iter().zip(ev.probs.iter())
+        .map(|(&mv, &p)| EdgeC { mv, prior: p, visits: 0, w: 0.0, child: None })
+        .collect();
+    node.expanded = true;
+    stats.expansions += 1;
+    ExpandC::Value(ev.wp)
+}
+
+/// PUCT selection at an expanded node (all values parent-stm win prob).
+fn select_edge_c(tree: &CTree, idx: usize, opts: &SearchCOptions) -> usize {
+    let node = &tree.nodes[idx];
+    let est = node.est_wp01();
+    let visited_prior_sum: f32 = node.edges.iter().filter(|e| e.visits > 0).map(|e| e.prior).sum();
+    let fpu = est - opts.fpu_reduction * visited_prior_sum.sqrt();
+    let sqrt_parent = ((node.visits as f32) + 1.0).sqrt();
+    let mut best = 0usize;
+    let mut best_score = f32::NEG_INFINITY;
+    let mut best_prior = f32::NEG_INFINITY;
+    for (ei, e) in node.edges.iter().enumerate() {
+        let q = match e.child {
+            Some(ci) if opts.use_solver => tree.nodes[ci].solver.wp01().map(|w| 1.0 - w)
+                .unwrap_or_else(|| edge_q_c(tree, e, fpu)),
+            _ => edge_q_c(tree, e, fpu),
+        };
+        let u = opts.c_puct * e.prior * sqrt_parent / (1.0 + e.visits as f32);
+        let score = q + u;
+        if score > best_score + 1e-12 || ((score - best_score).abs() <= 1e-12 && e.prior > best_prior) {
+            best = ei;
+            best_score = score;
+            best_prior = e.prior;
+        }
+    }
+    best
+}
+
+fn edge_q_c(tree: &CTree, e: &EdgeC, fpu: f32) -> f32 {
+    if e.visits > 0 {
+        (e.w / e.visits as f64) as f32
+    } else if let Some(ci) = e.child {
+        1.0 - tree.nodes[ci].est_wp01()
+    } else {
+        fpu
+    }
+}
+
+/// One bottom-up solver recomputation for `idx` (path nodes only).
+/// Conservative under DAG cycles: an unknown-solver child blocks proof.
+fn recompute_solver_c(tree: &mut CTree, idx: usize, opts: &SearchCOptions) {
+    if !opts.use_solver || tree.nodes[idx].solver != SolverC::Unknown {
+        return;
+    }
+    let node = &tree.nodes[idx];
+    if node.terminal_wp01.is_some() || node.mate1 {
+        return; // settled at expansion
+    }
+    if !node.expanded {
+        return;
+    }
+    let mut all_known = true;
+    let mut any_child_loss = false;
+    let mut all_child_win = true;
+    for e in &node.edges {
+        match e.child {
+            None => { all_known = false; all_child_win = false; }
+            Some(ci) => match tree.nodes[ci].solver {
+                SolverC::Loss => { any_child_loss = true; all_child_win = false; }
+                SolverC::Win => {}
+                SolverC::Draw => { all_child_win = false; }
+                SolverC::Unknown => { all_known = false; all_child_win = false; }
+            },
+        }
+    }
+    let s = if any_child_loss {
+        SolverC::Win
+    } else if all_known {
+        if all_child_win { SolverC::Loss } else { SolverC::Draw }
+    } else {
+        SolverC::Unknown
+    };
+    if s != SolverC::Unknown {
+        tree.nodes[idx].solver = s;
+    }
+}
+
+/// Create (or table-link) the child node for `parent`'s edge `ei`.
+/// Returns the child index. Caller checked path-repetition beforehand.
+fn create_child_c(tree: &mut CTree, parent: usize, ei: usize) -> usize {
+    let mv = tree.nodes[parent].edges[ei].mv;
+    let board = play(&tree.nodes[parent].board, mv);
+    if let Some(&ci) = tree.table.get(&board.hash()) {
+        if tree.nodes[ci].board == board {
+            tree.nodes[parent].edges[ei].child = Some(ci);
+            return ci;
+        }
+    }
+    let ci = tree.nodes.len();
+    let hash = board.hash();
+    tree.nodes.push(NodeC::new(board));
+    tree.table.insert(hash, ci);
+    tree.nodes[parent].edges[ei].child = Some(ci);
+    ci
+}
+
+pub fn search_c(
+    ctx: &mut EvalCtx, history: Option<&HistoryBoard>, board: &Board, opts: &SearchCOptions,
+) -> (Option<Move>, FastStats) {
+    let (s_evals, s_hits) = (ctx.nn_evals, ctx.cache_hits);
+    let mut stats = FastStats::from_ctx(ctx, s_evals, s_hits);
+
+    let (mate_mv, nodes_used) = find_forced_mate_nodes(board, 3, opts.mate_node_cap);
+    stats.mate_oracle_nodes += nodes_used;
+    if let Some(m) = mate_mv {
+        stats.mate_move = true;
+        return (Some(m), stats);
+    }
+    let legal = legal_moves(board);
+    if legal.is_empty() {
+        return (None, stats);
+    }
+    if legal.len() == 1 {
+        stats.forced_nodes += 1;
+        return (Some(legal[0]), stats);
+    }
+
+    // Take the persistent tree out so node borrows and ctx NN evals can
+    // be held simultaneously; it is put back on every exit path below.
+    let mut tree_owned = if opts.use_reuse {
+        ctx.c_tree.take().filter(|t| t.nodes.len() <= 200_000)
+    } else {
+        None
+    };
+    let root = match &mut tree_owned {
+        Some(t) => {
+            let bh = board.hash();
+            match t.table.get(&bh).copied().filter(|&i| t.nodes[i].board == *board) {
+                Some(i) => { t.root = i; i }
+                None => { *t = CTree::new(board.clone()); 0 }
+            }
+        }
+        None => {
+            tree_owned = Some(CTree::new(board.clone()));
+            0
+        }
+    };
+    let tree = tree_owned.as_mut().unwrap();
+    tree.root = root;
+
+    let budget = opts.budget_nn.max(1);
+    let max_sims = budget * 8 + 1024;
+    let mut sims = 0usize;
+
+    while sims < max_sims
+        && ctx.nn_evals - s_evals < budget
+        && !(opts.use_solver && tree.nodes[root].solver != SolverC::Unknown)
+        && !ctx.deadline_exceeded()
+    {
+        sims += 1;
+        // ---- selection + expansion (one simulation, B=1) ----
+        let mut path: Vec<(usize, usize)> = Vec::with_capacity(32);
+        let mut cur = root;
+        let mut leaf_node: Option<usize> = None;
+        let leaf_wp: f32;
+        loop {
+            if path.len() > 512 {
+                leaf_wp = 0.5; // depth safety net; drawn backup
+                leaf_node = None;
+                break;
+            }
+            let node = &tree.nodes[cur];
+            if opts.use_solver {
+                if let Some(w) = node.solver.wp01() {
+                    leaf_wp = w;
+                    leaf_node = Some(cur);
+                    break;
+                }
+            }
+            if let Some(w) = node.terminal_wp01 {
+                leaf_wp = w;
+                leaf_node = Some(cur);
+                break;
+            }
+            if !node.expanded {
+                match expand_node_c(ctx, tree, cur, history, opts, &mut stats) {
+                    ExpandC::Value(w) => {
+                        leaf_wp = w;
+                        leaf_node = Some(cur);
+                        break;
+                    }
+                    ExpandC::Forced => continue, // select its sole edge below
+                }
+            }
+            if tree.nodes[cur].edges.is_empty() {
+                // Solved at expansion without solver bookkeeping (ablation
+                // mode) or an engine bug: fall back to the NN estimate.
+                leaf_wp = tree.nodes[cur].est_wp01();
+                leaf_node = Some(cur);
+                break;
+            }
+            let ei = select_edge_c(tree, cur, opts);
+            let child_mv = tree.nodes[cur].edges[ei].mv;
+            let child_board = play(&tree.nodes[cur].board, child_mv);
+            let child_hash = child_board.hash();
+            let on_path = tree.nodes[root].hash == child_hash
+                || path.iter().any(|&(ni, _)| tree.nodes[ni].hash == child_hash)
+                || tree.nodes[cur].hash == child_hash;
+            path.push((cur, ei));
+            if on_path {
+                // Cycle back onto the selection path: draw for this sim
+                // only; no node is created/linked and no proof is stored.
+                leaf_wp = 0.5;
+                leaf_node = None;
+                break;
+            }
+            let ci = match tree.nodes[cur].edges[ei].child {
+                Some(ci) => ci,
+                None => create_child_c(tree, cur, ei),
+            };
+            if path.iter().any(|&(ni, _)| ni == ci) {
+                leaf_wp = 0.5;
+                leaf_node = None;
+                break;
+            }
+            cur = ci;
+            leaf_node = Some(cur);
+        }
+
+        // ---- backup (alternating perspectives along the path) ----
+        if let Some(ln) = leaf_node {
+            tree.nodes[ln].visits += 1;
+            tree.nodes[ln].value_sum += leaf_wp as f64;
+        }
+        let mut v = leaf_wp;
+        for &(ni, ei) in path.iter().rev() {
+            v = 1.0 - v;
+            tree.nodes[ni].edges[ei].visits += 1;
+            tree.nodes[ni].edges[ei].w += v as f64;
+            tree.nodes[ni].visits += 1;
+            tree.nodes[ni].value_sum += v as f64;
+        }
+        // ---- solver propagation along the path, leaf-up ----
+        if opts.use_solver {
+            if let Some(ln) = leaf_node {
+                recompute_solver_c(tree, ln, opts);
+            }
+            for &(ni, _) in path.iter().rev() {
+                recompute_solver_c(tree, ni, opts);
+            }
+        }
+    }
+
+    // ---- root choice: proved win > most visits (Q, prior tie-breaks) ----
+    let root_moves: Vec<(Move, u32, f32, f32, Option<SolverC>)> = tree.nodes[root].edges.iter()
+        .map(|e| {
+            let q = if e.visits > 0 { (e.w / e.visits as f64) as f32 } else { 0.0 };
+            let cs = e.child.map(|ci| tree.nodes[ci].solver);
+            (e.mv, e.visits, q, e.prior, cs)
+        })
+        .collect();
+    let pick_best = |cands: &[(Move, u32, f32, f32, Option<SolverC>)]| -> Option<usize> {
+        if cands.is_empty() {
+            return None;
+        }
+        if opts.use_solver {
+            // A move to a proved-loss child wins on the spot.
+            let win: Vec<usize> = cands.iter().enumerate()
+                .filter(|(_, c)| c.4 == Some(SolverC::Loss)).map(|(i, _)| i).collect();
+            if !win.is_empty() {
+                return Some(*win.iter().max_by_key(|&&i| cands[i].1).unwrap());
+            }
+        }
+        if cands.iter().any(|c| c.1 > 0) {
+            return Some(cands.iter().enumerate()
+                .max_by(|a, b| (a.1 .1, a.1 .2, a.1 .3).partial_cmp(&(b.1 .1, b.1 .2, b.1 .3)).unwrap())
+                .map(|(i, _)| i).unwrap());
+        }
+        Some(cands.iter().enumerate()
+            .max_by(|a, b| a.1 .3.partial_cmp(&b.1 .3).unwrap()).map(|(i, _)| i).unwrap())
+    };
+    let chosen = pick_best(&root_moves).map(|i| root_moves[i].0);
+
+    let result = chosen.or_else(|| legal.first().copied());
+    // Winning-repetition guard: same policy as AB (never spend a won game
+    // on a repetition while a non-repeating alternative exists).
+    let wp_root = tree.nodes[root].eval_wp.unwrap_or_else(|| tree.nodes[root].est_wp01());
+    let mut final_mv = result;
+    if let (Some(mv), Some(h)) = (result, history) {
+        if wp_root > opts.rep_wp && h.repetition_count(&play(board, mv)) >= 1 {
+            let nonrep: Vec<(Move, u32, f32, f32, Option<SolverC>)> = root_moves.iter()
+                .filter(|c| h.repetition_count(&play(board, c.0)) == 0 && c.2 > -0.999)
+                .filter(|c| !(opts.use_solver && c.4 == Some(SolverC::Win)))
+                .copied().collect();
+            if let Some(i) = pick_best(&nonrep) {
+                final_mv = Some(nonrep[i].0);
+                stats.repetition_guard = true;
+            }
+        }
+    }
+
+    tree.root = root;
+    // `tree` (the &mut borrow of tree_owned) is dead here (NLL); move the
+    // owned tree back into the context for the next move's reuse.
+    ctx.c_tree = tree_owned;
+    stats.nn_evals = ctx.nn_evals - s_evals;
+    stats.cache_hits = ctx.cache_hits - s_hits;
+    (final_mv, stats)
+}
+
 // ---------- searchless baseline (for match runner parity) ----------
 
 /// Pure argmax over legal logits (+ winning repetition avoidance mirroring
@@ -1226,5 +1721,43 @@ mod tests {
         let (m, st) = search_ab(&mut ctx, None, &b, &o);
         assert!(legal.contains(&m.unwrap()));
         assert!(st.nn_evals <= 24, "ab2 startpos evals {}", st.nn_evals);
+    }
+
+    #[test]
+    fn search_c_legal_budget_mate_and_reuse() {
+        let Some(net) = load_net_if_present() else { return };
+        let b = Board::default();
+        let legal = legal_moves(&b);
+        let mut ctx = EvalCtx::new(&net, 8192);
+        let o = SearchCOptions { budget_nn: 32, ..Default::default() };
+        let (m, st) = search_c(&mut ctx, None, &b, &o);
+        let m = m.unwrap();
+        assert!(legal.contains(&m), "search C illegal move");
+        assert!(st.nn_evals <= 32, "search C evals {}", st.nn_evals);
+        assert!(st.expansions > 0);
+        let nodes_after_first = ctx.c_tree.as_ref().unwrap().nodes.len();
+        assert!(nodes_after_first > 1);
+
+        // Subtree reuse: play our move + a reply, search again. The tree
+        // must be re-rooted (not rebuilt): the arena only grows, and the
+        // stored root hash matches the new board.
+        let b1 = play(&b, m);
+        let reply = legal_moves(&b1)[0];
+        let b2 = play(&b1, reply);
+        let legal2 = legal_moves(&b2);
+        let ev_before = ctx.nn_evals;
+        let (m2, st2) = search_c(&mut ctx, None, &b2, &o);
+        assert!(legal2.contains(&m2.unwrap()), "search C reuse illegal move");
+        assert!(ctx.nn_evals - ev_before <= 32);
+        let tree = ctx.c_tree.as_ref().unwrap();
+        assert!(tree.nodes.len() >= nodes_after_first, "tree was rebuilt, not reused");
+        assert_eq!(tree.nodes[tree.root].hash, b2.hash());
+
+        // Mate-in-1 short-circuits at the root before any NN eval.
+        let b3: Board = "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4".parse().unwrap();
+        let mut ctx = EvalCtx::new(&net, 8192);
+        let (m3, st3) = search_c(&mut ctx, None, &b3, &o);
+        assert_eq!(m3, Some(mv("h5f7")));
+        assert_eq!(st3.nn_evals, 0);
     }
 }

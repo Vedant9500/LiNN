@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use cozy_chess::{Board, Color};
 use linn::board::HistoryBoard;
-use linn::fast_search::{search_ab, EvalCtx, SearchABOptions};
+use linn::fast_search::{search_ab, search_c, EvalCtx, SearchABOptions, SearchCOptions};
 use linn::pawn_net::PawnNet;
 
 fn uci_of(board: &Board, mv: cozy_chess::Move) -> String {
@@ -124,6 +124,7 @@ fn main() {
     }
     let mut cache_cap: usize = linn::fast_search::DEFAULT_CACHE_CAP;
     let mut always_esc_opt: Option<bool> = None;
+    let mut search_mode: String = std::env::var("LINN_SEARCH").unwrap_or_else(|_| "ab".to_string());
     let mut ms_per_eval: f64 = 2.6;
     let stats_on = std::env::var_os("LINN_UCI_STATS").is_some();
     let mut net_ref: Option<&'static PawnNet> = None;
@@ -149,6 +150,7 @@ fn main() {
                 let _ = writeln!(out, "option name Net type string default {net_path}");
                 let _ = writeln!(out, "option name Hash type spin default 8 min 1 max 1024");
                 let _ = writeln!(out, "option name AlwaysEscalate type check default true");
+                let _ = writeln!(out, "option name Search type string default ab");
                 let _ = writeln!(out, "uciok");
                 let _ = out.flush();
             }
@@ -172,6 +174,9 @@ fn main() {
                         }
                         ("AlwaysEscalate", v) => {
                             always_esc_opt = Some(v == "true");
+                        }
+                        ("Search", v) if !v.is_empty() => {
+                            search_mode = v.to_string();
                         }
                         ("Hash", v) => {
                             if let Ok(mb) = v.parse::<usize>() {
@@ -210,12 +215,18 @@ fn main() {
                     opts.always_escalate = always_esc_opt.unwrap_or(deadline.is_some());
                     let t0 = Instant::now();
                     let ev0 = c.nn_evals;
-                    let (mv, stats) = search_ab(c, Some(&hist), &board, &opts);
+                    let (mv, stats) = if search_mode.eq_ignore_ascii_case("c") {
+                        let o = SearchCOptions { budget_nn: nodes, ..Default::default() };
+                        search_c(c, Some(&hist), &board, &o)
+                    } else {
+                        search_ab(c, Some(&hist), &board, &opts)
+                    };
                     c.deadline = None;
                     if stats_on {
-                        eprintln!("stats nn={} expansions={} hits={} ms={:.0} budget_nodes={} rate={:.2}",
+                        let (tn, trv) = c.c_tree.as_ref().map(|t| t.telemetry()).unwrap_or((0, 0));
+                        eprintln!("stats nn={} expansions={} hits={} ms={:.0} budget_nodes={} rate={:.2} ctree_nodes={} root_visits={}",
                             stats.nn_evals, stats.expansions, stats.cache_hits,
-                            t0.elapsed().as_secs_f64() * 1000.0, nodes, ms_per_eval);
+                            t0.elapsed().as_secs_f64() * 1000.0, nodes, ms_per_eval, tn, trv);
                     }
                     // Rolling effective ms/eval (misses only) for next move.
                     let dn = c.nn_evals - ev0;

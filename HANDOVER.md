@@ -80,6 +80,9 @@ Champion gates: WAC s1 153/AB 191, mini 9/10, blind 7/9, DeepMind puzzles
 s1 80.54% / AB 91.24%, AB match MLE 2536 raw=coded (audit 0/53).
 Searchless match (Rust, 2200-3000): raw 2301 / corrected 2296
 (audit 3/40 lost) vs trackb1 searchless 2265/2263 -> +36/+33 Elo.
+AB budget scaling (trackb2-s2, 200g @2500/2800): budget16 .665/.130
+-> budget64 .795/.315 (perf +116/+195), avg_nn 14.1->46.8, ~494ms/mv,
+audit 0/44 lost. Budget128 test is the obvious next lever.
 AB2 tight-gate: wash (2542 on trackb1). Soup sweep abandoned (s1 WAC
 154/153/156, no endpoint gain). Next levers: INT8 VNNI kernel, AB2-style
 trigger redesign (drop tight-top2), more data (pool exhausted at strict

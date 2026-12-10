@@ -3,6 +3,10 @@
 //! Port of `training/model_pawn.py` (`PawnTransformer` with `strip_aux_heads()`),
 //! sharing the guarded `cozy_chess` movegen and [`net::move_slots`] castling normalization.
 //! Includes an explicit AVX2+FMA 4x4-tiled `matmul_nt` micro-kernel with scalar fallback.
+//! Transformer-block Linears (`qkv`/`proj`/`up`/`down`) additionally run on an
+//! AVX512-VNNI INT8 kernel (per-output-channel weights, per-token dynamic
+//! activations) when the CPU supports it; embeddings, GAB, and the `pq`/`pk`/
+//! value heads always stay fp32. Set `LINN_NO_INT8=1` to force the fp32 path.
 
 use cozy_chess::{Board, Color, Move, Piece};
 use rayon::prelude::*;
@@ -69,14 +73,66 @@ struct GabWeights {
 struct BlockWeights {
     n1_w: Vec<f32>,
     qkv_w: Vec<f32>,
+    qkv_q: QuantLinear,
     qn_w: Vec<f32>,
     kn_w: Vec<f32>,
     proj_w: Vec<f32>,
+    proj_q: QuantLinear,
     gab: Option<GabWeights>,
     n2_w: Vec<f32>,
     up_w: Vec<f32>,
+    up_q: QuantLinear,
     down_w: Vec<f32>,
+    down_q: QuantLinear,
     vr_logit: Option<f32>,
+}
+
+/// Per-output-channel symmetric INT8 weight for one block Linear, packed for
+/// the AVX512-VNNI kernel: groups of 16 output channels, each holding
+/// `k_pad/4` 64-byte chunks whose dword lane `j` is the 4 packed bytes of
+/// channel `group*16+j` for that k-chunk. `corr` is `128 * sum_k qw` per
+/// (padded) channel, fused into the epilogue to cancel the +128 activation
+/// offset. `scales`/`corr` are padded to a multiple of 16 channels.
+#[derive(Debug, Clone)]
+struct QuantLinear {
+    packed: Vec<i8>,
+    scales: Vec<f32>,
+    corr: Vec<i32>,
+    n: usize,
+    k: usize,
+    k_pad: usize,
+}
+
+impl QuantLinear {
+    fn from_fp32(w: &[f32], n: usize, k: usize) -> Self {
+        assert_eq!(w.len(), n * k, "QuantLinear shape mismatch");
+        let n_pad = n.next_multiple_of(16);
+        let k_pad = k.next_multiple_of(4);
+        let kc = k_pad / 4;
+        let mut packed = vec![0i8; (n_pad / 16) * kc * 64];
+        let mut scales = vec![0.0f32; n_pad];
+        let mut corr = vec![0i32; n_pad];
+        for ni in 0..n {
+            let row = &w[ni * k..(ni + 1) * k];
+            let absmax = row.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+            let (scale, inv) = if absmax > 0.0 {
+                let s = absmax / 127.0;
+                (s, 1.0 / s)
+            } else {
+                (0.0, 0.0)
+            };
+            scales[ni] = scale;
+            let base = (ni / 16) * kc * 64 + (ni % 16) * 4;
+            let mut sum = 0i32;
+            for (ki, &v) in row.iter().enumerate() {
+                let qw = (v * inv).round().clamp(-127.0, 127.0) as i32;
+                packed[base + (ki / 4) * 64 + ki % 4] = qw as i8;
+                sum += qw;
+            }
+            corr[ni] = 128 * sum;
+        }
+        Self { packed, scales, corr, n, k, k_pad }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +181,9 @@ pub struct PawnNet {
     pk_w: Vec<f32>,
     pk_b: Vec<f32>,
     value_head: ValueHeadWeights,
+    /// Whether block Linears may use the INT8 VNNI kernel (CPU + env gate;
+    /// the per-call path additionally requires runtime VNNI detection).
+    use_int8: bool,
 }
 
 /// Intermediate output of one forward pass (sufficient for legal move gathering + value).
@@ -268,16 +327,32 @@ impl PawnNet {
                 None
             };
             let vr_logit = map.remove(&format!("{p}.vr_logit")).map(|t| t.data[0]);
+            let quant_of = |map: &mut HashMap<String, Tensor>,
+                            key: &str|
+             -> Result<(Vec<f32>, QuantLinear), String> {
+                let t = take_tensor(map, key)?;
+                let data = t.data;
+                let q = QuantLinear::from_fp32(&data, t.dims[0], t.dims[1]);
+                Ok((data, q))
+            };
+            let (qkv_w, qkv_q) = quant_of(&mut map, &format!("{p}.qkv.weight"))?;
+            let (proj_w, proj_q) = quant_of(&mut map, &format!("{p}.proj.weight"))?;
+            let (up_w, up_q) = quant_of(&mut map, &format!("{p}.up.weight"))?;
+            let (down_w, down_q) = quant_of(&mut map, &format!("{p}.down.weight"))?;
             blocks.push(BlockWeights {
                 n1_w: take_tensor(&mut map, &format!("{p}.n1.weight"))?.data,
-                qkv_w: take_tensor(&mut map, &format!("{p}.qkv.weight"))?.data,
+                qkv_w,
+                qkv_q,
                 qn_w: take_tensor(&mut map, &format!("{p}.qn.weight"))?.data,
                 kn_w: take_tensor(&mut map, &format!("{p}.kn.weight"))?.data,
-                proj_w: take_tensor(&mut map, &format!("{p}.proj.weight"))?.data,
+                proj_w,
+                proj_q,
                 gab,
                 n2_w: take_tensor(&mut map, &format!("{p}.n2.weight"))?.data,
-                up_w: take_tensor(&mut map, &format!("{p}.up.weight"))?.data,
-                down_w: take_tensor(&mut map, &format!("{p}.down.weight"))?.data,
+                up_w,
+                up_q,
+                down_w,
+                down_q,
                 vr_logit,
             });
         }
@@ -309,12 +384,14 @@ impl PawnNet {
             }
         };
 
+        let use_int8 = std::env::var_os("LINN_NO_INT8").is_none();
         Ok(Self {
             dim, layers, heads, head_dim, hid, n_think, policy_dim,
             gab_pool, gab_hidden, gab_templates,
             piece: piece.data, square, castle, ep, think,
             templates_w, templates_b, blocks, norm_w,
             pq_w: pq_w_t.data, pq_b, pk_w, pk_b, value_head,
+            use_int8,
         })
     }
 
@@ -385,6 +462,10 @@ impl PawnNet {
         let mut swiglu = vec![0.0f32; total_t * self.hid];
         let mut down_out = vec![0.0f32; total_t * d];
         let mut scores = vec![0.0f32; t_len];
+        // INT8 activation scratch (offset u8, row stride = k padded to 4).
+        let aq_stride = d.max(self.hid).next_multiple_of(4);
+        let mut aq = vec![128u8; total_t * aq_stride];
+        let mut ascales = vec![0.0f32; total_t];
 
         // Scratch for GAB
         let mut z_pool = vec![0.0f32; bs * SQ * self.gab_pool.max(1)];
@@ -401,7 +482,8 @@ impl PawnNet {
             for ti in 0..total_t {
                 rms_norm_row(&x[ti * d..(ti + 1) * d], &blk.n1_w, &mut y[ti * d..(ti + 1) * d]);
             }
-            matmul_nt_ex(&y, &blk.qkv_w, None, &mut qkv, total_t, 3 * d, d, parallel);
+            matmul_block(&y, &blk.qkv_w, &blk.qkv_q, &mut qkv, total_t, 3 * d, d, parallel,
+                         self.use_int8, &mut aq, &mut ascales);
 
             // Split qkv [B, T, 3, H, hd] -> q, k, v [B, H, T, hd], applying QK-RMSNorm.
             for bi in 0..bs {
@@ -515,7 +597,8 @@ impl PawnNet {
                 }
             }
 
-            matmul_nt_ex(&attn_cat, &blk.proj_w, None, &mut proj_out, total_t, d, d, parallel);
+            matmul_block(&attn_cat, &blk.proj_w, &blk.proj_q, &mut proj_out, total_t, d, d, parallel,
+                         self.use_int8, &mut aq, &mut ascales);
             for (dst, &p) in x.iter_mut().zip(proj_out.iter()) {
                 *dst += p;
             }
@@ -523,7 +606,8 @@ impl PawnNet {
             for ti in 0..total_t {
                 rms_norm_row(&x[ti * d..(ti + 1) * d], &blk.n2_w, &mut y[ti * d..(ti + 1) * d]);
             }
-            matmul_nt_ex(&y, &blk.up_w, None, &mut gu, total_t, 2 * self.hid, d, parallel);
+            matmul_block(&y, &blk.up_w, &blk.up_q, &mut gu, total_t, 2 * self.hid, d, parallel,
+                         self.use_int8, &mut aq, &mut ascales);
             for ti in 0..total_t {
                 let g = &gu[ti * 2 * self.hid..ti * 2 * self.hid + self.hid];
                 let u = &gu[ti * 2 * self.hid + self.hid..(ti + 1) * 2 * self.hid];
@@ -533,7 +617,8 @@ impl PawnNet {
                     dst[c] = (gv / (1.0 + (-gv).exp())) * u[c];
                 }
             }
-            matmul_nt_ex(&swiglu, &blk.down_w, None, &mut down_out, total_t, d, self.hid, parallel);
+            matmul_block(&swiglu, &blk.down_w, &blk.down_q, &mut down_out, total_t, d, self.hid, parallel,
+                         self.use_int8, &mut aq, &mut ascales);
             for (dst, &dv) in x.iter_mut().zip(down_out.iter()) {
                 *dst += dv;
             }
@@ -834,6 +919,193 @@ fn matmul_nt_ex(
     }
 }
 
+/// Block Linear dispatch: INT8 VNNI when allowed+supported, else fp32 AVX2.
+#[allow(clippy::too_many_arguments)]
+fn matmul_block(
+    a: &[f32],
+    w: &[f32],
+    q: &QuantLinear,
+    c: &mut [f32],
+    m: usize,
+    n: usize,
+    k: usize,
+    parallel: bool,
+    use_int8: bool,
+    aq: &mut [u8],
+    ascales: &mut [f32],
+) {
+    if use_int8 && vnni_available() {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            quantize_rows_avx512(a, m, k, q.k_pad, aq, ascales);
+        }
+        matmul_quant_ex(aq, ascales, q, c, m, n, k, parallel);
+    } else {
+        matmul_nt_ex(a, w, None, c, m, n, k, parallel);
+    }
+}
+
+#[inline]
+fn vnni_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vnni")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Per-token symmetric dynamic quantization into offset u8 (`q + 128`),
+/// row stride `stride` (>= k, multiple of 4; padding bytes stay 128 = 0).
+/// Only called when AVX512-VNNI was detected (implies F+BW). Conversion
+/// rounds via MXCSR (nearest-even) rather than scalar `round()` (nearest-
+/// away); the 1-ulp difference on exact ties is immaterial for INT8.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn quantize_rows_avx512(
+    a: &[f32], m: usize, k: usize, stride: usize, aq: &mut [u8], ascales: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    debug_assert!(stride >= k && stride % 4 == 0);
+    let abs_mask = _mm512_set1_epi32(0x7fff_ffff);
+    let lo = _mm512_set1_epi32(-127);
+    let hi = _mm512_set1_epi32(127);
+    let off = _mm512_set1_epi32(128);
+    for mi in 0..m {
+        let row = &a[mi * k..(mi + 1) * k];
+        let out = &mut aq[mi * stride..mi * stride + stride];
+        let mut ki = 0usize;
+        // absmax over 16-wide chunks + scalar tail
+        let mut vacc = _mm512_setzero_ps();
+        while ki + 16 <= k {
+            let v = _mm512_loadu_ps(row.as_ptr().add(ki));
+            let av = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v), abs_mask));
+            vacc = _mm512_max_ps(vacc, av);
+            ki += 16;
+        }
+        let mut buf = [0.0f32; 16];
+        _mm512_storeu_ps(buf.as_mut_ptr(), vacc);
+        let mut absmax = buf.iter().fold(0.0f32, |acc, &v| acc.max(v));
+        while ki < k {
+            absmax = absmax.max(row[ki].abs());
+            ki += 1;
+        }
+        let (scale, inv) = if absmax > 0.0 {
+            let s = absmax / 127.0;
+            (s, 1.0 / s)
+        } else {
+            (1.0, 1.0)
+        };
+        ascales[mi] = scale;
+        let inv_v = _mm512_set1_ps(inv);
+        let mut ki = 0usize;
+        while ki + 16 <= k {
+            let v = _mm512_loadu_ps(row.as_ptr().add(ki));
+            let q = _mm512_cvtps_epi32(_mm512_mul_ps(v, inv_v));
+            let q = _mm512_add_epi32(_mm512_min_epi32(_mm512_max_epi32(q, lo), hi), off);
+            let packed = _mm512_cvtepi32_epi8(q);
+            _mm_storeu_si128(out.as_mut_ptr().add(ki) as *mut __m128i, packed);
+            ki += 16;
+        }
+        while ki < k {
+            out[ki] = ((row[ki] * inv).round().clamp(-127.0, 127.0) as i32 + 128) as u8;
+            ki += 1;
+        }
+        out[k..].fill(128);
+    }
+}
+
+fn matmul_quant_ex(
+    aq: &[u8], ascales: &[f32], q: &QuantLinear, c: &mut [f32], m: usize, n: usize, k: usize,
+    parallel: bool,
+) {
+    debug_assert_eq!(q.n, n);
+    debug_assert_eq!(q.k, k);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let run_rows = |m0: usize, m_cnt: usize, c_slice: &mut [f32]| {
+            let a_sub = &aq[m0 * q.k_pad..(m0 + m_cnt) * q.k_pad];
+            unsafe { matmul_quant_avx512(a_sub, &ascales[m0..m0 + m_cnt], q, c_slice, m_cnt, n) }
+        };
+        if parallel && m >= 16 && n >= 128 {
+            let chunk_rows = 8usize;
+            c.par_chunks_mut(chunk_rows * n).enumerate().for_each(|(ci, c_chunk)| {
+                let m0 = ci * chunk_rows;
+                run_rows(m0, c_chunk.len() / n, c_chunk);
+            });
+        } else {
+            run_rows(0, m, c);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (aq, ascales, q, c, m, n, k, parallel);
+        unreachable!("INT8 kernel requires x86_64; dispatch falls back to fp32 elsewhere")
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn matmul_quant_avx512(
+    aq: &[u8], ascales: &[f32], q: &QuantLinear, c: &mut [f32], m: usize, n: usize,
+) {
+    let mut mi = 0usize;
+    while mi < m {
+        if mi + 8 <= m {
+            matmul_quant_tile::<8>(aq, ascales, q, c, mi, n);
+            mi += 8;
+        } else if mi + 4 <= m {
+            matmul_quant_tile::<4>(aq, ascales, q, c, mi, n);
+            mi += 4;
+        } else {
+            matmul_quant_tile::<1>(aq, ascales, q, c, mi, n);
+            mi += 1;
+        }
+    }
+}
+
+/// One block of `MR` rows x all columns. Accumulator lanes are output
+/// channels (16 per group); each `dpbusd` adds 4 k's for all 16 channels.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn matmul_quant_tile<const MR: usize>(
+    aq: &[u8], ascales: &[f32], q: &QuantLinear, c: &mut [f32], mi: usize, n: usize,
+) {
+    use std::arch::x86_64::*;
+    let ap = aq.as_ptr();
+    let bp = q.packed.as_ptr();
+    let kc_total = q.k_pad / 4;
+    let mut ni = 0usize;
+    while ni < n {
+        let rem = n - ni;
+        let mask: __mmask16 = if rem >= 16 { u16::MAX } else { ((1u32 << rem) - 1) as u16 };
+        let mut acc = [_mm512_setzero_si512(); MR];
+        for kc in 0..kc_total {
+            let b = _mm512_loadu_si512(bp.add(((ni / 16) * kc_total + kc) * 64) as *const __m512i);
+            for r in 0..MR {
+                let a_bits = std::ptr::read_unaligned(ap.add((mi + r) * q.k_pad + kc * 4) as *const i32);
+                let av = _mm512_set1_epi32(a_bits);
+                acc[r] = _mm512_dpbusd_epi32(acc[r], av, b);
+            }
+        }
+        let corr = _mm512_loadu_si512(q.corr.as_ptr().add(ni) as *const __m512i);
+        let ws = _mm512_loadu_ps(q.scales.as_ptr().add(ni));
+        for r in 0..MR {
+            let f = _mm512_mul_ps(
+                _mm512_cvtepi32_ps(_mm512_sub_epi32(acc[r], corr)),
+                _mm512_set1_ps(ascales[mi + r]),
+            );
+            let f = _mm512_mul_ps(f, ws);
+            _mm512_mask_storeu_ps(c.as_mut_ptr().add((mi + r) * n + ni), mask, f);
+        }
+        ni += 16;
+    }
+}
+
 fn matmul_nt_scalar(
     a: &[f32],
     b: &[f32],
@@ -1030,6 +1302,110 @@ mod tests {
         assert_eq!(c2, 15);
         assert_eq!(ep2, 5);
         assert_eq!(toks2[4], 6); // Black's own king e8 mirrored to e1 (sq 4)
+    }
+
+    #[test]
+    fn matmul_int8_matches_scalar_int8() {
+        if !vnni_available() {
+            return;
+        }
+        for (seed, &(m, n, k)) in [(1usize, 1usize, 1usize), (3, 5, 7), (17, 19, 29), (68, 130, 192), (9, 16, 4)]
+            .iter().enumerate()
+        {
+            let a: Vec<f32> = (0..m * k).map(|i| (((i * 7 + seed * 31) % 13) as f32) * 0.13 - 0.8).collect();
+            let mut w: Vec<f32> = (0..n * k).map(|i| (((i * 11 + seed * 17) % 17) as f32) * 0.07 - 0.55).collect();
+            if seed == 1 {
+                // zero activation row + zero weight row exercise absmax==0 paths
+                for v in &mut w[..k] { *v = 0.0; }
+            }
+            let q = QuantLinear::from_fp32(&w, n, k);
+            let mut aq = vec![128u8; m * q.k_pad];
+            let mut ascales = vec![0.0f32; m];
+            let mut a2 = a.clone();
+            if seed == 1 {
+                for v in &mut a2[..k] { *v = 0.0; }
+            }
+            unsafe { quantize_rows_avx512(&a2, m, k, q.k_pad, &mut aq, &mut ascales) };
+            let mut c_fast = vec![0.0f32; m * n];
+            matmul_quant_ex(&aq, &ascales, &q, &mut c_fast, m, n, k, false);
+            // Scalar INT8 reference straight from the packed layout.
+            let kc = q.k_pad / 4;
+            for mi in 0..m {
+                for ni in 0..n {
+                    let mut acc = 0i32;
+                    for ki in 0..k {
+                        let qw = q.packed[((ni / 16) * kc + ki / 4) * 64 + (ni % 16) * 4 + ki % 4] as i32;
+                        let qa = aq[mi * q.k_pad + ki] as i32 - 128;
+                        acc += qa * qw;
+                    }
+                    let want = acc as f32 * ascales[mi] * q.scales[ni];
+                    let got = c_fast[mi * n + ni];
+                    assert!((got - want).abs() < 1e-4 * (1.0 + want.abs()),
+                        "shape m={m} n={n} k={k} [{mi},{ni}]: {got} vs {want}");
+                }
+            }
+            // Quantized result must also track the fp32 matmul.
+            let mut c_ref = vec![0.0f32; m * n];
+            matmul_nt_scalar(&a2, &w, None, &mut c_ref, m, n, k);
+            let (mut mx, mut ss) = (0.0f32, 0.0f32);
+            for (x, y) in c_fast.iter().zip(c_ref.iter()) {
+                mx = mx.max((x - y).abs());
+                ss += (x - y) * (x - y);
+            }
+            let rmse = (ss / (m * n) as f32).sqrt();
+            let scale_ref = c_ref.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+            assert!(rmse < 0.05 * (1.0 + scale_ref), "shape m={m} n={n} k={k} rmse={rmse} max={mx} scale={scale_ref}");
+        }
+    }
+
+    #[test]
+    fn int8_full_net_parity_if_present() {
+        if !vnni_available() {
+            return;
+        }
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/nets/trackb2-s2.bin");
+        if !std::path::Path::new(p).exists() {
+            return;
+        }
+        let m_int8 = match Model::load(p).unwrap() {
+            Model::Pawn(pn) => pn,
+            _ => panic!("expected PAWN model"),
+        };
+        let mut m_fp = m_int8.clone();
+        m_fp.use_int8 = false;
+        let boards: Vec<Board> = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r1bqk2r/ppp2ppp/2n2n2/2bpp3/8/3P1NP1/PPP1PPBP/RNBQK2R w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R b KQkq - 0 1",
+            "6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1",
+            "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+        ]
+        .iter().map(|s| s.parse().unwrap()).collect();
+        for b in &boards {
+            let mut legal = Vec::new();
+            b.generate_moves(|pm| { legal.extend(pm); false });
+            let fi = m_int8.forward_raw(b);
+            let ff = m_fp.forward_raw(b);
+            assert_eq!(fi.flip, ff.flip);
+            let (wp_d, val_d) = ((fi.wp - ff.wp).abs(), (fi.val_logit - ff.val_logit).abs());
+            let li = m_int8.legal_logits(&fi, b, &legal);
+            let lf = m_fp.legal_logits(&ff, b, &legal);
+            let mut ss = 0.0f64;
+            let mut cnt = 0usize;
+            for (x, y) in li.iter().zip(lf.iter()) {
+                if *y > -1e8 {
+                    ss += ((x - y) as f64).powi(2);
+                    cnt += 1;
+                }
+            }
+            let rmse = (ss / cnt.max(1) as f64).sqrt();
+            let top = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0;
+            println!("parity {b}: wp_d={wp_d:.5} val_d={val_d:.4} legal_rmse={rmse:.4}");
+            assert!(wp_d < 0.01, "wp diff {wp_d}");
+            assert!(val_d < 0.05 + 0.05 * ff.val_logit.abs(), "val_logit diff {val_d} (fp {})", ff.val_logit);
+            assert!(rmse < 0.25, "legal logit rmse {rmse}");
+            assert_eq!(top(&li), top(&lf), "legal top1 disagrees on {b}");
+        }
     }
 
     #[test]

@@ -1566,6 +1566,18 @@ pub fn search_c(
     };
     let chosen = pick_best(&root_moves).map(|i| root_moves[i].0);
 
+    // Optional root-move telemetry (LINN_C_DEBUG_ROOT=1): visits/Q/prior
+    // per root edge, visits descending — for diagnosing move-choice bugs.
+    if std::env::var_os("LINN_C_DEBUG_ROOT").is_some() {
+        let mut rows: Vec<&(Move, u32, f32, f32, Option<SolverC>)> = root_moves.iter().collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1));
+        eprintln!("debugroot sims={} nn={} budget={}", sims, ctx.nn_evals - s_evals, budget);
+        for (mv, v, q, p, s) in rows.iter().take(12) {
+            eprintln!("  {} visits={:>5} Q={:.3} prior={:.4} solver={:?}{}", mv, v, q, p, s,
+                if Some(*mv) == chosen { "  <== chosen" } else { "" });
+        }
+    }
+
     let result = chosen.or_else(|| legal.first().copied());
     // Winning-repetition guard: same policy as AB (never spend a won game
     // on a repetition while a non-repeating alternative exists).
@@ -1802,5 +1814,28 @@ mod tests {
         let (m3, st3) = search_c(&mut ctx, None, &b3, &o);
         assert_eq!(m3, Some(mv("h5f7")));
         assert_eq!(st3.nn_evals, 0);
+    }
+
+    /// Regression marker (KNOWN FAILURE as of 2026-12-10): trackb2-s2 +
+    /// Mode C picks the losing knight sac d5f6 (20.Nf6+) instead of
+    /// Rxe1 — policy prior 0.69 on the sac, leaf values blind to the
+    /// ...Bg4 interposition refutation. Stockfish plays d1e1 (+116cp).
+    /// See regression/nf6-sac-blindness.md. Un-ignore when fixed.
+    #[test]
+    #[ignore = "known blindness: 20.Nf6+ sac chosen over Rxe1 (see regression/nf6-sac-blindness.md)"]
+    fn regression_nf6_sac_blindness() {
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/nets/trackb2-s2.bin");
+        if !std::path::Path::new(p).exists() {
+            return;
+        }
+        let net = match crate::pawn_net::Model::load(p).unwrap() {
+            crate::pawn_net::Model::Pawn(pn) => pn,
+            _ => panic!("expected PAWN model"),
+        };
+        let b: Board = "r1q2bk1/2pb1ppp/2nn4/p2N2B1/P7/1pPB1NQ1/1P3PPP/2KRr3 w - - 0 20".parse().unwrap();
+        let mut ctx = EvalCtx::new(&net, 8192);
+        let o = SearchCOptions { budget_nn: 400, ..Default::default() };
+        let (m, _st) = search_c(&mut ctx, None, &b, &o);
+        assert_eq!(m, Some(mv("d1e1")), "expected Rxe1 recapture, not the Nf6+ sac");
     }
 }

@@ -53,11 +53,19 @@ pub fn uniform_logits(n: usize) -> Vec<f32> {
     vec![0.0; n]
 }
 
+/// Total float ordering for search/policy comparisons: NaN (from a
+/// corrupted net) sorts as −∞ instead of panicking `partial_cmp().unwrap()`.
+pub fn cmp_f32(a: f32, b: f32) -> std::cmp::Ordering {
+    let a = if a.is_nan() { f32::NEG_INFINITY } else { a };
+    let b = if b.is_nan() { f32::NEG_INFINITY } else { b };
+    a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
+}
+
 pub fn argmax_index(probs: &[f32]) -> usize {
     probs
         .iter()
         .enumerate()
-        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+        .max_by(|a, b| cmp_f32(*a.1, *b.1))
         .map(|(i, _)| i)
         .unwrap()
 }
@@ -84,6 +92,14 @@ mod tests {
         assert!((p.iter().sum::<f32>() - 1.0).abs() < 1e-5);
         // Highest logit wins.
         assert_eq!(argmax_index(&p), 2);
+    }
+
+    /// Bug 8: NaN scores must not panic argmax; NaN sorts last.
+    #[test]
+    fn argmax_nan_sorts_last() {
+        assert_eq!(argmax_index(&[0.1, f32::NAN, 0.2]), 2);
+        assert_eq!(cmp_f32(f32::NAN, 0.0), std::cmp::Ordering::Less);
+        assert_eq!(cmp_f32(0.0, f32::NAN), std::cmp::Ordering::Greater);
     }
 
     #[test]

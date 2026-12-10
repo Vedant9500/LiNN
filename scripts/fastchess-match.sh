@@ -30,8 +30,8 @@ OUT_PGN="${OUT_PGN:-/tmp/opencode/linn-vs-${OPP_NAME}.pgn}"
 # integer search. Override with CONCURRENCY=n for throughput runs where
 # wall-clock fidelity does not matter (never for clock A/Bs).
 CONCURRENCY="${CONCURRENCY:-4}"
-# LiNN search mode: ab (default) | c  (UCI `Search` string option)
-SEARCH_MODE="${SEARCH_MODE:-ab}"
+# LiNN search mode: c (default, matches the UCI binary default) | ab  (UCI `Search` string option)
+SEARCH_MODE="${SEARCH_MODE:-c}"
 
 "$FASTCHESS" \
   -engine cmd=./target/release/uci name=LiNN option.Net=$(pwd)/nets/lily_v2.bin option.Search="$SEARCH_MODE" \

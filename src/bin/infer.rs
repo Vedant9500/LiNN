@@ -49,7 +49,7 @@ fn main() {
             let logits = nn.legal_logits_full(&full, black_stm, &board, &legal);
             let probs = policy::softmax_over_legal(&logits);
             let mut order: Vec<usize> = (0..legal.len()).collect();
-            order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap());
+            order.sort_by(|&a, &b| policy::cmp_f32(probs[b], probs[a]));
             println!("infer: {} legal, forward={dt:?}", legal.len());
             for &i in order.iter().take(5) {
                 println!("  {} p={:.3}", cozy_chess::util::display_uci_move(&board, legal[i]), probs[i]);
@@ -114,7 +114,7 @@ fn main() {
             let logits = pn.legal_logits(&fwd, &board, &legal);
             let probs = policy::softmax_over_legal(&logits);
             let mut order: Vec<usize> = (0..legal.len()).collect();
-            order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap());
+            order.sort_by(|&a, &b| policy::cmp_f32(probs[b], probs[a]));
             println!("infer: {} legal, forward={dt:?}", legal.len());
             for &i in order.iter().take(5) {
                 println!("  {} p={:.3}", cozy_chess::util::display_uci_move(&board, legal[i]), probs[i]);

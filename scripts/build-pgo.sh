@@ -24,7 +24,7 @@ rm -f "$PGO_DIR"/*.profraw
 
 echo "== stage 1: instrumented build =="
 RUSTFLAGS="-Cprofile-generate=$PGO_DIR" \
-  cargo build --release --bin infer --bin puzzles_fast --bin tactics
+  cargo build --release --bin infer --bin puzzles_fast --bin uci
 
 echo "== stage 1: training runs =="
 if [ -f nets/lily_v2.bin ]; then
@@ -35,6 +35,8 @@ if [ -f /mnt/games/linn-trackb/data/puzzles.csv ]; then
     --mode=s1 --limit=200 --workers=8 >/dev/null 2>&1 || true
   ./target/release/puzzles_fast nets/lily_v2.bin /mnt/games/linn-trackb/data/puzzles.csv \
     --mode=ab --limit=100 --workers=8 >/dev/null 2>&1 || true
+  ./target/release/puzzles_fast nets/lily_v2.bin /mnt/games/linn-trackb/data/puzzles.csv \
+    --mode=c --limit=200 --workers=8 >/dev/null 2>&1 || true
 fi
 
 echo "== stage 2: profile-use build =="

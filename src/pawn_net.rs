@@ -212,11 +212,13 @@ impl PawnNet {
         let b = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
         let mut off = 0usize;
         let take = |off: &mut usize, n: usize| -> Result<&[u8], String> {
-            if *off + n > b.len() {
+            let end = off.checked_add(n)
+                .ok_or_else(|| "PAWN file offset overflow".to_string())?;
+            if end > b.len() {
                 return Err("truncated PAWN file".to_string());
             }
-            let s = &b[*off..*off + n];
-            *off += n;
+            let s = &b[*off..end];
+            *off = end;
             Ok(s)
         };
         let magic = take(&mut off, 5)?;
@@ -236,12 +238,15 @@ impl PawnNet {
             for _ in 0..nd {
                 dims.push(u32::from_le_bytes(take(&mut off, 4)?.try_into().unwrap()) as usize);
             }
-            let num: usize = dims.iter().product::<usize>();
+            let num: usize = dims.iter().try_fold(1usize, |a, &d| a.checked_mul(d))
+                .ok_or_else(|| format!("PAWN tensor {name} dims overflow"))?;
+            let num4 = num.checked_mul(4)
+                .ok_or_else(|| format!("PAWN tensor {name} size overflow"))?;
             let data = if v2 {
                 let tag = take(&mut off, 1)?[0];
                 match tag {
                     0 => {
-                        let raw = take(&mut off, num * 4)?;
+                        let raw = take(&mut off, num4)?;
                         let mut data = Vec::with_capacity(num);
                         for w in raw.chunks_exact(4) {
                             data.push(f32::from_le_bytes(w.try_into().unwrap()));
@@ -251,12 +256,17 @@ impl PawnNet {
                     1 => {
                         let raw = take(&mut off, num)?;
                         let n_sc = u32::from_le_bytes(take(&mut off, 4)?.try_into().unwrap()) as usize;
-                        let sraw = take(&mut off, n_sc * 4)?;
+                        if n_sc == 0 || num % n_sc != 0 {
+                            return Err(format!("PAWN2 tensor {name}: scale count {n_sc} does not divide {num} elements"));
+                        }
+                        let sbytes = n_sc.checked_mul(4)
+                            .ok_or_else(|| format!("PAWN tensor {name} size overflow"))?;
+                        let sraw = take(&mut off, sbytes)?;
                         let mut scales = Vec::with_capacity(n_sc);
                         for w in sraw.chunks_exact(4) {
                             scales.push(f32::from_le_bytes(w.try_into().unwrap()));
                         }
-                        let ch_sz = num / n_sc.max(1);
+                        let ch_sz = num / n_sc;
                         let mut data = Vec::with_capacity(num);
                         for (i, &q) in raw.iter().enumerate() {
                             data.push((q as i8 as f32) * scales[i / ch_sz]);
@@ -266,7 +276,7 @@ impl PawnNet {
                     other => return Err(format!("unknown PAWN2 tensor tag {other}")),
                 }
             } else {
-                let raw = take(&mut off, num * 4)?;
+                let raw = take(&mut off, num4)?;
                 let mut data = Vec::with_capacity(num);
                 for w in raw.chunks_exact(4) {
                     data.push(f32::from_le_bytes(w.try_into().unwrap()));
@@ -277,6 +287,128 @@ impl PawnNet {
         }
         if off != b.len() {
             return Err("trailing bytes in PAWN file".to_string());
+        }
+
+        // ---- shape validation (Bug 8): every tensor the loader/forwarder
+        // indexes blindly gets its dims checked against the architecture
+        // derived from piece.weight, so malformed files return Err here
+        // instead of panicking in load or forward.
+        {
+            let dims_of = |map: &HashMap<String, Tensor>, key: &str| -> Result<Vec<usize>, String> {
+                map.get(key).map(|t| t.dims.clone())
+                    .ok_or_else(|| format!("PAWN net: missing tensor {key}"))
+            };
+            let expect_dims = |map: &HashMap<String, Tensor>, key: &str, want: &[usize]| -> Result<(), String> {
+                let got = dims_of(map, key)?;
+                if got.as_slice() != want {
+                    return Err(format!("PAWN net: tensor {key} dims {got:?}, want {want:?}"));
+                }
+                Ok(())
+            };
+            let pd = dims_of(&map, "piece.weight")?;
+            if pd.len() != 2 || pd[0] != 13 || pd[1] == 0 {
+                return Err(format!("bad piece.weight dims {pd:?}"));
+            }
+            let vdim = pd[1];
+            expect_dims(&map, "square", &[SQ, vdim])?;
+            expect_dims(&map, "castle.weight", &[16, vdim])?;
+            expect_dims(&map, "ep.weight", &[9, vdim])?;
+            let v_think = match map.get("think") {
+                Some(t) => {
+                    if t.dims.len() != 2 || t.dims[1] != vdim {
+                        return Err(format!("bad think dims {:?}", t.dims));
+                    }
+                    t.dims[0]
+                }
+                None => 0,
+            };
+            let mut vlayers = 0usize;
+            while map.contains_key(&format!("blocks.{vlayers}.n1.weight")) {
+                vlayers += 1;
+            }
+            if vlayers == 0 {
+                return Err("PAWN net has 0 blocks".to_string());
+            }
+            let qnd = dims_of(&map, "blocks.0.qn.weight")?;
+            if qnd.len() != 1 || qnd[0] == 0 || vdim % qnd[0] != 0 {
+                return Err(format!("bad blocks.0.qn.weight dims {qnd:?} (dim {vdim})"));
+            }
+            let v_hd = qnd[0];
+            let v_heads = vdim / v_hd;
+            expect_dims(&map, "blocks.0.kn.weight", &[v_hd])?;
+            let down0 = dims_of(&map, "blocks.0.down.weight")?;
+            if down0.len() != 2 || down0[0] != vdim || down0[1] == 0 {
+                return Err(format!("bad blocks.0.down.weight dims {down0:?}"));
+            }
+            let v_hid = down0[1];
+            let (v_gt, v_gab_hidden, v_gab_pool) = if map.contains_key("templates.weight") {
+                let td = dims_of(&map, "templates.weight")?;
+                if td.len() != 2 || td[0] != SQ * SQ || td[1] == 0 {
+                    return Err(format!("bad templates.weight dims {td:?}"));
+                }
+                expect_dims(&map, "templates.bias", &[SQ * SQ])?;
+                let comp = dims_of(&map, "blocks.0.gab.compress.weight")?;
+                if comp.len() != 2 || comp[0] == 0 || comp[1] == 0 || comp[1] % SQ != 0 {
+                    return Err(format!("bad blocks.0.gab.compress.weight dims {comp:?}"));
+                }
+                (td[1], comp[0], comp[1] / SQ)
+            } else {
+                (0, 0, 0)
+            };
+            let v_mix_out = v_heads.checked_mul(v_gt)
+                .ok_or_else(|| "PAWN gab mix dims overflow".to_string())?;
+            for i in 0..vlayers {
+                let p = format!("blocks.{i}");
+                expect_dims(&map, &format!("{p}.n1.weight"), &[vdim])?;
+                expect_dims(&map, &format!("{p}.n2.weight"), &[vdim])?;
+                expect_dims(&map, &format!("{p}.qn.weight"), &[v_hd])?;
+                expect_dims(&map, &format!("{p}.kn.weight"), &[v_hd])?;
+                expect_dims(&map, &format!("{p}.qkv.weight"), &[3 * vdim, vdim])?;
+                expect_dims(&map, &format!("{p}.proj.weight"), &[vdim, vdim])?;
+                expect_dims(&map, &format!("{p}.up.weight"), &[2 * v_hid, vdim])?;
+                expect_dims(&map, &format!("{p}.down.weight"), &[vdim, v_hid])?;
+                if let Some(vr) = map.get(&format!("{p}.vr_logit")) {
+                    if vr.data.is_empty() {
+                        return Err(format!("PAWN net: tensor {p}.vr_logit is empty"));
+                    }
+                }
+                if v_gt > 0 {
+                    expect_dims(&map, &format!("{p}.gab.compress.weight"), &[v_gab_hidden, v_gab_pool * SQ])?;
+                    expect_dims(&map, &format!("{p}.gab.compress.bias"), &[v_gab_hidden])?;
+                    expect_dims(&map, &format!("{p}.gab.norm1.weight"), &[v_gab_hidden])?;
+                    expect_dims(&map, &format!("{p}.gab.norm1.bias"), &[v_gab_hidden])?;
+                    expect_dims(&map, &format!("{p}.gab.mix.weight"), &[v_mix_out, v_gab_hidden])?;
+                    expect_dims(&map, &format!("{p}.gab.mix.bias"), &[v_mix_out])?;
+                    expect_dims(&map, &format!("{p}.gab.norm2.weight"), &[v_gt])?;
+                    expect_dims(&map, &format!("{p}.gab.norm2.bias"), &[v_gt])?;
+                }
+            }
+            expect_dims(&map, "norm.weight", &[vdim])?;
+            let pqd = dims_of(&map, "pq.weight")?;
+            if pqd.len() != 2 || pqd[1] != vdim || pqd[0] == 0 {
+                return Err(format!("bad pq.weight dims {pqd:?}"));
+            }
+            let v_pd = pqd[0];
+            expect_dims(&map, "pq.bias", &[v_pd])?;
+            expect_dims(&map, "pk.weight", &[v_pd, vdim])?;
+            expect_dims(&map, "pk.bias", &[v_pd])?;
+            if v_think > 0 {
+                expect_dims(&map, "v1.weight", &[64, vdim])?;
+                expect_dims(&map, "v1.bias", &[64])?;
+                expect_dims(&map, "v2.weight", &[1, 64])?;
+                expect_dims(&map, "v2.bias", &[1])?;
+            } else {
+                let v1d = dims_of(&map, "v1.weight")?;
+                if v1d.len() != 2 || v1d[1] != vdim || v1d[0] == 0 {
+                    return Err(format!("bad v1.weight dims {v1d:?}"));
+                }
+                let vd = v1d[0];
+                expect_dims(&map, "v1.bias", &[vd])?;
+                expect_dims(&map, "v2.weight", &[64, SQ * vd])?;
+                expect_dims(&map, "v2.bias", &[64])?;
+                expect_dims(&map, "v3.weight", &[1, 64])?;
+                expect_dims(&map, "v3.bias", &[1])?;
+            }
         }
 
         let piece = take_tensor(&mut map, "piece.weight")?;
@@ -627,7 +759,11 @@ impl PawnNet {
                                 }
                             }
                             let mut sum = 0.0f32;
-                            for s in &mut scores {
+                            // scores scratch is 4*t_len (sized for the AVX-512
+                            // kernel); only the first t_len entries are this
+                            // row's scores — summing the rest folds stale
+                            // entries into the softmax denominator.
+                            for s in &mut scores[..t_len] {
                                 *s = (*s - smax).exp();
                                 sum += *s;
                             }
@@ -888,7 +1024,7 @@ unsafe fn rms_norm512(x: &[f32], w: &[f32], out: &mut [f32]) {
         _mm512_storeu_ps(ov.as_mut_ptr(), v);
     }
     let (xr, wr, orr) = (xc.remainder(), wc.remainder(), oc.into_remainder());
-    for (((&xv, &wv), ov)) in xr.iter().zip(wr.iter()).zip(orr.iter_mut()) {
+    for ((&xv, &wv), ov) in xr.iter().zip(wr.iter()).zip(orr.iter_mut()) {
         *ov = xv * inv * wv;
     }
 }
@@ -992,8 +1128,20 @@ unsafe fn hsum_avx2(v: std::arch::x86_64::__m256) -> f32 {
     _mm_cvtss_f32(_mm_add_ss(sum2, shuf2))
 }
 
+/// Test-only override: force all AVX-512F-gated kernels onto their scalar
+/// fallbacks on the current thread, so parity tests can reach those paths
+/// on AVX-512 machines. Compiled out of non-test builds entirely.
+#[cfg(test)]
+thread_local! {
+    static FORCE_NO_AVX512: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[inline]
 fn avx512f_available() -> bool {
+    #[cfg(test)]
+    if FORCE_NO_AVX512.with(|f| f.get()) {
+        return false;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         std::arch::is_x86_feature_detected!("avx2")
@@ -1876,6 +2024,154 @@ mod tests {
         }
     }
 
+    fn pawn1_test_file(tag: &str, tensors: &[(&str, &[usize], &[f32])]) -> String {
+        let mut b: Vec<u8> = Vec::new();
+        b.extend_from_slice(b"PAWN1");
+        b.extend_from_slice(&(tensors.len() as u32).to_le_bytes());
+        for (name, dims, data) in tensors {
+            b.push(name.len() as u8);
+            b.extend_from_slice(name.as_bytes());
+            b.push(dims.len() as u8);
+            for d in *dims {
+                b.extend_from_slice(&(*d as u32).to_le_bytes());
+            }
+            for v in *data {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let path = std::env::temp_dir().join(format!("linn-loader-test-{tag}-{}.bin", std::process::id()));
+        std::fs::write(&path, b).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Bug 8: wrong tensor shapes must return Err naming the tensor,
+    /// not panic in load/forward.
+    #[test]
+    fn loader_rejects_bad_square_dims() {
+        let piece = vec![0.0f32; 13 * 4];
+        let square = vec![0.0f32; 63 * 4]; // want [64,4]
+        let path = pawn1_test_file("badsquare", &[
+            ("piece.weight", &[13, 4], &piece),
+            ("square", &[63, 4], &square),
+        ]);
+        let err = Model::load(&path).err().expect("must reject bad square dims");
+        assert!(err.contains("square"), "error should name the tensor: {err}");
+    }
+
+    /// Re-audit L5: a flatten value head with value_dim == 0 is
+    /// degenerate (zero-width activations) and must be rejected, not
+    /// silently loaded. Full minimal-shape file so validation reaches
+    /// the v1.weight check.
+    #[test]
+    fn loader_rejects_zero_value_dim() {
+        let z = |n: usize| vec![0.0f32; n];
+        let owned: Vec<(String, Vec<usize>, Vec<f32>)> = vec![
+            ("piece.weight".into(), vec![13, 4], z(52)),
+            ("square".into(), vec![64, 4], z(256)),
+            ("castle.weight".into(), vec![16, 4], z(64)),
+            ("ep.weight".into(), vec![9, 4], z(36)),
+            ("blocks.0.n1.weight".into(), vec![4], z(4)),
+            ("blocks.0.n2.weight".into(), vec![4], z(4)),
+            ("blocks.0.qn.weight".into(), vec![2], z(2)),
+            ("blocks.0.kn.weight".into(), vec![2], z(2)),
+            ("blocks.0.qkv.weight".into(), vec![12, 4], z(48)),
+            ("blocks.0.proj.weight".into(), vec![4, 4], z(16)),
+            ("blocks.0.up.weight".into(), vec![4, 4], z(16)),
+            ("blocks.0.down.weight".into(), vec![4, 2], z(8)),
+            ("norm.weight".into(), vec![4], z(4)),
+            ("pq.weight".into(), vec![2, 4], z(8)),
+            ("pq.bias".into(), vec![2], z(2)),
+            ("pk.weight".into(), vec![2, 4], z(8)),
+            ("pk.bias".into(), vec![2], z(2)),
+            ("v1.weight".into(), vec![0, 4], z(0)),
+            ("v1.bias".into(), vec![0], z(0)),
+            ("v2.weight".into(), vec![64, 0], z(0)),
+            ("v2.bias".into(), vec![64], z(64)),
+            ("v3.weight".into(), vec![1, 64], z(64)),
+            ("v3.bias".into(), vec![1], z(1)),
+        ];
+        let tensors: Vec<(&str, &[usize], &[f32])> = owned.iter()
+            .map(|(n, d, data)| (n.as_str(), d.as_slice(), data.as_slice()))
+            .collect();
+        let path = pawn1_test_file("zerovalue", &tensors);
+        let err = Model::load(&path).err().expect("must reject value_dim == 0");
+        assert!(err.contains("v1.weight"), "error should name v1.weight: {err}");
+    }
+
+    /// Bug 8: overflowing dims must return Err (checked arithmetic), not
+    /// wrap/panic.
+    #[test]
+    fn loader_rejects_overflow_dims() {
+        let piece = vec![0.0f32; 13 * 4];
+        let path = pawn1_test_file("overflow", &[
+            ("piece.weight", &[13, 4], &piece),
+            ("square", &[u32::MAX as usize, u32::MAX as usize], &[]),
+        ]);
+        let err = Model::load(&path).err().expect("must reject overflowing dims");
+        assert!(err.contains("overflow"), "expected overflow error: {err}");
+    }
+
+    /// Bug 8: truncated files return Err (checked offset arithmetic).
+    #[test]
+    fn loader_rejects_truncated_file() {
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/nets/lily_v2.bin");
+        if !std::path::Path::new(p).exists() {
+            return;
+        }
+        let bytes = std::fs::read(p).unwrap();
+        let path = std::env::temp_dir()
+            .join(format!("linn-loader-test-trunc-{}.bin", std::process::id()));
+        std::fs::write(&path, &bytes[..1000]).unwrap();
+        assert!(Model::load(&path.to_string_lossy()).is_err());
+    }
+
+    /// Regression (Bug 2): the inline scalar attention fallback summed the
+    /// whole 4*t_len `scores` scratch instead of the first t_len entries,
+    /// folding stale exponentials into every softmax denominator — silently
+    /// corrupting evals on CPUs without AVX-512F. Force the scalar path via
+    /// FORCE_NO_AVX512 and require full-forward parity with the AVX-512 path.
+    #[test]
+    fn scalar_forward_matches_avx512_forward() {
+        if !avx512f_available() {
+            return; // scalar path is the native path here; nothing to compare
+        }
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/nets/lily_v2.bin");
+        if !std::path::Path::new(p).exists() {
+            return;
+        }
+        let net = match Model::load(p).unwrap() {
+            Model::Pawn(pn) => pn,
+            _ => panic!("expected PAWN model"),
+        };
+        for fen in [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4",
+            "r1q2bk1/2pb1ppp/2nn4/p2N2B1/P7/1pPB1NQ1/1P3PPP/2KRr3 w - - 0 20",
+        ] {
+            let board: Board = fen.parse().unwrap();
+            FORCE_NO_AVX512.with(|f| f.set(false));
+            let want = net.forward_raw(&board);
+            FORCE_NO_AVX512.with(|f| f.set(true));
+            let got = net.forward_raw(&board);
+            FORCE_NO_AVX512.with(|f| f.set(false));
+            // Thresholds sit ~100x below the Bug-2 corruption signature
+            // (pre-fix: wp diff ~0.13, pq/pk mean|diff| ~1.6, max ~14;
+            // post-fix residuals are kernel summation-order noise amplified
+            // through 8 layers: wp ~1e-3, mean|diff| ~0.02).
+            assert!((got.wp - want.wp).abs() < 1e-2,
+                "scalar vs AVX512 wp differ on {fen}: {} vs {}", got.wp, want.wp);
+            let (mut mx, mut sum, mut n) = (0.0f32, 0.0f32, 0usize);
+            for (x, y) in got.pq.iter().zip(want.pq.iter()).chain(got.pk.iter().zip(want.pk.iter())) {
+                mx = mx.max((x - y).abs());
+                sum += (x - y).abs();
+                n += 1;
+            }
+            let mean = sum / n as f32;
+            assert!(mean < 0.2 && mx < 1.0,
+                "scalar vs AVX512 policy rows differ on {fen}: mean|diff|={mean} max={mx}");
+        }
+    }
+
     #[test]
     fn matmul_int8_matches_scalar_int8() {
         if !vnni_available() {
@@ -1982,8 +2278,8 @@ mod tests {
 
     #[test]
     fn trackb_bin_parity_if_present() {
-        // When nets/trackb1.bin exists locally, verify load + gather == forward_4096.
-        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/nets/trackb1.bin");
+        // Verify load + gather == forward_4096 on the champion net.
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/nets/lily_v2.bin");
         if !std::path::Path::new(p).exists() {
             return;
         }
@@ -2015,7 +2311,7 @@ mod tests {
 
     #[test]
     fn batch_matches_single_board() {
-        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/nets/trackb1.bin");
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/nets/lily_v2.bin");
         if !std::path::Path::new(p).exists() {
             return;
         }

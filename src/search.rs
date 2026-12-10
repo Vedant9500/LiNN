@@ -374,8 +374,10 @@ fn is_tactical(board: &Board, mv: Move) -> bool {
     if mv.promotion.is_some() {
         return true;
     }
-    // Capture (normal) or en-passant (pawn diagonal to the ep file, empty target).
-    if board.piece_on(mv.to).is_some() {
+    // Capture (normal): target holds an *opponent* piece. Castling in cozy
+    // encoding is king-takes-own-rook (own piece on target) — not a capture.
+    if matches!((board.piece_on(mv.to), board.color_on(mv.to)),
+                (Some(_), Some(c)) if c != board.side_to_move()) {
         return true;
     }
     if board.piece_on(mv.from) == Some(cozy_chess::Piece::Pawn)
@@ -414,27 +416,27 @@ fn hash_board(b: &Board) -> u64 {
 }
 
 /// Terminal value from the side-to-move's perspective, if game over.
-/// (Mate/stalemate/fifty/insufficient. No repetition tracking in v1.)
+/// Signed scale: mate = -1, draw = 0 (legacy MCTS convention; distinct
+/// from fast_search's [0,1] win-prob encoding).
+/// Mate/stalemate are checked before fifty-move: a mate delivered on
+/// the 100th halfmove stands (Bug 6d). No repetition tracking in v1.
 fn terminal_value(b: &Board) -> Option<f32> {
-    if b.halfmove_clock() >= 100 {
-        return Some(0.0);
-    }
-    if insufficient_material(b) {
-        return Some(0.0);
-    }
     let mut n = 0;
     b.generate_moves(|_| {
         n += 1;
         true
     });
-    if n > 0 {
-        return None;
+    if n == 0 {
+        return match b.status() {
+            GameStatus::Won => Some(-1.0), // side to move is mated
+            GameStatus::Drawn => Some(0.0),
+            GameStatus::Ongoing => None,
+        };
     }
-    match b.status() {
-        GameStatus::Won => Some(-1.0), // side to move is mated
-        GameStatus::Drawn => Some(0.0),
-        GameStatus::Ongoing => None,
+    if b.halfmove_clock() >= 100 || insufficient_material(b) {
+        return Some(0.0);
     }
+    None
 }
 
 /// R3.4 classical quiescence (no net, free under R1): grounds the net's
@@ -581,7 +583,7 @@ impl<E: Evaluator> Searcher<E> {
             let tact: Vec<bool> = legal.iter().map(|&m| is_tactical(&board, m)).collect();
             let mut quiet_idx: Vec<usize> =
                 (0..legal.len()).filter(|&i| !tact[i]).collect();
-            quiet_idx.sort_by(|&a, &b| priors[b].partial_cmp(&priors[a]).unwrap());
+            quiet_idx.sort_by(|&a, &b| policy::cmp_f32(priors[b], priors[a]));
             let keep_quiet: std::collections::HashSet<usize> =
                 quiet_idx.into_iter().take(self.opts.top_k).collect();
             (0..legal.len()).map(|i| tact[i] || keep_quiet.contains(&i)).collect()
@@ -1042,6 +1044,31 @@ mod tests {
         let dist = s.run(&b, 200);
         let best = dist.iter().max_by_key(|&&(_, n)| n).map(|&(m, _)| m).unwrap();
         assert_eq!(best, mate);
+    }
+
+    /// Bug 9: castling (king-takes-own-rook in cozy encoding) is not a
+    /// capture; a real capture still is tactical.
+    #[test]
+    fn is_tactical_castling_is_not_a_capture() {
+        let b: Board = "r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1".parse().unwrap();
+        let castle = Move { from: cozy_chess::Square::E1, to: cozy_chess::Square::H1, promotion: None };
+        assert!(!is_tactical(&b, castle));
+        let b2: Board = "4k3/8/8/4q3/8/8/4R3/4K3 w - - 0 1".parse().unwrap();
+        let capture: Move = "e2e5".parse().unwrap();
+        assert!(is_tactical(&b2, capture));
+    }
+
+    /// Bug 6d: mate on the 100th halfmove is mate (-1), not a fifty draw.
+    #[test]
+    fn terminal_value_mate_at_hm100_stands() {
+        let b: Board =
+            "rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 100 3"
+                .parse()
+                .unwrap();
+        assert_eq!(terminal_value(&b), Some(-1.0));
+        // Non-terminal at hm=100 is still the fifty-move draw.
+        let b: Board = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 100 1".parse().unwrap();
+        assert_eq!(terminal_value(&b), Some(0.0));
     }
 
     #[test]

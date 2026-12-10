@@ -17,6 +17,7 @@
 use cozy_chess::{Board, Color};
 use linn::fast_search::{self, EvalCtx};
 use linn::pawn_net::{self, PawnNet};
+use linn::policy::cmp_f32;
 use linn::HistoryBoard;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -116,7 +117,7 @@ fn sample_opening(ctx: &mut EvalCtx, board: &Board, legal: &[cozy_chess::Move], 
     let ev = ctx.eval_one(board, legal);
     if temp <= 0.0 {
         let i = ev.logits.iter().enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0;
+            .max_by(|a, b| cmp_f32(*a.1, *b.1)).unwrap().0;
         return legal[i];
     }
     let w: Vec<f32> = ev.probs.iter().map(|p| p.powf(1.0 / temp)).collect();

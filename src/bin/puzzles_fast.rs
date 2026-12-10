@@ -11,7 +11,7 @@
 //!   `[--fast-lambda=0.03] [--sims=50] [--qdepth=3] [--qweight=0.7]`
 
 use cozy_chess::{Board, Color, Move};
-use linn::{fast_search, pawn_net, search, HistoryBoard};
+use linn::{fast_search, pawn_net, policy, search, HistoryBoard};
 use rayon::prelude::*;
 use std::sync::Arc;
 
@@ -110,7 +110,7 @@ fn solve_one(
                 "s1" => {
                     let (logits, _) = net.eval_legal(&board, &legal);
                     let best = logits.iter().enumerate()
-                        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0;
+                        .max_by(|a, b| policy::cmp_f32(*a.1, *b.1)).unwrap().0;
                     legal[best]
                 }
                 "a" => fast_search::search_a(&mut ctx, Some(&hist), &board, &opts_a).0.unwrap(),

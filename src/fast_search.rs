@@ -208,11 +208,18 @@ pub struct EvalCtx<'a> {
     pub cache: NnCache,
     pub nn_evals: usize,
     pub cache_hits: usize,
+    /// Optional wall-clock deadline (UCI time management): searches check
+    /// it between batches and return their current best move when passed.
+    pub deadline: Option<std::time::Instant>,
 }
 
 impl<'a> EvalCtx<'a> {
     pub fn new(net: &'a PawnNet, cache_cap: usize) -> Self {
-        Self { net, cache: NnCache::new(cache_cap), nn_evals: 0, cache_hits: 0 }
+        Self { net, cache: NnCache::new(cache_cap), nn_evals: 0, cache_hits: 0, deadline: None }
+    }
+
+    pub fn deadline_exceeded(&self) -> bool {
+        self.deadline.map_or(false, |d| std::time::Instant::now() >= d)
     }
 
     fn align(cached: &CachedEval, legal: &[Move]) -> Option<Vec<f32>> {
@@ -467,10 +474,11 @@ pub fn search_a(
     }
 
     // Early stop after pass 1: prior #1 holds a clean margin, no surprise.
+    // A passed deadline also stops here (pass-1 values are the fallback).
     let top_surv = surv[0];
     let surprise = cands[top_surv].value_us < wp_root - opts.surprise_margin;
     let clean = surv.iter().skip(1).all(|&ci| cands[top_surv].value_us >= cands[ci].value_us + opts.clean_margin);
-    if !surprise && clean {
+    if ctx.deadline_exceeded() || (!surprise && clean) {
         stats.early_exit = true;
         let scored: Vec<(Move, f32)> = surv.iter().map(|&ci| (cands[ci].mv, cands[ci].value_us)).collect();
         let (pick, applied) = guard_pick(history, board, wp_root, opts.rep_wp, &scored);
@@ -760,7 +768,7 @@ fn search_b_impl(
     backup_b(&mut nodes, confirm_drop);
 
     let max_expansions = budget * 8;
-    while ctx.nn_evals - s_evals < budget && stats.expansions < max_expansions {
+    while ctx.nn_evals - s_evals < budget && stats.expansions < max_expansions && !ctx.deadline_exceeded() {
         // Select a small batch of frontier edges (visits increment during
         // selection acts as the batch virtual-loss diversification).
         let mut targets: Vec<(usize, usize)> = Vec::new();
@@ -859,6 +867,10 @@ pub struct SearchABOptions {
     /// top-2 (<0.06), or forcing top-3 (check/promo/risky capture); quiet
     /// positions exit after Pass 1 by anchored score (~4 evals).
     pub tight_gate: bool,
+    /// Skip the quiet-position exits and always run the B deep dive
+    /// (deadline/node budget still bounds it). For clock-based play
+    /// (UCI), where unspent time is wasted by definition.
+    pub always_escalate: bool,
 }
 
 impl Default for SearchABOptions {
@@ -866,7 +878,7 @@ impl Default for SearchABOptions {
         Self { lambda: 0.03, disagree_margin: 0.10, tight_margin: 0.06,
                confirm_drop: 0.12, budget_nn: 16,
                mate_node_cap: DEFAULT_MATE_NODE_CAP, rep_wp: WINNING_REP_WP,
-               tight_gate: false }
+               tight_gate: false, always_escalate: false }
     }
 }
 
@@ -1006,7 +1018,7 @@ pub fn search_ab(
             gives_check(board, m) || m.promotion.is_some()
                 || (is_capture(board, m) && (see_approx_cp(board, m) < 0 || see_approx_cp(board, m) >= 200))
         });
-        if !t_disagree && !t_tight && !t_forcing {
+        if !opts.always_escalate && !t_disagree && !t_tight && !t_forcing {
             let scored: Vec<(Move, f32)> = surv.iter().zip(anchored.iter())
                 .map(|(&ci, &s)| (cands[ci].mv, s)).collect();
             let (pick, applied) = guard_pick(history, board, wp_root, opts.rep_wp, &scored);
@@ -1017,7 +1029,7 @@ pub fn search_ab(
             return (Some(scored[pick].0), stats);
         }
         // Triggered: fall through to the B escalation below.
-    } else if !tactical && !disagree && !tight_sharp {
+    } else if !opts.always_escalate && !tactical && !disagree && !tight_sharp {
         // Quiet: finish through the Search A floor (pass-1 evals are hits).
         let a_opts = SearchAOptions { mate_node_cap: opts.mate_node_cap, rep_wp: opts.rep_wp, ..Default::default() };
         let (mv, sub) = search_a(ctx, history, board, &a_opts);

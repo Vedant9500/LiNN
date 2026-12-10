@@ -2,17 +2,13 @@
 name = "linn"
 version = "0.1.0"
 edition = "2021"
-description = "LiNN — lightweight chess player net (guarded, laptop-first). Phase 0: rules guard + masking, no weights."
+description = "LiNN (Lily's Neural Network) — guarded chess engine: trackb2-s2 PAWN net + Mode C search (UCI binary)."
 license = "MIT"
 
 [dependencies]
 cozy-chess = "0.3"
-parquet = { version = "55", features = ["arrow"] }
-arrow = "55"
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rayon = "1"
-zstd = "0.13"
 
 [profile.release]
 opt-level = 3

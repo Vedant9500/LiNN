@@ -1,71 +1,52 @@
-# LiNN — Lightweight intelligent Neural Network (chess)
+# LiNN — Lily's Neural Network
 
-Mission: a **small, laptop-friendly** neural net that *plays* chess (not just
-evaluates it), learns from your 20M+ elite games, then improves itself by
-self-play under explicit evolutionary pressure for **size, speed, tactics,
-and soundness**.
+Guarded chess engine: `cozy-chess` movegen is ground truth for legality;
+a transformer pawn net (trackb2-s2, AVX-512 INT8 kernels) proposes moves
+and values, and **Mode C** — persistent B=1 PUCT with FPU selection,
+exact win/loss/draw solver propagation, mate-in-1 checks before NN
+evals, transposition linking, and subtree reuse across moves — picks
+the move. Root choice is robust-Q (best backed-up Q among root edges
+with ≥½ the max visits).
 
-Non-goals: beating Stockfish. Matching Leela-300M. Any net that needs a GPU
-at inference time.
+## Build & play
 
-## Hard constraints (locked)
+```sh
+cargo build --release --bin uci
+./target/release/uci   # UCI, net defaults to nets/trackb2-s2.bin
+```
 
-1. **Laptop-first:** CPU inference <10 ms/move at 100–200 MCTS sims,
-   net file <15 MB, total RAM <500 MB. Train on RTX 4060 8 GB, play anywhere.
-2. **Guarded:** the net NEVER decides legality. `cozy-chess` movegen is ground
-   truth; net outputs masked policy logits over pseudo-legal moves only.
-   Illegal-move rate is a metric, never a game loss (fallback = random legal).
-3. **Small:** 0.5–5M params. Search gives ~800 Elo free — we buy Elo with
-   search + data, never with width.
-4. **Evolutionary, but with gradients:** weights learn by SGD (supervised →
-   MCTS expert-iteration). *Evolution* operates one level up: population of
-   4–6 nets, Pareto selection on Elo vs params vs latency, mutated
-   hyperparams (PBT-lite). No NEAT/CMA-ES on weights (proven dead for chess
-   at >10k params — see `docs/03_EVOLUTION.md`).
+UCI options: `Net`, `Hash`, `Search` (`c` = Mode C, default;
+`ab` = legacy AB hybrid), `AlwaysEscalate`. Clock play converts to a
+node budget via a rolling measured ms/eval with a hard deadline.
 
-## Three projects, one rule
+Bench/measure tools (kept):
 
-| Path | Role | Access |
-|---|---|---|
-| `/mnt/data/LiNN` (here) | Policy+value player net + self-play league + docs. All new work. | READ/WRITE |
-| `/mnt/data/lily` | Reference engine: search, movegen, selfplay harness, tactics suites. | READ ONLY |
-| `/mnt/data/NNUE` | Reference eval net + `bullet` trainer + champ `mix50-40` (teacher). | READ ONLY |
-
-Why separate: Lily already plays with NNUE-eval + alpha-beta. LiNN adds what
-neither has — a **policy head** (which move to play) trained on human elite
-games, then self-played. It *distills from* the NNUE champ as value teacher,
-it does not fork it.
+```sh
+./target/release/infer nets/trackb2-s2.bin --bench     # eval timing
+./target/release/puzzles_fast nets/trackb2-s2.bin <puzzles.csv> --mode=c --fast-budget=200
+./target/release/match_fast nets/trackb2-s2.bin --mode=c --levels 2500 --games=100 --fast-budget=400
+scripts/fastchess-match.sh <opponent> <name> 50 10+0.1  # equal-clock, concurrency 4
+scripts/build-pgo.sh                                  # optional PGO build
+```
 
 ## Layout
 
-```
-LiNN/
-├── README.md               # this file
-├── docs/
-│   ├── 00_OVERVIEW.md      # what/why, Elo ladder, what success looks like
-│   ├── 01_GUARDED.md       # rules guard, input encoding, action masking
-│   ├── 02_TINY_ARCH.md     # laptop architectures (Nano/Micro/Small)
-│   ├── 03_EVOLUTION.md     # PBT-lite league, efficiency/tactics/memory pressure
-│   ├── 04_PIPELINE.md      # supervised → self-play → evolution, concrete cmds
-│   ├── 05_RUST_STACK.md    # Rust vs C++ verdict + crates
-│   ├── 06_ROADMAP.md       # gates + per-phase proof log
-│   └── 07_BACKLOG.md       # game observations → ordered work items
-├── src/                    # Phase 0 scaffold (guarded movegen + masking)
-├── training/               # data + league scripts (code versioned, data ignored)
-└── nets/                   # versioned champions only (+.sha256 + .provenance)
-```
+- `src/board.rs` — guarded board + repetition history
+- `src/pawn_net.rs` — PAWN net loader/forward (INT8 VNNI kernels)
+- `src/fast_search.rs` — searches A/B/AB and Mode C; NN cache; mate oracle
+- `src/net.rs`, `src/policy.rs`, `src/search.rs` — shared net/policy + legacy MCTS (puzzles tool)
+- `src/bin/uci.rs` — the engine; `infer`, `puzzles_fast`, `match_fast` — tools
+- `nets/trackb2-s2.bin` — champion net
+- `regression/` — known-failure positions with tracking tests
 
-## Status
+## Archive
 
-- Research complete (AlphaZero/Lc0, NNUE, Maia-3/Chessformer, CrazyAra,
-  ViT-small, PBT/League, bullet) — see docs.
-- Phase 0 SHIPPED: `linn` crate (`cozy-chess` guard + legal-list policy,
-  6 tests green) + `smoke` 100-game gate (100% legal, 0 panics).
-- Phase 1 NEXT: supervised Nano 0.5M → 800 Elo with 50 sims.
+Legacy training pipeline, experiments, docs, old nets/binaries, and
+selfplay/prep tooling were moved (not deleted) to
+`/mnt/data/LiNN-Archive-20261210/` mirroring this layout — restore any
+piece with `mv` from there. Git history also retains everything.
 
-## Rules for agents
+## Strength (equal clock, 1 core)
 
-1. Build in `/mnt/data/LiNN`. Read Lily/NNUE for proven answers, implement here.
-2. Never edit `/mnt/data/lily` or `/mnt/data/NNUE`.
-3. Nets promote only on head-to-head + tactics guards, never on loss alone.
-4. Every phase ships only when its doc checkboxes are ticked in the same change.
+- ~65% vs Blunder 8.5.5 at 10+0.1 (fastchess, conc 4) → ~2800 CCRL Blitz ballpark
+- Puzzles @400 evals: 984/1000 (mode C + robust-Q)

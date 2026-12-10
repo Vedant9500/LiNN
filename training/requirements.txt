@@ -1,5 +1,0 @@
-datasets>=2.0
-python-chess>=1.9
-numpy>=1.24
-torch>=2.0
-triton>=3.0  # torch.compile backend for train_pawn.py (not bundled with this env's torch)

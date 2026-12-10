@@ -1,18 +1,18 @@
-//! LiNN Phase 0: guarded chess — rules are code, strategy is learned.
+//! LiNN (Lily's Neural Network): guarded chess — rules are code,
+//! strategy is learned. `cozy-chess` movegen is ground truth; the net
+//! only ever proposes moves from the legal list.
 //!
-//! The net NEVER decides legality. `cozy-chess` movegen is ground truth;
-//! policy code operates on the legal-move list only. Fixed 1968-logit head
-//! mapping arrives with the first weights (Phase 1); until then every op is
-//! over `Vec<Move>` legal lists, so an illegal move is unrepresentable.
+//! Current champion: trackb2-s2 PAWN net (`pawn_net`, AVX-512 INT8
+//! kernels) + Mode C persistent PUCT search (`fast_search`, default in
+//! the UCI binary `src/bin/uci.rs`). Bench tools: `infer` (eval timing /
+//! dumps), `puzzles_fast`, `match_fast`. Legacy training/selfplay code
+//! lives in the external archive (see git history).
 
-pub mod audit;
 pub mod board;
 pub mod fast_search;
 pub mod net;
-pub mod openings;
 pub mod pawn_net;
 pub mod policy;
-pub mod prep_common;
 pub mod search;
 
 pub use board::{HistoryBoard, GameOutcome};

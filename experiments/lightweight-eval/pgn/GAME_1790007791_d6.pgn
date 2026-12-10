@@ -1,9 +1,0 @@
-[Event "LiNN self-play"]
-[Site "local"]
-[Date "2026.09.21"]
-[Round "1790007791"]
-[White "LiNN-AB-P2"]
-[Black "LiNN-AB-P2"]
-[Result "1-0"]
-
-1. f4 f5 2. e3 h6 3. Bd3 e5 4. Qh5+ Ke7 5. Qh4+ g5 6. fxg5 d5 7. b3 e4 8. Bb2 exd3 9. Bxh8 dxc2 10. Na3 Kd7 11. Nxc2 Qxg5 12. Qxg5 hxg5 13. Nf3 g4 14. Ne5+ Ke8 15. Nd4 Bc5 16. Nb5 Bb6 17. Rc1 Na6 18. O-O Nh6 19. Bf6 Ba5 20. b4 Bxb4 21. Rxc7 Ng8 22. Bg5 Ne7 23. d4 Rb8 24. Rb1 Nc6 25. Rxb4 Nxe5 26. Nd6+ Kf8 27. Bh6+ Kg8 28. Rg7+ Kh8 29. dxe5 Be6 30. Rbxb7 Rxb7 31. Rxb7 Nc5 32. Rxa7 Nd3 33. Ne8 Nc1 34. Nf6 Ne2+ 35. Kf2 g3+ 36. Kxe2 gxh2 37. Bg7# 1-0

@@ -78,6 +78,8 @@ TRACKB2 DONE (2026-12-10): S1 puzzles 77.30% -> S2 80.56% (champion,
 nets/trackb2.pt) -> S3 79.68% (rejected; WAC-AB 195 vs S2 191 not enough).
 Champion gates: WAC s1 153/AB 191, mini 9/10, blind 7/9, DeepMind puzzles
 s1 80.54% / AB 91.24%, AB match MLE 2536 raw=coded (audit 0/53).
+Searchless match (Rust, 2200-3000): raw 2301 / corrected 2296
+(audit 3/40 lost) vs trackb1 searchless 2265/2263 -> +36/+33 Elo.
 AB2 tight-gate: wash (2542 on trackb1). Soup sweep abandoned (s1 WAC
 154/153/156, no endpoint gain). Next levers: INT8 VNNI kernel, AB2-style
 trigger redesign (drop tight-top2), more data (pool exhausted at strict

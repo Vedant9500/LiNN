@@ -166,8 +166,10 @@ class Engine:
         self.wait_line(lambda l: l == "readyok", timeout=30)
 
     def go(self, board: chess.Board, wtime_ms, btime_ms, winc_ms, binc_ms,
-           on_info, timeout_s):
-        """Play one move; on_info(parsed_info) fires per info line."""
+           on_info, timeout_s, go_override=None):
+        """Play one move; on_info(parsed_info) fires per info line.
+        go_override replaces the clock `go` command (fixed-limit modes:
+        `go nodes/depth/movetime ...`)."""
         # Reconstruct the root position so startpos AND --start-fen games
         # both send the correct `position` command.
         root = board.copy()
@@ -178,7 +180,7 @@ class Engine:
             self.send(f"position startpos moves {moves}" if moves else "position startpos")
         else:
             self.send(f"position fen {root.fen()} moves {moves}" if moves else f"position fen {root.fen()}")
-        self.send(f"go wtime {wtime_ms} btime {btime_ms} winc {winc_ms} binc {binc_ms}")
+        self.send(go_override or f"go wtime {wtime_ms} btime {btime_ms} winc {winc_ms} binc {binc_ms}")
         last_info, infos, deadline = None, 0, time.monotonic() + timeout_s
         while True:
             left = deadline - time.monotonic()
@@ -262,11 +264,46 @@ class RootCandidates:
             return []
 
 
+def _limit_cmd(mode, val):
+    """Fixed-limit `go` command for an engine (None = play the clock)."""
+    val = int(val)
+    if mode == "nodes":
+        return f"go nodes {max(1, val)}"
+    if mode == "depth":
+        return f"go depth {max(1, min(40, val))}"
+    if mode == "movetime":
+        return f"go movetime {max(1, val)}"
+    return None
+
+
 class Game:
     """Owns engines, clocks, state; publishes snapshots to SSE subscribers."""
 
+    # Settings keys the web UI may change (validated in set_settings).
+    SETTING_KEYS = (
+        "clock_min", "inc_sec", "lily_color", "lily_net", "search_mode",
+        "recursive_mode", "d_nodes",
+        "lily_limit_mode", "lily_limit_value", "sf_limit_mode", "sf_limit_value",
+        "sf_threads", "sf_hash", "opening_plies", "opening_seed",
+        "opening_window_cp", "max_plies",
+    )
+
     def __init__(self, cfg):
         self.cfg = cfg
+        self.settings = {
+            "clock_min": cfg["clock_sec"] / 60.0, "inc_sec": cfg["inc_sec"],
+            "lily_color": cfg["lily_color"], "lily_net": Path(cfg["lily_net"]).name,
+            "search_mode": cfg.get("search_mode", "c"),
+            "recursive_mode": cfg.get("recursive_mode", "b0"),
+            "d_nodes": cfg.get("d_nodes", 300_000),
+            "lily_limit_mode": cfg.get("lily_limit_mode", "clock"),
+            "lily_limit_value": cfg.get("lily_limit_value", 400),
+            "sf_limit_mode": cfg.get("sf_limit_mode", "clock"),
+            "sf_limit_value": cfg.get("sf_limit_value", 12),
+            "sf_threads": cfg["sf_threads"], "sf_hash": cfg["sf_hash"],
+            "opening_plies": cfg["opening_plies"], "opening_seed": cfg["opening_seed"],
+            "opening_window_cp": cfg["opening_window_cp"], "max_plies": cfg["max_plies"],
+        }
         self.lock = threading.Lock()
         self.subscribers: list[queue.Queue] = []
         self.stop_event = threading.Event()
@@ -288,8 +325,70 @@ class Game:
                         "opening_plies", "opening_seed", "start_fen")},
             "opening_seed": None,
             "lily_name": "Lily (LiNN)", "sf_name": "Stockfish 19",
+            "settings": dict(self.settings),
             "version": 0,
         }
+
+    def set_settings(self, raw):
+        """Validate/coerce UI settings; store for the NEXT game start.
+        Returns (ok, error). Unknown keys ignored; bad values rejected
+        per-key (previous value kept) rather than failing the batch."""
+        def num(v, lo, hi, cast):
+            if isinstance(v, bool):
+                raise ValueError("bool not allowed")
+            x = cast(v)
+            return max(lo, min(hi, x))
+        spec = {
+            "clock_min": lambda v: num(v, 0.25, 120.0, float),
+            "inc_sec": lambda v: num(v, 0, 120, int),
+            "lily_color": lambda v: v if v in ("w", "b") else (_ for _ in ()).throw(ValueError("color")),
+            "lily_net": lambda v: v if v in ("lily_v2.bin", "lily_v3.bin")
+                and (REPO / "nets" / v).exists() else (_ for _ in ()).throw(ValueError("net")),
+            "search_mode": lambda v: v if v in ("c", "d", "ab") else (_ for _ in ()).throw(ValueError("search")),
+            "recursive_mode": lambda v: v if v in ("b0", "b6", "off") else (_ for _ in ()).throw(ValueError("recursive")),
+            "d_nodes": lambda v: num(v, 1_000, 20_000_000, int),
+            "lily_limit_mode": lambda v: v if v in ("clock", "nodes", "depth", "movetime") else (_ for _ in ()).throw(ValueError("limit mode")),
+            "lily_limit_value": lambda v: num(v, 1, 4_000_000, int),
+            "sf_limit_mode": lambda v: v if v in ("clock", "nodes", "depth", "movetime") else (_ for _ in ()).throw(ValueError("limit mode")),
+            "sf_limit_value": lambda v: num(v, 1, 4_000_000, int),
+            "sf_threads": lambda v: num(v, 1, 16, int),
+            "sf_hash": lambda v: num(v, 1, 1024, int),
+            "opening_plies": lambda v: num(v, 0, 30, int),
+            "opening_seed": lambda v: None if v in (None, "") else num(v, -2**31, 2**31 - 1, int),
+            "opening_window_cp": lambda v: num(v, 0, 500, int),
+            "max_plies": lambda v: num(v, 0, 400, int),
+        }
+        errs = []
+        cleaned = {}
+        for k, fn in spec.items():
+            if k not in raw:
+                continue
+            try:
+                cleaned[k] = fn(raw[k])
+            except Exception:
+                errs.append(k)
+        with self.lock:
+            self.settings.update(cleaned)
+            self.state["settings"] = dict(self.settings)
+        self.publish()
+        return (not errs), ("invalid: " + ",".join(errs) if errs else None)
+
+    def _apply_settings(self):
+        """Merge UI settings into the per-game cfg (called at Start)."""
+        s = self.settings
+        cfg = dict(self.cfg)
+        cfg["clock_sec"] = int(round(s["clock_min"] * 60))
+        cfg["inc_sec"] = s["inc_sec"]
+        cfg["lily_color"] = s["lily_color"]
+        cand = REPO / "nets" / s["lily_net"]
+        if cand.exists():
+            cfg["lily_net"] = str(cand)
+        for k in ("search_mode", "recursive_mode", "d_nodes", "lily_limit_mode",
+                  "lily_limit_value", "sf_limit_mode", "sf_limit_value", "sf_threads",
+                  "sf_hash", "opening_plies", "opening_seed", "opening_window_cp", "max_plies"):
+            cfg[k] = s[k]
+        self.cfg = cfg
+        return cfg
 
     def publish(self):
         with self.lock:
@@ -326,6 +425,7 @@ class Game:
         if self.running():
             return False
         self.stop_event.clear()
+        self._apply_settings()
         self.state = self._fresh_state()
         self.thread = threading.Thread(target=self._play, daemon=True)
         self.thread.start()
@@ -397,10 +497,17 @@ class Game:
         root_cands = RootCandidates(lambda: self.root_board)
         self.root_board = board.copy()
         try:
-            lily = Engine("lily", [str(cfg["lily_bin"])],
-                          env_extra={"LINN_C_DEBUG_ROOT": "1", "LINN_UCI_STATS": "1"},
+            lily_env = {"LINN_C_DEBUG_ROOT": "1", "LINN_UCI_STATS": "1"}
+            if cfg.get("recursive_mode") == "off":
+                lily_env["LINN_C_RECURSIVE_BACKUP"] = "0"
+            elif cfg.get("recursive_mode") == "b6":
+                lily_env["LINN_C_BACKUP_BETA"] = "6"
+            if cfg.get("search_mode") == "d":
+                lily_env["LINN_D_NODES"] = str(cfg.get("d_nodes", 300_000))
+            lily = Engine("lily", [str(cfg["lily_bin"])], env_extra=lily_env,
                           stderr_hook=root_cands.feed)
-            lily.handshake({"Net": str(cfg["lily_net"]), "Hash": "64", "Search": "c"})
+            lily.handshake({"Net": str(cfg["lily_net"]), "Hash": "64",
+                            "Search": cfg.get("search_mode", "c")})
             sf = Engine("stockfish", [str(cfg["sf_bin"])], cwd=str(cfg["sf_cwd"]))
             sf.handshake({"Threads": str(cfg["sf_threads"]), "Hash": str(cfg["sf_hash"])})
             self.engines = {"lily": lily, "stockfish": sf}
@@ -435,7 +542,7 @@ class Game:
                 eng_key, eng = engines[color]
                 with self.lock:
                     rem = dict(self.state["clocks"])
-                if rem[color] <= 0:
+                if rem[color] <= 0 and cfg.get(f"{eng_key}_limit_mode", "clock") == "clock":
                     result = "0-1" if color == "w" else "1-0"
                     termination = f"{'White' if color=='w' else 'Black'} flagged"
                     self._finish(board, result, termination)
@@ -462,12 +569,21 @@ class Game:
                 self.update(thinking=eng_key, fen=board.fen(), turn=color,
                             live={**self.state["live"], eng_key: None})
                 root_cands.reset()
+                limit_mode = cfg.get(f"{eng_key}_limit_mode", "clock")
+                limit_val = cfg.get(f"{eng_key}_limit_value", 0)
+                go_override = _limit_cmd(limit_mode, limit_val)
+                if limit_mode == "movetime":
+                    timeout_s = limit_val / 1000.0 + 30
+                elif limit_mode == "clock":
+                    timeout_s = rem[color] + 20
+                else:  # nodes/depth: generous bound, stop flag still works
+                    timeout_s = rem[color] + 300
                 try:
                     best, last_info, n_infos = eng.go(
                         board,
                         int(rem["w"] * 1000), int(rem["b"] * 1000),
                         int(cfg["inc_sec"] * 1000), int(cfg["inc_sec"] * 1000),
-                        on_info, timeout_s=rem[color] + 20)
+                        on_info, timeout_s=timeout_s, go_override=go_override)
                 except Exception as e:
                     if self.stop_event.is_set():
                         self._finish(board, None, "stopped by user", status="aborted")
@@ -479,9 +595,11 @@ class Game:
 
                 with self.lock:
                     rem_after = rem[color] - think
-                    flagged = rem_after < 0
+                    # Fixed-limit moves don't flag on the nominal clock
+                    # (the clock is display-only in that mode).
+                    flagged = rem_after < 0 and limit_mode == "clock"
                     if not flagged:
-                        self.state["clocks"][color] = rem_after + cfg["inc_sec"]
+                        self.state["clocks"][color] = max(0.0, rem_after + cfg["inc_sec"])
                     clocks_now = dict(self.state["clocks"])
                 if flagged:
                     result = "0-1" if color == "w" else "1-0"
@@ -629,17 +747,52 @@ HTML = r"""<!doctype html>
   #resultbar{display:none;margin:0 18px;padding:10px 14px;border-radius:10px;background:#2c4a2f;border:1px solid var(--acc);font-weight:650}
   .foot{padding:0 18px 18px;color:var(--dim);font-size:12.5px;max-width:1280px;margin:0 auto}
   svg.graph{width:100%;height:90px;background:#ffffff08;border:1px solid var(--line);border-radius:10px;margin-top:14px}
+  details.settings{margin:0 18px 14px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 14px}
+  details.settings summary{cursor:pointer;font-weight:650}
+  .sgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:10px}
+  .sgrid label{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--dim)}
+  .sgrid input,.sgrid select{background:#171a1e;color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font-size:14px}
+  .snote{font-size:12px;color:var(--dim)}
+  .mvsub{font-size:10.5px;color:var(--dim)}
+  #matline{font-size:12.5px;color:var(--dim);margin-top:6px}
 </style>
 <header>
   <h1 id="title">Stockfish 19 vs Lily v3</h1>
   <span class="pill" id="statuspill">idle</span>
   <span class="pill" id="clockpill">10+0</span>
+  <span class="pill" id="elapsedpill">⏱ 0:00.0</span>
   <span style="flex:1"></span>
   <button id="livebtn" disabled>● live</button>
   <button id="stopbtn" disabled>Stop</button>
   <button id="startbtn" class="primary">Start game</button>
 </header>
 <div id="resultbar"></div>
+<details class="settings" id="settingspanel">
+  <summary>⚙ Settings — game clock, search mode, per-move limits, opening (stored server-side, applied on next Start)</summary>
+  <div class="sgrid">
+    <label>Clock minutes<input id="set_clock_min" type="number" step="0.5" min="0.25" max="120"></label>
+    <label>Increment sec<input id="set_inc_sec" type="number" step="1" min="0" max="120"></label>
+    <label>Lily color<select id="set_lily_color"><option value="w">White</option><option value="b">Black</option></select></label>
+    <label>Lily net<select id="set_lily_net"><option value="lily_v3.bin">lily_v3.bin</option><option value="lily_v2.bin">lily_v2.bin</option></select></label>
+    <label>Lily search<select id="set_search_mode"><option value="c">Mode C (PUCT)</option><option value="d">Mode D (student AB)</option><option value="ab">AB</option></select></label>
+    <label>Mode C backup<select id="set_recursive_mode"><option value="b0">recursive β0 (default)</option><option value="b6">recursive β6</option><option value="off">classic mean</option></select></label>
+    <label>Mode D node cap<input id="set_d_nodes" type="number" step="50000" min="1000"></label>
+    <label>Lily per-move limit<select id="set_lily_limit_mode"><option value="clock">clock</option><option value="nodes">nodes</option><option value="depth">depth</option><option value="movetime">movetime ms</option></select></label>
+    <label>Lily limit value<input id="set_lily_limit_value" type="number" min="1"></label>
+    <label>SF per-move limit<select id="set_sf_limit_mode"><option value="clock">clock</option><option value="nodes">nodes</option><option value="depth">depth</option><option value="movetime">movetime ms</option></select></label>
+    <label>SF limit value<input id="set_sf_limit_value" type="number" min="1"></label>
+    <label>SF threads<input id="set_sf_threads" type="number" min="1" max="16"></label>
+    <label>SF hash MB<input id="set_sf_hash" type="number" min="1" max="1024"></label>
+    <label>Opening plies<input id="set_opening_plies" type="number" min="0" max="30"></label>
+    <label>Opening seed (blank = random)<input id="set_opening_seed" type="number"></label>
+    <label>Opening window cp<input id="set_opening_window_cp" type="number" min="0" max="500"></label>
+    <label>Max plies (0 = unlimited)<input id="set_max_plies" type="number" min="0" max="400"></label>
+  </div>
+  <div style="margin-top:10px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+    <button id="applysettings" class="primary">Apply settings</button>
+    <span class="snote" id="settingsnote">Engines respawn with these options on the next Start; a running game is unaffected.</span>
+  </div>
+</details>
 <main>
   <section>
     <div class="boardwrap">
@@ -650,6 +803,7 @@ HTML = r"""<!doctype html>
       <div class="clock" id="clockw"><div class="who" id="whowho">White</div><div class="t" id="tw">10:00.0</div></div>
       <div class="clock" id="clockb"><div class="who" id="bhwho">Black</div><div class="t" id="tb">10:00.0</div></div>
     </div>
+    <div id="matline"></div>
     <svg class="graph" id="graph" viewBox="0 0 600 90" preserveAspectRatio="none"></svg>
   </section>
   <section>
@@ -679,6 +833,7 @@ const GLYPH={w:{k:'♔',q:'♕',r:'♖',b:'♗',n:'♘',p:'♙'},b:{k:'♚',q:'�
 let S=null, viewPly=null, anchor=null;
 const fmtClock=s=>{s=Math.max(0,s);const m=Math.floor(s/60),ss=s-m*60;return m+':'+ss.toFixed(1).padStart(4,'0')};
 const fmtInt=n=>n==null?'—':Number(n).toLocaleString('en-US');
+function materialOf(fen){const V={p:1,n:3,b:3,r:5,q:9};let s=0;for(const ch of (fen.split(' ')[0]||'')){const l=ch.toLowerCase();if(l in V)s+=(ch===l?-V[l]:V[l]);}return s;}
 function scoreStr(i){if(!i||i.score_val==null)return'—';return i.score_type==='mate'?('mate '+i.score_val):(i.score_val>0?'+':'')+i.score_val+' cp';}
 function engineCard(key,name,info,moves){
   const last=[...moves].reverse().find(m=>m.engine===key);
@@ -694,6 +849,9 @@ function engineCard(key,name,info,moves){
   row('time / move',d&&d.time_ms!=null?(d.time_ms/1000).toFixed(1)+' s':(last?last.think_ms/1000+' s':null));
   if(key==='lily'){row('sims (root visits)',fmtInt(ex.lily_sims));row('tree arena',fmtInt(ex.lily_tree));row('cache hits',fmtInt(ex.lily_hits));row('Q (win prob)',ex.lily_q!=null?ex.lily_q.toFixed(3):null);}
   row('hashfull',d&&d.hashfull!=null?(d.hashfull>100?(d.hashfull/10)+'%':d.hashfull+'%'):null);
+  const em=moves.filter(m=>m.engine===key);
+  if(em.length){row('avg think',(em.reduce((a,m)=>a+m.think_ms,0)/em.length/1000).toFixed(1)+' s/move');
+    row('total nodes',fmtInt(em.reduce((a,m)=>a+(m.info?m.info.nodes||0:0),0)));}
   let cands='';
   if(key==='lily'&&last&&last.root_candidates&&last.root_candidates.length){
     const top=last.root_candidates.slice(0,6),mx=top[0].visits||1;
@@ -758,6 +916,9 @@ function render(){
   const frac=50+50*Math.tanh(cp/600)/Math.tanh(1000/600)*0.92;
   $('evalfill').style.height=Math.max(2,Math.min(98,frac))+'%';
   $('evalfill').parentElement.title='Eval (White): '+(S.last_score_mate!=null?('mate '+S.last_score_mate):cp+' cp');
+  renderSettings();
+  const mat=materialOf(fen);
+  $('matline').textContent='Material: '+(mat===0?'level':(mat>0?'+':'')+mat+' pawn units (White)')+' · halfmove clock '+((fen.split(' ')[4])??'—');
   $('card-lily').innerHTML=engineCard('lily',S.lily_name,S.live.lily,S.moves);
   $('card-stockfish').innerHTML=engineCard('stockfish',S.sf_name,S.live.stockfish,S.moves);
   const tb=$('movebody');tb.innerHTML='';
@@ -766,7 +927,7 @@ function render(){
     const w=S.moves[i],bl=S.moves[i+1];
     tr.innerHTML=`<td class="n">${i/2+1}.</td>`;
     const sel=viewPly;
-    const mk=(m,idx)=>{const td=document.createElement('td');td.className='mv'+(sel===idx?' sel':'');td.textContent=m.san;td.title=`${m.engine} · ${m.uci} · ${(m.think_ms/1000).toFixed(1)}s`;td.onclick=()=>{viewPly=idx;render();};return td;};
+    const mk=(m,idx)=>{const td=document.createElement('td');td.className='mv'+(sel===idx?' sel':'');td.innerHTML=m.san+`<br><span class="mvsub">${(m.think_ms/1000).toFixed(1)}s · ⏱${m.clock_after}s</span>`;td.title=`${m.engine} · ${m.uci} · ${(m.think_ms/1000).toFixed(1)}s`;td.onclick=()=>{viewPly=idx;render();};return td;};
     tr.appendChild(mk(w,i)); tr.appendChild(bl?mk(bl,i+1):document.createElement('td'));
     tb.appendChild(tr);
   }
@@ -801,8 +962,34 @@ function tickClocks(){
   $('clockw').classList.toggle('active',S.status==='playing'&&S.turn==='w');
   $('clockb').classList.toggle('active',S.status==='playing'&&S.turn==='b');
   $('clockw').classList.toggle('low',w<30); $('clockb').classList.toggle('low',b<30);
+  const ep=$('elapsedpill');
+  if(ep&&S.started_at&&S.status==='playing')ep.textContent='⏱ '+fmtClock(Math.max(0,(Date.now()-Date.parse(S.started_at))/1000));
 }
 setInterval(tickClocks,100);
+// ---- settings panel (applies on next Start) ----
+let settingsDirty=false;
+const SETNUM=['clock_min','inc_sec','d_nodes','lily_limit_value','sf_limit_value','sf_threads','sf_hash','opening_plies','opening_window_cp','max_plies'];
+const SETSEL=['lily_color','lily_net','search_mode','recursive_mode','lily_limit_mode','sf_limit_mode'];
+function renderSettings(){
+  if(!S||!S.settings||settingsDirty)return;
+  const st=S.settings;
+  for(const k of SETNUM){const el=$('set_'+k);if(el)el.value=st[k]??'';}
+  for(const k of SETSEL){const el=$('set_'+k);if(el)el.value=st[k]??'';}
+  const sd=$('set_opening_seed');if(sd)sd.value=st.opening_seed??'';
+}
+const spanEl=document.getElementById('settingspanel');
+if(spanEl){spanEl.addEventListener('input',()=>{settingsDirty=true;});spanEl.addEventListener('change',()=>{settingsDirty=true;});}
+$('applysettings').onclick=async()=>{
+  const st={};
+  for(const k of SETNUM){const v=$('set_'+k).value;if(v!=='')st[k]=parseFloat(v);}
+  for(const k of SETSEL)st[k]=$('set_'+k).value;
+  const sv=$('set_opening_seed').value; st.opening_seed=sv===''?null:parseInt(sv,10);
+  const r=await fetch('/control',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'settings',settings:st})});
+  const j=await r.json().catch(()=>({}));
+  settingsDirty=false;
+  $('settingsnote').textContent=j.ok?'Saved ✓ (applies on next Start).':'Rejected: '+(j.error||r.status)+' — previous settings kept.';
+  if(S&&j.settings){S.settings=j.settings;renderSettings();}
+};
 $('startbtn').onclick=async()=>{viewPly=null;await fetch('/control',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'start'})});};
 $('stopbtn').onclick=async()=>{await fetch('/control',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'stop'})});};
 $('livebtn').onclick=()=>{viewPly=null;render();};
@@ -880,6 +1067,10 @@ class Handler(BaseHTTPRequestHandler):
         elif action == "stop":
             g.stop()
             self._json({"ok": True})
+        elif action == "settings":
+            ok, err = g.set_settings(body.get("settings") or {})
+            self._json({"ok": ok, "error": err, "settings": g.snapshot().get("settings")},
+                       code=200 if ok else 400)
         else:
             self._json({"error": f"unknown action {action!r}"}, 400)
 
@@ -926,6 +1117,9 @@ def main():
         "opening_plies": args.opening_plies, "opening_seed": args.opening_seed,
         "opening_depth": args.opening_depth, "opening_window_cp": args.opening_window_cp,
         "start_fen": args.start_fen,
+        "search_mode": "c", "recursive_mode": "b0", "d_nodes": 300_000,
+        "lily_limit_mode": "clock", "lily_limit_value": 400,
+        "sf_limit_mode": "clock", "sf_limit_value": 12,
     }
     game = Game(cfg)
     server = ThreadingHTTPServer((args.host, args.port), Handler)

@@ -28,7 +28,7 @@ body{
   background:#14171bd9;backdrop-filter:blur(10px);
   border-bottom:1px solid var(--line);
 }
-.header-inner{display:flex;gap:14px;align-items:center;flex-wrap:wrap;padding-top:12px;padding-bottom:12px}
+.header-inner{position:relative;display:flex;gap:14px;align-items:center;flex-wrap:wrap;padding-top:12px;padding-bottom:12px}
 .title-group{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 header h1{font-size:19px;margin:0;font-weight:700;letter-spacing:.01em}
 header h1 .vs{color:var(--faint);font-weight:500;font-size:14px}
@@ -50,14 +50,16 @@ button:disabled{opacity:.38;cursor:default}
 button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
 button.primary{background:var(--acc);color:#10140d;font-weight:700;border-color:var(--acc)}
 button.primary:hover:not(:disabled){background:#9bd162;border-color:#9bd162}
+#settingsbtn.on{background:#343e4a;border-color:var(--acc);color:#fff}
 
 /* ---------- layout ---------- */
 main{
   display:grid;grid-template-columns:minmax(320px,560px) 1fr;gap:20px;
-  align-items:start;padding:6px 0 18px;
+  padding:14px 0 18px;
 }
 @media(max-width:980px){main{grid-template-columns:1fr}}
-.boardcol{min-width:0}
+.boardcol{min-width:0;display:flex;flex-direction:column;gap:10px}
+.boardwrap{flex:none}
 .sidecol{min-width:0;display:flex;flex-direction:column;gap:14px}
 .card{
   background:linear-gradient(180deg,var(--card2),var(--card));
@@ -99,20 +101,24 @@ main{
 .P-w{color:#fdfdf8;text-shadow:0 0 2px #000,1px 0 1px #000,-1px 0 1px #000,0 1px 1px #000,0 -1px 1px #000,0 2px 3px #000a}
 .P-b{color:#151515;text-shadow:0 0 2px #fff8,0 1px 1px #fff6}
 
-/* ---------- clocks ---------- */
-.clocks{display:flex;gap:10px;margin-top:12px}
-.clock{
-  flex:1;background:linear-gradient(180deg,var(--card2),var(--card));
-  border:1px solid var(--line);border-radius:12px;padding:9px 14px;
+/* ---------- player bars + clocks (standard: name bar hugging each board edge,
+   clock at the right end; JS flex order flips them with board orientation) ---------- */
+.playerbar{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:7px 14px;border:1px solid var(--line);border-radius:12px;
+  background:linear-gradient(180deg,var(--card2),var(--card));
   transition:border-color .2s,box-shadow .2s;
 }
-.clock .who{font-size:11.5px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;font-weight:600}
-.clock .t{font:650 27px/1.15 ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums}
-.clock.active{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc),0 0 18px #8bc34a33}
-.clock.low .t{color:var(--red)}
-#matline{font-size:12.5px;color:var(--dim);margin-top:9px;font-variant-numeric:tabular-nums}
+.playerbar .pname{font-size:14px;font-weight:650;display:flex;align-items:center;gap:9px;min-width:0}
+.playerbar .pname::before{content:"";width:13px;height:13px;border-radius:50%;flex:none}
+#clockw .pname::before{background:#f2efe4;border:1px solid #00000066}
+#clockb .pname::before{background:#17181a;border:1px solid #ffffff55}
+.playerbar .clockt{font:650 24px/1.15 ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums}
+.playerbar.active{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc),0 0 18px #8bc34a33}
+.playerbar.low .clockt{color:var(--red)}
+#matline{font-size:12.5px;color:var(--dim);font-variant-numeric:tabular-nums}
 .graphcard{
-  margin-top:12px;background:linear-gradient(180deg,var(--card2),var(--card));
+  background:linear-gradient(180deg,var(--card2),var(--card));
   border:1px solid var(--line);border-radius:var(--radius);padding:12px 14px;box-shadow:var(--shadow);
 }
 svg.graph{width:100%;height:92px;display:block;margin-top:8px;background:#ffffff06;border:1px solid var(--line-soft);border-radius:9px}
@@ -134,8 +140,10 @@ svg.graph{width:100%;height:92px;display:block;margin-top:8px;background:#ffffff
 .cands .bar i{display:block;height:100%;background:var(--acc);border-radius:4px}
 .cands .row.chosen{color:var(--acc);font-weight:700}
 
-/* ---------- moves ---------- */
-.moves-scroll{max-height:440px;overflow-y:auto;margin:0 -6px;padding:0 6px}
+/* ---------- moves (top of sidebar, flexes to fill the column height) ---------- */
+.movescard{display:flex;flex-direction:column;flex:1 1 auto;min-height:280px}
+.moves-scroll{flex:1;overflow-y:auto;min-height:120px;margin:0 -6px;padding:0 6px}
+@media(max-width:980px){.movescard{flex:none}.moves-scroll{flex:none;max-height:380px}}
 table.moves{border-collapse:collapse;font:13.5px ui-monospace,SFMono-Regular,Menlo,monospace;width:100%;font-variant-numeric:tabular-nums}
 table.moves td{padding:4px 9px;border-bottom:1px solid #ffffff0d;vertical-align:top}
 table.moves .n{color:var(--faint);width:36px;text-align:right}
@@ -146,11 +154,19 @@ table.moves td.sel{background:#d8b24a2e;box-shadow:inset 0 0 0 1px #d8b24a55}
 #movedetail:empty{display:none}
 #movedetail .pv{border-top:1px solid var(--line-soft);padding-top:8px}
 
-/* ---------- settings ---------- */
-details.settings{margin:16px 0 14px;padding:6px 16px}
-details.settings summary{cursor:pointer;font-weight:700;font-size:14.5px;padding:8px 0}
-details.settings summary .summary-note{color:var(--dim);font-weight:450;font-size:12.5px}
-details.settings summary:hover{color:#fff}
+/* ---------- settings (dropdown panel anchored under the header; toggled
+   by the ⚙ button, overlays content instead of pushing it down) ---------- */
+.settings{
+  position:absolute;top:calc(100% + 10px);right:0;z-index:60;
+  width:min(780px,calc(100vw - 32px));
+  max-height:calc(100vh - 90px);overflow-y:auto;
+  padding:14px 18px 10px;
+}
+.settings[hidden]{display:none}
+.settings-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:12px}
+.settings-head h2{margin:0;font-size:16px}
+#settingsclose{padding:4px 10px;line-height:1.2;flex:none}
+@media(max-width:640px){.settings{left:0;right:0;width:auto}}
 .sgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:11px 14px;margin-top:8px}
 .sgrid label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--dim);font-weight:550}
 .sgrid input,.sgrid select{
@@ -161,7 +177,4 @@ details.settings summary:hover{color:#fff}
 .settings-actions{margin-top:13px;display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding-bottom:8px}
 .snote{font-size:12.5px;color:var(--dim)}
 
-/* ---------- footer ---------- */
-.foot{padding:2px 2px 22px;color:var(--faint);font-size:12.5px;max-width:980px}
-.foot code{background:#ffffff10;border:1px solid #ffffff14;border-radius:4px;padding:0 4px;font-size:11.5px}
 ::selection{background:#8bc34a55}

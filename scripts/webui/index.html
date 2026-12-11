@@ -18,18 +18,19 @@
         <span class="pill" id="elapsedpill">⏱ 0:00.0</span>
       </div>
       <div class="actions">
+        <button id="settingsbtn" title="Game settings">⚙ Settings</button>
         <button id="livebtn" disabled>● live</button>
         <button id="stopbtn" disabled>Stop</button>
         <button id="startbtn" class="primary">Start game</button>
       </div>
-    </div>
-  </header>
-
-  <div class="wrap">
-    <div id="resultbar"></div>
-
-    <details class="settings card" id="settingspanel">
-      <summary>⚙ Settings <span class="summary-note">game clock · search mode · per-move limits · opening — applied on next Start</span></summary>
+    <div class="settings card" id="settingspanel" hidden>
+      <div class="settings-head">
+        <div>
+          <h2>⚙ Settings</h2>
+          <div class="snote">Game clock · search mode · per-move limits · opening — applied on next Start</div>
+        </div>
+        <button id="settingsclose" title="Close settings (Esc)">✕</button>
+      </div>
       <div class="sgrid">
         <label>Clock minutes<input id="set_clock_min" type="number" step="0.5" min="0.25" max="120"></label>
         <label>Increment sec<input id="set_inc_sec" type="number" step="1" min="0" max="120"></label>
@@ -53,30 +54,32 @@
         <button id="applysettings" class="primary">Apply settings</button>
         <span class="snote" id="settingsnote">Engines respawn with these options on the next Start; a running game is unaffected.</span>
       </div>
-    </details>
+    
+    </div>
+    </div>
+  </header>
+
+  <div class="wrap">
+    <div id="resultbar"></div>
+
+
 
     <main>
       <section class="boardcol">
-        <div class="boardwrap">
+        <div class="playerbar" id="clockb"><span class="pname" id="bhwho">Black</span><span class="clockt" id="tb">10:00.0</span></div>
+        <div class="boardwrap" id="boardwrap">
           <div class="evalbar" title="Evaluation (White perspective)"><div class="w" id="evalfill" style="height:50%"></div><div class="mid"></div></div>
           <div class="board" id="board"></div>
         </div>
-        <div class="clocks">
-          <div class="clock" id="clockw"><div class="who" id="whowho">White</div><div class="t" id="tw">10:00.0</div></div>
-          <div class="clock" id="clockb"><div class="who" id="bhwho">Black</div><div class="t" id="tb">10:00.0</div></div>
-        </div>
+        <div class="playerbar" id="clockw"><span class="pname" id="whowho">White</span><span class="clockt" id="tw">10:00.0</span></div>
         <div id="matline"></div>
-        <div class="graphcard">
+        <div class="graphcard" id="graphcard">
           <div class="cardlabel">Evaluation <span>(White perspective, ±1000 cp)</span></div>
           <svg class="graph" id="graph" viewBox="0 0 600 90" preserveAspectRatio="none"></svg>
         </div>
       </section>
 
       <section class="sidecol">
-        <div class="panels">
-          <div class="card engine" id="card-lily"></div>
-          <div class="card engine" id="card-stockfish"></div>
-        </div>
         <div class="card movescard">
           <h2 class="cardtitle">Moves <span class="sub" id="movesub">click a move to inspect that position</span></h2>
           <div class="moves-scroll">
@@ -84,18 +87,12 @@
           </div>
           <div id="movedetail"></div>
         </div>
+        <div class="panels">
+          <div class="card engine" id="card-lily"></div>
+          <div class="card engine" id="card-stockfish"></div>
+        </div>
       </section>
     </main>
-
-    <p class="foot">
-      Clocks are real (10+0 by default, <code>go wtime/btime</code> — no fixed depth/time per move).
-      Games start from a preplayed opening sampled from Stockfish MultiPV (<code>--opening-plies</code>, seed in the PGN header)
-      or an arbitrary <code>--start-fen</code>, so repeated games differ like real engine matches.
-      Lily: Mode C persistent PUCT; <b>depth</b> = PV depth, <b>nodes</b> = NN evals this move,
-      <b>score</b> = 400·logit(root-edge win prob Q) (shown as centipawns for comparability),
-      sims = root visits, tree = persistent-tree arena size. Stockfish: standard UCI info.
-      Eval bar/graph use the side-to-move score converted to White's perspective, clamped ±1000cp.
-    </p>
   </div>
 </body>
 </html>

@@ -5,6 +5,10 @@ const $=id=>document.getElementById(id);
 // (outline glyphs ♔♙… wash out on light squares).
 const GLYPH={w:{k:'♚',q:'♛',r:'♜',b:'♝',n:'♞',p:'♟'},b:{k:'♚',q:'♛',r:'♜',b:'♝',n:'♞',p:'♟'}};
 let S=null, viewPly=null, anchor=null;
+// Result banner auto-dismiss: shown for RESULT_HIDE_MS after a result appears,
+// then hidden until the state key changes (new result / new game).
+const RESULT_HIDE_MS=5000;
+let resultKey=null, resultTimer=null, resultDismissed=null;
 const fmtClock=s=>{s=Math.max(0,s);const m=Math.floor(s/60),ss=s-m*60;return m+':'+ss.toFixed(1).padStart(4,'0')};
 const fmtInt=n=>n==null?'—':Number(n).toLocaleString('en-US');
 function materialOf(fen){const V={p:1,n:3,b:3,r:5,q:9};let s=0;for(const ch of (fen.split(' ')[0]||'')){const l=ch.toLowerCase();if(l in V)s+=(ch===l?-V[l]:V[l]);}return s;}
@@ -79,12 +83,28 @@ function render(){
   $('livebtn').disabled=viewPly==null;
   const rb=$('resultbar');
   if(S.result||S.status==='finished'||S.status==='aborted'||S.status==='error'){
-    rb.style.display='block';
-    rb.textContent=`${S.result||''} ${S.termination||''}`.trim()+(S.pgn_path?` · PGN: ${S.pgn_path}`:'');
-  }else rb.style.display='none';
+    const key=[S.status,S.result,S.termination,S.pgn_path].join('|');
+    if(key!==resultKey){resultKey=key;resultDismissed=null;if(resultTimer){clearTimeout(resultTimer);resultTimer=null;}}
+    if(resultDismissed===key){
+      rb.style.display='none';
+    }else{
+      rb.style.display='block';
+      rb.textContent=`${S.result||''} ${S.termination||''}`.trim()+(S.pgn_path?` · PGN: ${S.pgn_path}`:'');
+      if(!resultTimer)resultTimer=setTimeout(()=>{resultTimer=null;resultDismissed=resultKey;const el=$('resultbar');if(el)el.style.display='none';},RESULT_HIDE_MS);
+    }
+  }else{
+    resultKey=null; resultDismissed=null;
+    if(resultTimer){clearTimeout(resultTimer);resultTimer=null;}
+    rb.style.display='none';
+  }
   const whiteIsLily=S.config.lily_color==='w';
   $('whowho').textContent=(whiteIsLily?'White · Lily':'White · Stockfish');
   $('bhwho').textContent=(whiteIsLily?'Black · Stockfish':'Black · Lily');
+  // Player bars hug the board edges (standard GUI layout): top bar shows the
+  // color at the top, bottom bar Lily's color; flex order flips with orientation.
+  const topBar=whiteIsLily?$('clockb'):$('clockw'), botBar=whiteIsLily?$('clockw'):$('clockb');
+  topBar.style.order=1; $('boardwrap').style.order=2; botBar.style.order=3;
+  $('matline').style.order=4; $('graphcard').style.order=5;
   let lastUci=null,fen=S.fen;
   if(viewPly!=null){const m=S.moves[viewPly];if(m){fen=m.fen_after;lastUci=m.uci;}}
   else if(S.moves.length)lastUci=S.moves[S.moves.length-1].uci;
@@ -156,6 +176,14 @@ function renderSettings(){
 }
 const spanEl=document.getElementById('settingspanel');
 if(spanEl){spanEl.addEventListener('input',()=>{settingsDirty=true;});spanEl.addEventListener('change',()=>{settingsDirty=true;});}
+// Settings dropdown: gear button toggles; ✕ / Esc / outside click closes.
+function setSettingsOpen(open){if(spanEl)spanEl.hidden=!open;const sb=$('settingsbtn');if(sb)sb.classList.toggle('on',open);}
+const sbtn=$('settingsbtn');
+if(sbtn)sbtn.onclick=e=>{e.stopPropagation();setSettingsOpen(spanEl.hidden);};
+const sclose=$('settingsclose');
+if(sclose)sclose.onclick=e=>{e.stopPropagation();setSettingsOpen(false);};
+document.addEventListener('click',e=>{if(spanEl&&!spanEl.hidden&&!spanEl.contains(e.target))setSettingsOpen(false);});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')setSettingsOpen(false);});
 $('applysettings').onclick=async()=>{
   const st={};
   for(const k of SETNUM){const v=$('set_'+k).value;if(v!=='')st[k]=parseFloat(v);}

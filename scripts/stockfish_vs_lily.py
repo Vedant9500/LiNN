@@ -13,6 +13,11 @@ Design notes:
     winc/binc` with the real remaining clocks. Stockfish manages its own
     clock; Lily converts the clock to an NN-eval budget with a hard
     deadline (see src/bin/uci.rs `budget_for`).
+  * Games start from a preplayed state, like real engine matches:
+    `--opening-plies` plies sampled from Stockfish MultiPV top moves
+    (seeded via `--opening-seed`, recorded in the PGN header), or an
+    arbitrary `--start-fen`. Plain startpos repeats identically every
+    game because both engines are deterministic.
   * Lily (Mode C) extras parsed from its info lines: lily_sims (root
     visits this move), lily_tree (persistent-tree arena nodes), lily_hits
     (NN-cache hits), lily_q (root-edge win probability; `score cp` is
@@ -26,6 +31,7 @@ import copy
 import json
 import os
 import queue
+import random
 import re
 import subprocess
 import sys
@@ -162,8 +168,16 @@ class Engine:
     def go(self, board: chess.Board, wtime_ms, btime_ms, winc_ms, binc_ms,
            on_info, timeout_s):
         """Play one move; on_info(parsed_info) fires per info line."""
+        # Reconstruct the root position so startpos AND --start-fen games
+        # both send the correct `position` command.
+        root = board.copy()
+        while root.move_stack:
+            root.pop()
         moves = " ".join(m.uci() for m in board.move_stack)
-        self.send(f"position startpos moves {moves}" if moves else "position startpos")
+        if root.fen() == chess.STARTING_FEN:
+            self.send(f"position startpos moves {moves}" if moves else "position startpos")
+        else:
+            self.send(f"position fen {root.fen()} moves {moves}" if moves else f"position fen {root.fen()}")
         self.send(f"go wtime {wtime_ms} btime {btime_ms} winc {winc_ms} binc {binc_ms}")
         last_info, infos, deadline = None, 0, time.monotonic() + timeout_s
         while True:
@@ -270,7 +284,9 @@ class Game:
             "moves": [], "last_score_white_cp": 0, "last_score_mate": None,
             "pgn_path": None, "json_path": None, "started_at": None,
             "config": {k: self.cfg[k] for k in
-                       ("lily_color", "clock_sec", "inc_sec", "sf_threads", "max_plies")},
+                       ("lily_color", "clock_sec", "inc_sec", "sf_threads", "max_plies",
+                        "opening_plies", "opening_seed", "start_fen")},
+            "opening_seed": None,
             "lily_name": "Lily (LiNN)", "sf_name": "Stockfish 19",
             "version": 0,
         }
@@ -320,9 +336,64 @@ class Game:
         for e in self.engines.values():
             e.kill()
 
+    def _play_opening(self, board, sf):
+        """Play `--opening-plies` preplayed plies sampled from Stockfish's
+        MultiPV top moves (uniform among moves within --opening-window cp
+        of its best), so repeated games diverge like real engine matches
+        instead of replaying the identical deterministic startpos game.
+        Returns the effective seed used. No-op for --start-fen games or
+        when opening_plies == 0; any sampling failure just stops early."""
+        cfg = self.cfg
+        seed = cfg["opening_seed"] if cfg["opening_seed"] is not None else \
+            (time.time_ns() ^ (os.getpid() << 16)) % (2 ** 31)
+        n = cfg["opening_plies"]
+        if not n or cfg.get("start_fen"):
+            return None
+        rng = random.Random(seed)
+        def cp_of(c):
+            typ, val = c[0], c[1]
+            if typ == "mate":
+                return (1 if val > 0 else -1) * (100_000 - abs(val) * 100)
+            return val
+        try:
+            sf.send("setoption name MultiPV value 5")
+            for _ in range(n):
+                if board.is_game_over():
+                    break
+                moves = " ".join(m.uci() for m in board.move_stack)
+                sf.send(f"position startpos moves {moves}" if moves else "position startpos")
+                sf.send(f"go depth {cfg['opening_depth']}")
+                cands = {}
+                deadline = time.monotonic() + 15
+                while True:
+                    line = sf.out_q.get(timeout=max(0.1, deadline - time.monotonic()))
+                    sf.pump_stderr()
+                    if line is None:
+                        raise RuntimeError("stockfish closed stdout during opening")
+                    if line.startswith("bestmove"):
+                        break
+                    if line.startswith("info "):
+                        p = parse_info(line)
+                        if p and p.get("pv_uci") and "multipv" in p and "score_val" in p:
+                            cands[p["multipv"]] = (p.get("score_type"), p["score_val"], p["pv_uci"][0])
+                if not cands:
+                    break
+                vals = {k: cp_of(v) for k, v in cands.items()}
+                best = max(vals.values())
+                pool = [cands[k][2] for k in cands if vals[k] >= best - cfg["opening_window_cp"]]
+                board.push_uci(rng.choice(pool))
+        except Exception as e:
+            print(f"[opening] sampling stopped early: {e}", flush=True)
+        finally:
+            try:
+                sf.send("setoption name MultiPV value 1")
+            except Exception:
+                pass
+        return seed
+
     def _play(self):
         cfg = self.cfg
-        board = chess.Board()
+        board = chess.Board(cfg["start_fen"]) if cfg.get("start_fen") else chess.Board()
         root_cands = RootCandidates(lambda: self.root_board)
         self.root_board = board.copy()
         try:
@@ -337,13 +408,15 @@ class Game:
                 self.state["lily_name"] = f"Lily · {lily.id_name} ({Path(cfg['lily_net']).name})"
                 self.state["sf_name"] = f"{sf.id_name}"
             lily.send("ucinewgame"); sf.send("ucinewgame")
+            opening_seed = self._play_opening(board, sf)
         except Exception as e:
             self._finish(board, None, f"engine setup failed: {e}", status="error")
             return
 
         engines = {cfg["lily_color"]: ("lily", self.engines["lily"]),
                    ("b" if cfg["lily_color"] == "w" else "w"): ("stockfish", self.engines["stockfish"])}
-        self.update(status="playing", started_at=datetime.now().isoformat(timespec="seconds"))
+        self.update(status="playing", started_at=datetime.now().isoformat(timespec="seconds"),
+                    opening_seed=opening_seed, fen=board.fen())
         result, termination = None, None
         try:
             while not self.stop_event.is_set():
@@ -482,6 +555,8 @@ class Game:
             "TimeControl": f"{int(self.cfg['clock_sec'])}+{self.cfg['inc_sec']}",
             "Result": result or "*",
         })
+        if self.state.get("opening_seed") is not None:
+            game.headers["OpeningSeed"] = str(self.state["opening_seed"])
         pgn_path = str(base) + ".pgn"
         Path(pgn_path).write_text(str(game) + "\n")
         snap = self.snapshot()
@@ -591,6 +666,8 @@ HTML = r"""<!doctype html>
 </main>
 <p class="foot">
   Clocks are real (10+0 by default, `go wtime/btime` — no fixed depth/time per move).
+  Games start from a preplayed opening sampled from Stockfish MultiPV (`--opening-plies`, seed in the PGN header)
+  or an arbitrary `--start-fen`, so repeated games differ like real engine matches.
   Lily: Mode C persistent PUCT; <b>depth</b> = PV depth, <b>nodes</b> = NN evals this move,
   <b>score</b> = 400·logit(root-edge win prob Q) (shown as centipawns for comparability),
   sims = root visits, tree = persistent-tree arena size. Stockfish: standard UCI info.
@@ -822,6 +899,15 @@ def main():
     ap.add_argument("--sf-threads", type=int, default=1)
     ap.add_argument("--sf-hash", type=int, default=16)
     ap.add_argument("--max-plies", type=int, default=0, help="0 = unlimited (smoke tests)")
+    ap.add_argument("--opening-plies", type=int, default=8,
+                    help="preplayed opening plies sampled from Stockfish MultiPV before engines start (default 8; 0 = plain startpos)")
+    ap.add_argument("--opening-seed", type=int, default=None,
+                    help="seed for opening sampling (default: random per game; same seed = same opening)")
+    ap.add_argument("--opening-depth", type=int, default=8, help="Stockfish depth for opening sampling")
+    ap.add_argument("--opening-window-cp", type=int, default=60,
+                    help="sample uniformly among MultiPV moves within this many cp of SF's best")
+    ap.add_argument("--start-fen", default=None,
+                    help="start from this FEN (a preplayed state) instead of startpos; disables opening sampling")
     ap.add_argument("--outdir", type=Path, default=REPO / "games")
     ap.add_argument("--no-autostart", action="store_true", help="wait for the Start button")
     args = ap.parse_args()
@@ -837,6 +923,9 @@ def main():
         "lily_color": "w" if args.lily_color == "white" else "b",
         "clock_sec": int(args.minutes * 60), "inc_sec": args.inc_sec,
         "max_plies": args.max_plies, "outdir": args.outdir,
+        "opening_plies": args.opening_plies, "opening_seed": args.opening_seed,
+        "opening_depth": args.opening_depth, "opening_window_cp": args.opening_window_cp,
+        "start_fen": args.start_fen,
     }
     game = Game(cfg)
     server = ThreadingHTTPServer((args.host, args.port), Handler)

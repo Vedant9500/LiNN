@@ -34,6 +34,14 @@
   `400*logit(Q)` of the root edge, `nodes` = NN evals this move,
   `depth` = PV depth). `LINN_C_DEBUG_ROOT=1` dumps per-root-move
   visits/Q/prior to stderr; `LINN_UCI_STATS=1` adds a per-move stats line.
+- **Mode D** (`Search=d` UCI option / `LINN_SEARCH=d`, `--mode=d` in
+  puzzles_fast/match_fast): iterative-deepening PVS student AB
+  (`search_d` in `src/fast_search.rs`), 1 PAWN eval at root for ordering.
+  Student eval is currently the material+PST placeholder
+  (`student_eval_cp`); the trained mini-PAWN (dim96/L6 run
+  `/mnt/games/lily_v3/runs/mini96-l6`, log `runs-mini96.log`) drops in via
+  `LINN_D_STUDENT=1` with the mini net loaded as the engine net.
+  `LINN_D_NODES` caps student nodes. Mode C remains the default/champion.
 - Stockfish-vs-Lily watchable match (10-min rapid etc.):
   `scripts/stockfish_vs_lily.py` (stdlib web UI + UCI runner, see its
   `--help`). Defaults: Lily White, Stockfish 19 at the path above,

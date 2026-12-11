@@ -36,7 +36,7 @@ struct Sf {
 }
 
 impl Sf {
-    fn spawn(path: &str, level: i32) -> Sf {
+    fn spawn(path: &str, level: i32, sf_nodes: u64) -> Sf {
         let mut child = Command::new(path)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
             .spawn().unwrap_or_else(|e| panic!("spawn stockfish {path}: {e}"));
@@ -45,8 +45,14 @@ impl Sf {
         let mut sf = Sf { child, stdin, stdout };
         sf.cmd("uci");
         sf.until("uciok");
-        sf.cmd(&format!("setoption name UCI_LimitStrength value true"));
-        sf.cmd(&format!("setoption name UCI_Elo value {level}"));
+        if sf_nodes == 0 {
+            // Movetime mode: LimitStrength at `level`. Fixed-node mode
+            // (sf_nodes > 0) runs full-strength SF with a node cap —
+            // deterministic and tunable to a ~50% Lily score, which is
+            // where match statistics have maximal discriminating power.
+            sf.cmd("setoption name UCI_LimitStrength value true");
+            sf.cmd(&format!("setoption name UCI_Elo value {level}"));
+        }
         sf.cmd("setoption name Threads value 1");
         sf.cmd("setoption name Hash value 16");
         sf.cmd("isready");
@@ -71,14 +77,18 @@ impl Sf {
         }
     }
 
-    fn bestmove_token(&mut self, moves_uci: &[String], movetime_ms: u32) -> String {
+    fn bestmove_token(&mut self, moves_uci: &[String], movetime_ms: u32, sf_nodes: u64) -> String {
         let mut pos = String::from("position startpos");
         if !moves_uci.is_empty() {
             pos.push_str(" moves ");
             pos.push_str(&moves_uci.join(" "));
         }
         self.cmd(&pos);
-        self.cmd(&format!("go movetime {movetime_ms}"));
+        if sf_nodes > 0 {
+            self.cmd(&format!("go nodes {sf_nodes}"));
+        } else {
+            self.cmd(&format!("go movetime {movetime_ms}"));
+        }
         let mut line = String::new();
         loop {
             line.clear();
@@ -153,10 +163,10 @@ struct GameOut {
 
 fn play_game(
     net: &Arc<PawnNet>, task: &Task, mode: &str, sf_path: &str,
-    movetime_ms: u32, fast_budget: usize, fast_lambda: f32, fast_cpuct: f32, fast_fpu: f32,
+    movetime_ms: u32, sf_nodes: u64, fast_budget: usize, fast_lambda: f32, fast_cpuct: f32, fast_fpu: f32,
     open_plies: usize, temp: f32, seed: u64,
 ) -> GameOut {
-    let mut sf = Sf::spawn(sf_path, task.level);
+    let mut sf = Sf::spawn(sf_path, task.level, sf_nodes);
     let mut hist = HistoryBoard::startpos();
     let mut ctx = EvalCtx::new(net, fast_search::DEFAULT_CACHE_CAP);
     let mut rng = Rng(seed ^ (task.idx as u64).wrapping_mul(0xD1B54A32D192ED03));
@@ -186,6 +196,22 @@ fn play_game(
     opts_c.err_cpuct_scale = std::env::var("LINN_C_ERR_CPUCT").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.err_cpuct_scale);
     opts_c.root_floor_topk = std::env::var("LINN_C_ROOT_FLOOR").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.root_floor_topk);
     opts_c.root_floor_div = std::env::var("LINN_C_ROOT_FLOOR_DIV").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.root_floor_div);
+    opts_c.lcb_z = std::env::var("LINN_C_LCB_Z").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.lcb_z);
+    opts_c.lcb_sigma0 = std::env::var("LINN_C_LCB_SIGMA0").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.lcb_sigma0);
+    opts_c.recursive_backup = std::env::var("LINN_C_RECURSIVE_BACKUP").map_or(false, |v| v != "0")
+        || std::env::var_os("LINN_C_BACKUP_BETA").is_some();
+    opts_c.backup_beta = std::env::var("LINN_C_BACKUP_BETA").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.backup_beta);
+    opts_c.pv_inject = std::env::var("LINN_C_PV_INJECT").map_or(false, |v| v != "0");
+    opts_c.pv_inject_cp = std::env::var("LINN_C_PV_INJECT_CP").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.pv_inject_cp);
+    opts_c.pv_inject_ab_nodes = std::env::var("LINN_C_PV_INJECT_NODES").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.pv_inject_ab_nodes);
+    opts_c.pv_inject_pst_pct = std::env::var("LINN_C_PV_INJECT_PST").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.pv_inject_pst_pct);
+    opts_c.cheap_veto = std::env::var_os("LINN_CHEAP_VETO").is_some();
+    opts_c.cheap_veto_cp = std::env::var("LINN_CHEAP_VETO_CP").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.cheap_veto_cp);
+    opts_c.cheap_ab_nodes = std::env::var("LINN_CHEAP_AB_NODES").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.cheap_ab_nodes);
+    let mut opts_d = fast_search::SearchDOptions::default();
+    opts_d.node_cap = std::env::var("LINN_D_NODES").ok().and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| (fast_budget as u64).saturating_mul(500).max(1));
+    opts_d.use_ctx_net_as_student = std::env::var("LINN_D_STUDENT").map_or(false, |v| v != "0");
 
     while hist.plies() < 400 {
         use linn::board::GameOutcome;
@@ -206,6 +232,7 @@ fn play_game(
                     "b" => fast_search::search_b(&mut ctx, Some(&hist), &board, &opts_b).0,
                     "ab" | "ab2" => fast_search::search_ab(&mut ctx, Some(&hist), &board, &opts_ab).0,
                     "c" => fast_search::search_c(&mut ctx, Some(&hist), &board, &opts_c).0,
+                    "d" => fast_search::search_d(&mut ctx, Some(&hist), &board, &opts_d).0,
                     _ => fast_search::searchless_move(&mut ctx, Some(&hist), &board).0,
                 }
             };
@@ -214,7 +241,7 @@ fn play_game(
             model_ms += t.elapsed().as_secs_f64() * 1000.0;
             pick.expect("model returned no move in a live position")
         } else {
-            let tok = sf.bestmove_token(&moves_uci, movetime_ms);
+            let tok = sf.bestmove_token(&moves_uci, movetime_ms, sf_nodes);
             cozy_chess::util::parse_uci_move(&board, &tok)
                 .unwrap_or_else(|_| panic!("SF bestmove {tok} unparseable at {}", board))
         };
@@ -334,7 +361,7 @@ fn main() {
     }
     let net_path = args[1].clone();
     let mode = arg_flag(&args, "--mode").unwrap_or("searchless").to_string();
-    assert!(["a", "b", "ab", "ab2", "c", "searchless"].contains(&mode.as_str()), "bad --mode {mode}");
+    assert!(["a", "b", "ab", "ab2", "c", "d", "searchless"].contains(&mode.as_str()), "bad --mode {mode}");
     let levels: Vec<i32> = {
         // --levels takes every following non-flag token (or =1600,1900,...).
         let mut lv: Vec<i32> = Vec::new();
@@ -359,6 +386,7 @@ fn main() {
     let games: usize = arg_flag(&args, "--games").and_then(|s| s.parse().ok()).unwrap_or(100);
     let workers: usize = arg_flag(&args, "--workers").and_then(|s| s.parse().ok()).unwrap_or(8);
     let movetime_ms: u32 = arg_flag(&args, "--movetime-ms").and_then(|s| s.parse().ok()).unwrap_or(50);
+    let sf_nodes: u64 = arg_flag(&args, "--sf-nodes").and_then(|s| s.parse().ok()).unwrap_or(0);
     let fast_budget: usize = arg_flag(&args, "--fast-budget").and_then(|s| s.parse().ok()).unwrap_or(16);
     let fast_lambda: f32 = arg_flag(&args, "--fast-lambda").and_then(|s| s.parse().ok()).unwrap_or(0.03);
     let fast_cpuct: f32 = arg_flag(&args, "--fast-cpuct").and_then(|s| s.parse().ok()).unwrap_or(1.5);
@@ -382,13 +410,13 @@ fn main() {
             idx += 1;
         }
     }
-    println!("match_fast mode={mode} budget={fast_budget} lambda={fast_lambda} net={net_path} games/level={games} levels={levels:?} workers={workers} movetime={movetime_ms}ms total_games={}", tasks.len());
+    println!("match_fast mode={mode} budget={fast_budget} lambda={fast_lambda} net={net_path} games/level={games} levels={levels:?} workers={workers} movetime={movetime_ms}ms sf_nodes={sf_nodes} total_games={}", tasks.len());
     let progress = Arc::new(Progress::new(levels.clone(), tasks.len()));
     let t0 = Instant::now();
     let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
     let results: Vec<GameOut> = pool.install(|| {
         tasks.par_iter().map(|task| {
-            let out = play_game(&net, task, &mode, &sf_path, movetime_ms, fast_budget, fast_lambda, fast_cpuct, fast_fpu, open_plies, temp, seed);
+            let out = play_game(&net, task, &mode, &sf_path, movetime_ms, sf_nodes, fast_budget, fast_lambda, fast_cpuct, fast_fpu, open_plies, temp, seed);
             progress.on_complete(&out);
             out
         }).collect()

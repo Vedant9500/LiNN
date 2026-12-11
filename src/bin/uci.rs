@@ -15,7 +15,8 @@
 //! eval-count cap: at long clocks the deadline is the binding guard.
 //! Options: `Net` (string), `Hash` (spin, cache slots ~= MB*1024, clamped),
 //! `AlwaysEscalate` (check, default false; clock play escalates anyway),
-//! `Search` (string, `c` default / `ab`).
+//! `Search` (string, `c` default / `ab` / `d` = Mode D student AB,
+//! brainstorm §3; env `LINN_D_NODES` sets its student node cap).
 
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -25,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use cozy_chess::{Board, Color};
 use linn::board::HistoryBoard;
-use linn::fast_search::{search_ab, search_c, EvalCtx, FastStats, SearchABOptions, SearchCOptions};
+use linn::fast_search::{search_ab, search_c, search_d, EvalCtx, FastStats, SearchABOptions, SearchCOptions, SearchDOptions};
 use linn::pawn_net::PawnNet;
 
 fn uci_of(board: &Board, mv: cozy_chess::Move) -> String {
@@ -361,6 +362,7 @@ fn main() {
                 let hist_clone = hist.clone();
                 let board_clone = board.clone();
                 let mode_c = search_mode.eq_ignore_ascii_case("c");
+                let mode_d = search_mode.eq_ignore_ascii_case("d");
                 let always_esc = always_esc_opt.unwrap_or(deadline.is_some());
                 let fallback_move = root_allow.as_ref().and_then(|a| a.first().copied()).unwrap_or(legal[0]);
                 let handle = std::thread::spawn(move || {
@@ -379,8 +381,29 @@ fn main() {
                                 cheap_ab_nodes: std::env::var("LINN_CHEAP_AB_NODES").ok().and_then(|v| v.parse().ok()).unwrap_or(200_000),
                                 root_mode: std::env::var("LINN_C_ROOTQ").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
                                 lcb_z: std::env::var("LINN_C_LCB_Z").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
+                                lcb_sigma0: std::env::var("LINN_C_LCB_SIGMA0").ok().and_then(|v| v.parse().ok()).unwrap_or(0.20),
+                                recursive_backup: std::env::var("LINN_C_RECURSIVE_BACKUP").map_or(false, |v| v != "0")
+                                    || std::env::var_os("LINN_C_BACKUP_BETA").is_some(),
+                                backup_beta: std::env::var("LINN_C_BACKUP_BETA").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                                pv_inject: std::env::var("LINN_C_PV_INJECT").map_or(false, |v| v != "0"),
+                                pv_inject_cp: std::env::var("LINN_C_PV_INJECT_CP").ok().and_then(|v| v.parse().ok()).unwrap_or(100),
+                                pv_inject_ab_nodes: std::env::var("LINN_C_PV_INJECT_NODES").ok().and_then(|v| v.parse().ok()).unwrap_or(200_000),
+                                pv_inject_pst_pct: std::env::var("LINN_C_PV_INJECT_PST").ok().and_then(|v| v.parse().ok()).unwrap_or(25),
                                 ..Default::default() };
                             search_c(&mut c, Some(&hist_clone), &board_clone, &o)
+                        } else if mode_d {
+                            // Mode D: student-AB node cap is decoupled from
+                            // the PAWN-eval budget `nodes` (clock play binds
+                            // via deadline instead): default 500 student
+                            // nodes per PAWN-eval-equivalent, env LINN_D_NODES
+                            // overrides outright.
+                            let node_cap: u64 = std::env::var("LINN_D_NODES")
+                                .ok().and_then(|v| v.parse().ok())
+                                .unwrap_or_else(|| (nodes as u64).saturating_mul(500).clamp(50_000, 5_000_000));
+                            let o = SearchDOptions { node_cap, root_allow: root_allow.clone(),
+                                use_ctx_net_as_student: std::env::var("LINN_D_STUDENT").map_or(false, |v| v != "0"),
+                                ..Default::default() };
+                            search_d(&mut c, Some(&hist_clone), &board_clone, &o)
                         } else {
                             let mut o = SearchABOptions { budget_nn: nodes, root_allow: root_allow.clone(), ..Default::default() };
                             o.always_escalate = always_esc;

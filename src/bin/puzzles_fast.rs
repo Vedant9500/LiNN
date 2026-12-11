@@ -101,6 +101,20 @@ fn solve_one(
     opts_c.cheap_veto_cp = std::env::var("LINN_CHEAP_VETO_CP").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.cheap_veto_cp);
     opts_c.cheap_ab_nodes = std::env::var("LINN_CHEAP_AB_NODES").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.cheap_ab_nodes);
     opts_c.lcb_z = std::env::var("LINN_C_LCB_Z").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.lcb_z);
+    opts_c.lcb_sigma0 = std::env::var("LINN_C_LCB_SIGMA0").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.lcb_sigma0);
+    opts_c.recursive_backup = std::env::var("LINN_C_RECURSIVE_BACKUP").map_or(false, |v| v != "0")
+        || std::env::var_os("LINN_C_BACKUP_BETA").is_some();
+    opts_c.backup_beta = std::env::var("LINN_C_BACKUP_BETA").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.backup_beta);
+    opts_c.pv_inject = std::env::var("LINN_C_PV_INJECT").map_or(false, |v| v != "0");
+    opts_c.pv_inject_cp = std::env::var("LINN_C_PV_INJECT_CP").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.pv_inject_cp);
+    opts_c.pv_inject_ab_nodes = std::env::var("LINN_C_PV_INJECT_NODES").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.pv_inject_ab_nodes);
+    opts_c.pv_inject_pst_pct = std::env::var("LINN_C_PV_INJECT_PST").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.pv_inject_pst_pct);
+    // Mode D (brainstorm §3): student-node cap decoupled from the PAWN
+    // budget; LINN_D_NODES overrides, else 500 student nodes per eval slot.
+    let mut opts_d = fast_search::SearchDOptions::default();
+    opts_d.node_cap = std::env::var("LINN_D_NODES").ok().and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| (fast_budget as u64).saturating_mul(500).max(1));
+    opts_d.use_ctx_net_as_student = std::env::var("LINN_D_STUDENT").map_or(false, |v| v != "0");
 
     let mut ply = 0usize;
     loop {
@@ -126,13 +140,14 @@ fn solve_one(
                 "a" => fast_search::search_a(&mut ctx, Some(&hist), &board, &opts_a).0.unwrap(),
                 "ab" | "ab2" => fast_search::search_ab(&mut ctx, Some(&hist), &board, &opts_ab).0.unwrap(),
                 "c" => fast_search::search_c(&mut ctx, Some(&hist), &board, &opts_c).0.unwrap(),
+                "d" => fast_search::search_d(&mut ctx, Some(&hist), &board, &opts_d).0.unwrap(),
                 "mcts" => {
                     let s = searcher.as_mut().unwrap();
                     let (dist, _) = s.run_with_stats(&board, sims);
                     dist.iter().max_by_key(|&&(_, n)| n).map(|&(m, _)| m)
                         .expect("mcts returned no move")
                 }
-                other => panic!("bad --mode {other} (want s1|a|ab|ab2|c|mcts)"),
+                other => panic!("bad --mode {other} (want s1|a|ab|ab2|c|d|mcts)"),
             };
             let correct = pick == parse_uci(&board, &pz.moves[ply]);
             hist.play(pick);
@@ -187,6 +202,19 @@ fn main() {
     let total: usize = solved.iter().filter(|&&s| s).count();
     println!("puzzles mode={mode}: solved={total}/{} ({:.2}%) in {elapsed:.0}s",
         solved.len(), 100.0 * total as f64 / solved.len().max(1) as f64);
+    // Hard-set extraction (§15): write unsolved puzzles back out in the
+    // same CSV shape so they can be re-run as a non-saturated gate
+    // (--misses-out=misses.csv). PuzzleIds become miss<index>.
+    if let Some(mp) = arg_flag(&args, "--misses-out") {
+        let mut out = String::from("PuzzleId,Rating,PGN,Solution,FEN,Moves\n");
+        for (i, (pz, &s)) in puzzles.iter().zip(solved.iter()).enumerate() {
+            if !s {
+                out.push_str(&format!("miss{i},{},-,-,{},{}\n", pz.rating, pz.fen, pz.moves.join(" ")));
+            }
+        }
+        std::fs::write(mp, out).expect("write misses-out");
+        println!("wrote {} misses to {mp}", solved.iter().filter(|&&s| !s).count());
+    }
     for lo in (0..3200).step_by(400) {
         let (mut hit, mut n) = (0usize, 0usize);
         for (pz, &s) in puzzles.iter().zip(solved.iter()) {

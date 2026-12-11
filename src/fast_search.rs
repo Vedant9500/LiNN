@@ -249,11 +249,14 @@ pub struct EvalCtx<'a> {
     /// `search_c` (Bug 7): repetition-derived solver proofs are valid
     /// only while history is append-only relative to this snapshot.
     pub hist_snapshot: Option<std::collections::HashMap<u64, u8>>,
+    /// Persistent Mode-D student-AB transposition table (across moves,
+    /// like `c_tree`); taken out for the duration of each `search_d`.
+    pub d_tt: std::collections::HashMap<u64, CheapTt>,
 }
 
 impl<'a> EvalCtx<'a> {
     pub fn new(net: &'a PawnNet, cache_cap: usize) -> Self {
-        Self { net, cache: NnCache::new(cache_cap), nn_evals: 0, cache_hits: 0, deadline: None, uci_info: false, stop_flag: None, c_tree: None, hist_snapshot: None }
+        Self { net, cache: NnCache::new(cache_cap), nn_evals: 0, cache_hits: 0, deadline: None, uci_info: false, stop_flag: None, c_tree: None, hist_snapshot: None, d_tt: std::collections::HashMap::new() }
     }
 
     pub fn deadline_exceeded(&self) -> bool {
@@ -339,6 +342,10 @@ pub struct FastStats {
     pub vetoed: usize,
     pub repetition_guard: bool,
     pub cheap_veto: bool,
+    pub pv_injected: bool,
+    pub pv_inject_nn: usize,
+    pub d_depth: i32,
+    pub d_nodes: u64,
     pub early_exit: bool,
     pub forced_nodes: usize,
     pub expansions: usize,
@@ -1217,6 +1224,14 @@ struct NodeC {
     solver: SolverC,
     visits: u32,
     value_sum: f64, // stm-at-this-node win prob, summed over sims through here
+    // Recursive-backup value (stm-at-this-node win prob): recomputed
+    // bottom-up along the simulation path from children's *current*
+    // q_backed (KataGo-style), alpha-blended with the raw eval. Only
+    // valid when `q_backed_valid` (set by expansion/recompute while
+    // recursive backup is enabled); otherwise `est_wp01` falls back to
+    // the classic visit-mean. See `recompute_q_backed_c`.
+    q_backed: f32,
+    q_backed_valid: bool,
     edges: Vec<EdgeC>,
 }
 
@@ -1241,8 +1256,10 @@ impl NodeC {
             Some(_) => SolverC::Draw,
             None => SolverC::Unknown,
         };
+        let q_backed_init = solver.wp01().or(terminal_wp01).unwrap_or(0.5);
         Self { board, hash, legal, expanded: false, eval_wp: None, err_hat: 0.0, terminal_wp01,
-               mate1: false, solver, visits: 0, value_sum: 0.0, edges: Vec::new() }
+               mate1: false, solver, visits: 0, value_sum: 0.0,
+               q_backed: q_backed_init, q_backed_valid: false, edges: Vec::new() }
     }
     /// Current stm win-prob estimate: backed-up mean if visited, else the
     /// raw NN value (or exact terminal/solver value).
@@ -1252,6 +1269,9 @@ impl NodeC {
         }
         if let Some(w) = self.terminal_wp01 {
             return w;
+        }
+        if self.q_backed_valid {
+            return self.q_backed;
         }
         if self.visits > 0 {
             return (self.value_sum / self.visits as f64) as f32;
@@ -1329,7 +1349,15 @@ impl CTree {
     /// `(visits, Q, prior)` for a root edge, if it was expanded.
     pub fn root_edge(&self, mv: Move) -> Option<(u32, f32, f32)> {
         self.nodes[self.root].edges.iter().find(|e| e.mv == mv)
-            .map(|e| (e.visits, if e.visits > 0 { (e.w / e.visits as f64) as f32 } else { 0.0 }, e.prior))
+            .map(|e| {
+                let q = if e.visits > 0 {
+                    match e.child {
+                        Some(ci) if self.nodes[ci].q_backed_valid => 1.0 - self.nodes[ci].q_backed,
+                        _ => (e.w / e.visits as f64) as f32,
+                    }
+                } else { 0.0 };
+                (e.visits, q, e.prior)
+            })
     }
     /// Win-probability -> centipawns for UCI `score cp` (400 * logit).
     /// Display scale only; the search itself works in win-prob units.
@@ -1483,6 +1511,32 @@ pub struct SearchCOptions {
     pub cheap_ab_nodes: u64,
     /// LCB root choice (mode 5): z for Q − z·σ/√N on fresh-visit deltas.
     pub lcb_z: f32,
+    /// Prior std-dev floor for the mode-5 LCB variance (2026-12-11 §15):
+    /// fresh-visit Welford variance collapses at small N, so the pooled
+    /// variance is (SSD + 16·σ0²)/(N+16). 0 disables (pure empirical).
+    pub lcb_sigma0: f32,
+    /// Recursive (KataGo-style) backup experiment: recompute each path
+    /// node's `q_backed` bottom-up from children's current backed values
+    /// (fixes stale transposition edge Qs) and read edge Q from the child
+    /// instead of the frozen visit-mean. Off by default.
+    pub recursive_backup: bool,
+    /// Softmax temperature for the recursive backup: child values are
+    /// visit-weighted with weights `N_e·exp(β·(v−v_max))`. β=0 is the
+    /// pure recursive visit-mean (ablation for the stale-edge fix alone);
+    /// β≈4–6 adds in-search minimax sensitivity. Env `LINN_C_BACKUP_BETA`
+    /// (setting it — even to 0 — implies `recursive_backup`).
+    pub backup_beta: f32,
+    /// PV-injection verifier (experiment): at ~80% of the NN budget run
+    /// `cheap_ab` (damped PST, capped nodes); if it flags a ≥`pv_inject_cp`
+    /// drop on the interim leader, force-expand its refutation PV into
+    /// the tree, back it up, and spend the remaining budget searching —
+    /// the NN, not the crude eval, makes the final call (no hard veto).
+    pub pv_inject: bool,
+    pub pv_inject_cp: i32,
+    pub pv_inject_ab_nodes: u64,
+    /// PST weight (%) for the injection probe's eval (25 = heavily damped:
+    /// material + SEE qsearch dominate, PST only tie-breaks).
+    pub pv_inject_pst_pct: i32,
 }
 
 impl Default for SearchCOptions {
@@ -1493,7 +1547,9 @@ impl Default for SearchCOptions {
                widen_base: 0, root_mode: 1, root_allow: None, reuse_decay: 0.5,
                use_q_fpu: true, q_fpu_offset: 0.05, q_fpu_alpha: 1.0, err_cpuct_scale: 0.5,
                root_floor_topk: 0, root_floor_div: 20, cheap_veto: false, cheap_veto_cp: 100, cheap_ab_nodes: 200_000,
-               lcb_z: 1.0 }
+               lcb_z: 1.0, lcb_sigma0: 0.20,
+               recursive_backup: false, backup_beta: 0.0,
+               pv_inject: false, pv_inject_cp: 100, pv_inject_ab_nodes: 200_000, pv_inject_pst_pct: 25 }
     }
 }
 
@@ -1512,7 +1568,10 @@ fn expand_node_c(
 ) -> ExpandC {
     if tree.nodes[idx].terminal_wp01.is_some() {
         stats.expansions += 1;
-        return ExpandC::Value(tree.nodes[idx].est_wp01());
+        let w = tree.nodes[idx].est_wp01();
+        tree.nodes[idx].q_backed = w;
+        tree.nodes[idx].q_backed_valid = true;
+        return ExpandC::Value(w);
     }
     // Third occurrence in real game history is an exact draw, checked
     // before mate threats (the game would already be drawn).
@@ -1522,6 +1581,8 @@ fn expand_node_c(
             tree.nodes[idx].solver = SolverC::Draw;
         }
         stats.expansions += 1;
+        tree.nodes[idx].q_backed = 0.5;
+        tree.nodes[idx].q_backed_valid = true;
         return ExpandC::Value(0.5);
     }
     if opts.use_mate1 && !ctx.deadline_exceeded() {
@@ -1533,6 +1594,8 @@ fn expand_node_c(
                 tree.nodes[idx].solver = SolverC::Win;
             }
             stats.expansions += 1;
+            tree.nodes[idx].q_backed = 1.0;
+            tree.nodes[idx].q_backed_valid = true;
             return ExpandC::Value(1.0);
         }
     }
@@ -1550,6 +1613,8 @@ fn expand_node_c(
     let ev = ctx.eval_one(&board, &legal);
     let node = &mut tree.nodes[idx];
     node.eval_wp = Some(ev.wp);
+    node.q_backed = ev.wp;
+    node.q_backed_valid = opts.recursive_backup;
     node.err_hat = ev.err_hat;
     // Prior ranks (for widening) and child hashes (so selection never has
     // to play the move just to test path repetition).
@@ -1614,8 +1679,8 @@ fn select_edge_c(tree: &CTree, idx: usize, opts: &SearchCOptions, tabu: &[usize]
         };
         let q = match e.child {
             Some(ci) if opts.use_solver => tree.nodes[ci].solver.wp01().map(|w| 1.0 - w)
-                .unwrap_or_else(|| edge_q_c(tree, e, edge_fpu)),
-            _ => edge_q_c(tree, e, edge_fpu),
+                .unwrap_or_else(|| edge_q_c(tree, e, edge_fpu, opts)),
+            _ => edge_q_c(tree, e, edge_fpu, opts),
         };
         let u = c_puct * e.prior * sqrt_parent / (1.0 + e.visits as f32);
         let score = q + u;
@@ -1663,7 +1728,24 @@ fn forced_root_floor_edge(tree: &CTree, root: usize, opts: &SearchCOptions, targ
     best
 }
 
-fn edge_q_c(tree: &CTree, e: &EdgeC, fpu: f32) -> f32 {
+fn edge_q_c(tree: &CTree, e: &EdgeC, fpu: f32, opts: &SearchCOptions) -> f32 {
+    if opts.recursive_backup {
+        // Read the child's *current* backed value, not the value frozen
+        // into this edge's mean when the sim last traversed it: a
+        // refutation discovered via a transposition sibling propagates
+        // to this parent immediately (the §14 stale-edge hole).
+        if let Some(ci) = e.child {
+            if let Some(w) = tree.nodes[ci].solver.wp01() {
+                return 1.0 - w;
+            }
+            if tree.nodes[ci].q_backed_valid {
+                return 1.0 - tree.nodes[ci].q_backed;
+            }
+            if e.visits == 0 {
+                return 1.0 - tree.nodes[ci].est_wp01();
+            }
+        }
+    }
     if e.visits > 0 {
         (e.w / e.visits as f64) as f32
     } else if let Some(ci) = e.child {
@@ -1671,6 +1753,88 @@ fn edge_q_c(tree: &CTree, e: &EdgeC, fpu: f32) -> f32 {
     } else {
         fpu
     }
+}
+
+/// Parent-stm value of a *visited* edge under recursive backup: the
+/// child's current backed value flipped, or the frozen mean for
+/// unlinked (cycle/terminal) edges with no child node.
+fn child_edge_value_c(tree: &CTree, e: &EdgeC) -> f32 {
+    if let Some(ci) = e.child {
+        if let Some(w) = tree.nodes[ci].solver.wp01() {
+            return 1.0 - w;
+        }
+        if tree.nodes[ci].q_backed_valid {
+            return 1.0 - tree.nodes[ci].q_backed;
+        }
+    }
+    if e.visits > 0 {
+        (e.w / e.visits as f64) as f32
+    } else if let Some(ci) = e.child {
+        1.0 - tree.nodes[ci].est_wp01()
+    } else {
+        0.5
+    }
+}
+
+/// One bottom-up recursive-backup recomputation for `idx` (§15):
+/// `Q(u) = (v_raw + N_tot·Q_children) / (1 + N_tot)` where Q_children is
+/// the visit-weighted softmax (temperature β) mean of child values.
+/// β=0 ⇒ pure recursive visit-mean. Only visited edges participate; a
+/// child already holds a finite `q_backed`, so DAG cycles/transpositions
+/// need no recursion — the caller walks the finite sim path leaf-up.
+fn recompute_q_backed_c(tree: &mut CTree, idx: usize, beta: f32) {
+    if let Some(w) = tree.nodes[idx].solver.wp01() {
+        tree.nodes[idx].q_backed = w;
+        tree.nodes[idx].q_backed_valid = true;
+        return;
+    }
+    if let Some(w) = tree.nodes[idx].terminal_wp01 {
+        tree.nodes[idx].q_backed = w;
+        tree.nodes[idx].q_backed_valid = true;
+        return;
+    }
+    if !tree.nodes[idx].expanded {
+        if let Some(ev) = tree.nodes[idx].eval_wp {
+            tree.nodes[idx].q_backed = ev;
+            tree.nodes[idx].q_backed_valid = true;
+        }
+        return;
+    }
+    let mut vmax = f32::NEG_INFINITY;
+    let mut ntot: u32 = 0;
+    for e in &tree.nodes[idx].edges {
+        if e.visits > 0 {
+            let v = child_edge_value_c(tree, e);
+            if v > vmax { vmax = v; }
+            ntot += e.visits;
+        }
+    }
+    if ntot == 0 {
+        if let Some(ev) = tree.nodes[idx].eval_wp {
+            tree.nodes[idx].q_backed = ev;
+            tree.nodes[idx].q_backed_valid = true;
+        }
+        return;
+    }
+    let mut num = 0.0f64;
+    let mut den = 0.0f64;
+    for e in &tree.nodes[idx].edges {
+        if e.visits > 0 {
+            let v = child_edge_value_c(tree, e) as f64;
+            let wt = e.visits as f64 * (beta as f64 * (v - vmax as f64)).exp();
+            num += wt * v;
+            den += wt;
+        }
+    }
+    let q_children = if den > 0.0 { num / den } else { 0.5 };
+    // v_raw blends in AFTER the softmax with weight 1/(1+N_tot): an
+    // optimistic raw eval can never be amplified by β, and its influence
+    // vanishes as the subtree accumulates visits.
+    let v_raw = tree.nodes[idx].eval_wp
+        .unwrap_or_else(|| tree.nodes[idx].est_wp01()) as f64;
+    let q = ((v_raw + ntot as f64 * q_children) / (1.0 + ntot as f64)).clamp(0.0, 1.0) as f32;
+    tree.nodes[idx].q_backed = q;
+    tree.nodes[idx].q_backed_valid = true;
 }
 
 /// One bottom-up solver recomputation for `idx` (path nodes only).
@@ -1915,40 +2079,44 @@ fn cheap_pst(piece: Piece, sq: usize, black: bool) -> i32 {
     }
 }
 
-/// Material+PST eval in centipawns, side-to-move relative.
-fn cheap_eval_cp(board: &Board) -> i32 {
+/// Material+PST eval in centipawns, side-to-move relative, with the PST
+/// scaled by `pct` percent (25 = heavily damped: only
+/// a ±10cp tie-break — used by the PV-injection probe so crude PST
+/// gradients cannot trigger false tactical alarms).
+fn cheap_eval_cp_pct(board: &Board, pct: i32) -> i32 {
     let stm = board.side_to_move();
     let stm_black = stm == cozy_chess::Color::Black;
     let mut s = 0i32;
     for &(pc, vi) in &[(Piece::Pawn, 100), (Piece::Knight, 300), (Piece::Bishop, 320),
                        (Piece::Rook, 500), (Piece::Queen, 900), (Piece::King, 20_000)] {
         for sq in board.colored_pieces(stm, pc) {
-            s += vi + cheap_pst(pc, sq as usize, stm_black);
+            s += vi + cheap_pst(pc, sq as usize, stm_black) * pct / 100;
         }
         for sq in board.colored_pieces(!stm, pc) {
-            s -= vi + cheap_pst(pc, sq as usize, !stm_black);
+            s -= vi + cheap_pst(pc, sq as usize, !stm_black) * pct / 100;
         }
     }
     s
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum CheapBound { Exact, Lower, Upper }
+pub enum CheapBound { Exact, Lower, Upper }
 
-struct CheapTt { depth: i32, bound: CheapBound, score: i32, mv: Option<Move> }
+pub struct CheapTt { depth: i32, bound: CheapBound, score: i32, mv: Option<Move> }
 
 struct CheapAb {
     tt: std::collections::HashMap<u64, CheapTt>,
     nodes: u64,
     cap: u64,
     stop: bool,
+    pst_pct: i32,
     hist: [[[i32; 64]; 64]; 2],
     killers: Vec<[Option<Move>; 2]>,
 }
 
 impl CheapAb {
-    fn new(cap: u64) -> Self {
-        Self { tt: std::collections::HashMap::new(), nodes: 0, cap, stop: false,
+    fn with_pst(cap: u64, pst_pct: i32) -> Self {
+        Self { tt: std::collections::HashMap::new(), nodes: 0, cap, stop: false, pst_pct,
                hist: [[[0; 64]; 64]; 2], killers: Vec::new() }
     }
 
@@ -1978,7 +2146,7 @@ impl CheapAb {
         if self.nodes & 1023 == 0 && self.nodes >= self.cap { self.stop = true; }
         if self.stop { return alpha; }
         let in_check = board.checkers().0 != 0;
-        let stand = if in_check { -CHEAP_MATE } else { cheap_eval_cp(board) };
+        let stand = if in_check { -CHEAP_MATE } else { cheap_eval_cp_pct(board, self.pst_pct) };
         let mut best = stand;
         if !in_check && stand >= beta { return stand; }
         if !in_check && stand > alpha { alpha = stand; }
@@ -2069,6 +2237,28 @@ impl CheapAb {
     }
 }
 
+/// Walk the cheap-AB transposition table from the position after
+/// `first`, following stored best moves — the cheap search's refutation
+/// line against `first` (for PV injection; §15).
+fn cheap_tt_pv(tt: &std::collections::HashMap<u64, CheapTt>, board: &Board, first: Move, max_plies: usize) -> Vec<Move> {
+    let mut pv = vec![first];
+    let mut b = play(board, first);
+    while pv.len() < max_plies {
+        let moves = legal_moves(&b);
+        if moves.is_empty() {
+            break;
+        }
+        let Some(e) = tt.get(&b.hash()) else { break };
+        let Some(m) = e.mv else { break };
+        if !moves.contains(&m) {
+            break;
+        }
+        pv.push(m);
+        b = play(&b, m);
+    }
+    pv
+}
+
 /// Cheap-AB verdict for a Mode-C choice: iterative-deepening PVS root
 /// search under a node cap, then a full-window score of `chosen` at the
 /// deepest completed iteration. Returns
@@ -2076,6 +2266,13 @@ impl CheapAb {
 /// the root side-to-move perspective; `None` if no depth completed or the
 /// chosen-move scoring ran out of nodes (no verdict).
 pub fn cheap_ab_root(board: &Board, chosen: Move, node_cap: u64) -> Option<(Move, i32, i32, i32)> {
+    cheap_ab_root_pv(board, chosen, node_cap, 100).map(|(m, b, c, d, _)| (m, b, c, d))
+}
+
+/// As [`cheap_ab_root`], plus the cheap PV *against* `chosen` (chosen +
+/// the cheap search's best replies, ≤8 plies, TT-walked) and a PST
+/// weight in percent. The PV is what PV-injection force-expands.
+pub fn cheap_ab_root_pv(board: &Board, chosen: Move, node_cap: u64, pst_pct: i32) -> Option<(Move, i32, i32, i32, Vec<Move>)> {
     let moves = legal_moves(board);
     if moves.len() <= 1 || !moves.contains(&chosen) {
         return None;
@@ -2084,7 +2281,7 @@ pub fn cheap_ab_root(board: &Board, chosen: Move, node_cap: u64) -> Option<(Move
     // iteration cannot eat the whole budget; phase 2 rescored both moves
     // with the remainder (a full-window re-search of `chosen` at the
     // deepest iteration otherwise blows the cap and yields no verdict).
-    let mut ab = CheapAb::new((node_cap / 3).max(1));
+    let mut ab = CheapAb::with_pst((node_cap / 3).max(1), pst_pct);
     let mut best_mv: Option<Move> = None;
     let mut best_score = 0i32;
     let mut done_depth = 0i32;
@@ -2118,7 +2315,7 @@ pub fn cheap_ab_root(board: &Board, chosen: Move, node_cap: u64) -> Option<(Move
     }
     let cheap_best = best_mv?;
     if cheap_best == chosen {
-        return Some((cheap_best, best_score, best_score, done_depth));
+        return Some((cheap_best, best_score, best_score, done_depth, vec![chosen]));
     }
     if ab.nodes >= node_cap {
         return None;
@@ -2138,7 +2335,589 @@ pub fn cheap_ab_root(board: &Board, chosen: Move, node_cap: u64) -> Option<(Move
     if ab.stop {
         return None;
     }
-    Some((cheap_best, best_score2, chosen_score, done_depth))
+    let pv = cheap_tt_pv(&ab.tt, board, chosen, 8);
+    Some((cheap_best, best_score2, chosen_score, done_depth, pv))
+}
+
+// ---------- Mode D: student AB + PAWN root ordering (v1) ----------
+//
+// Design: docs/search-depth-brainstorm.md §3 (v1 = student AB + root PAWN
+// ordering only; PAWN verification/arbitration is v2, §6). The bulk search
+// runs on a µs-cost Tier-1 student eval; full PAWN is spent once at the
+// root for move ordering (and the winning-repetition guard). The student
+// seam is `student_eval_cp`: v1 ships the material+PST probe eval there;
+// the trained mini-PAWN (dim96/L6, runs/mini96-l6) drops in behind the same
+// signature (it needs only `&Board` + a `&PawnNet`, no EvalCtx, so the AB
+// core does not change).
+
+/// Tier-1 student evaluation (centipawns, stm-relative). v1 placeholder:
+/// material + PST (the proven cheap probe). Replace body with the trained
+/// student when its Rust inference is wired — callers must not care.
+fn student_eval_cp(board: &Board) -> i32 {
+    cheap_eval_cp_pct(board, 100)
+}
+
+/// Null-move board (side to move passes): EP cleared, the passing side's
+/// castling rights revoked. Rebuilt via BoardBuilder (no make/unmake in
+/// cozy-chess); `None` if the builder rejects it.
+fn null_board(board: &Board) -> Option<Board> {
+    use cozy_chess::{BoardBuilder, CastleRights};
+    let stm = board.side_to_move();
+    let mut b = BoardBuilder::from_board(board);
+    b.side_to_move = !stm;
+    b.en_passant = None;
+    b.castle_rights[stm as usize] = CastleRights::EMPTY;
+    b.halfmove_clock = board.halfmove_clock().saturating_add(1).min(255);
+    b.build().ok()
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchDOptions {
+    /// Student-AB node cap (bulk-search budget; PAWN evals are separate).
+    pub node_cap: u64,
+    pub mate_node_cap: u64,
+    pub rep_wp: f32,
+    /// UCI `searchmoves` restriction (root choice + ordering).
+    pub root_allow: Option<Vec<Move>>,
+    /// Spend one PAWN eval at the root for ordering (v1 arbitration).
+    pub use_pawn_order: bool,
+    /// Student seam: when true, the Tier-1 eval is `ctx.net`'s forward
+    /// (wp→cp) instead of the material+PST placeholder. Intended use:
+    /// load the trained mini-PAWN student as the engine net
+    /// (`Net`/net-arg = mini96.bin) + `LINN_D_STUDENT=1` — student-only
+    /// AB gate. With the champion net loaded this degenerates to
+    /// full-PAWN-leaf AB (depth ~5; ablation only, not competitive).
+    pub use_ctx_net_as_student: bool,
+}
+
+impl Default for SearchDOptions {
+    fn default() -> Self {
+        Self { node_cap: 1_000_000, mate_node_cap: DEFAULT_MATE_NODE_CAP,
+               rep_wp: WINNING_REP_WP, root_allow: None, use_pawn_order: true,
+               use_ctx_net_as_student: false }
+    }
+}
+
+struct StudentAb<'a> {
+    student_net: Option<&'a PawnNet>,
+    tt: std::collections::HashMap<u64, CheapTt>,
+    nodes: u64,
+    cap: u64,
+    stop: bool,
+    deadline: Option<std::time::Instant>,
+    stop_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    hist: [[[i32; 64]; 64]; 2],
+    killers: Vec<[Option<Move>; 2]>,
+    root_order: Vec<Move>,
+    seldepth: usize,
+}
+
+impl<'a> StudentAb<'a> {
+    fn new(student_net: Option<&'a PawnNet>, tt: std::collections::HashMap<u64, CheapTt>, cap: u64,
+           deadline: Option<std::time::Instant>,
+           stop_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+           root_order: Vec<Move>) -> Self {
+        Self { student_net, tt, nodes: 0, cap, stop: false, deadline, stop_flag,
+               hist: [[[0; 64]; 64]; 2], killers: Vec::new(), root_order, seldepth: 0 }
+    }
+
+    /// Tier-1 student eval (cp, stm-relative): trained-student forward
+    /// when wired, else the material+PST placeholder (`student_eval_cp`).
+    fn eval_cp(&self, board: &Board) -> i32 {
+        match self.student_net {
+            Some(net) => {
+                let fwd = &net.forward_batch_seq(std::slice::from_ref(board))[0];
+                CTree::wp_to_cp(fwd.wp) as i32
+            }
+            None => student_eval_cp(board),
+        }
+    }
+
+    fn poll_stop(&mut self) {
+        if self.nodes & 1023 != 0 {
+            return;
+        }
+        if self.nodes >= self.cap
+            || self.deadline.map_or(false, |d| std::time::Instant::now() >= d)
+            || self.stop_flag.as_ref().map_or(false, |f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+            self.stop = true;
+        }
+    }
+
+    fn order(&self, board: &Board, moves: &mut Vec<Move>, tt_mv: Option<Move>, ply: usize) {
+        let si = if board.side_to_move() == cozy_chess::Color::White { 0 } else { 1 };
+        let score = |m: &Move| -> i32 {
+            if Some(*m) == tt_mv { return 10_000_000; }
+            if let Some(k) = self.killers.get(ply).and_then(|k| k.iter().find(|x| **x == Some(*m))) { let _ = k; return 5_000_000; }
+            let cap_v = board.piece_on(m.to).map(CheapAb::piece_val).unwrap_or(0);
+            if cap_v > 0 || is_capture(board, *m) {
+                let mv_val = board.piece_on(m.from).map(CheapAb::piece_val).unwrap_or(100);
+                return 1_000_000 + 10 * cap_v - mv_val / 10
+                    + if see_approx_cp(board, *m) >= 0 { 500_000 } else { 0 };
+            }
+            // Root PAWN prior ordering (ply 0 only; below TT/killer/capture
+            // tiers, above cold histories).
+            let mut s = self.hist[si][m.from as usize][m.to as usize];
+            if ply == 0 {
+                if let Some(r) = self.root_order.iter().position(|x| x == m) {
+                    s += 200_000 - (r as i32) * 1_000;
+                }
+            }
+            s
+        };
+        moves.sort_by_key(|m| std::cmp::Reverse(score(m)));
+    }
+
+    fn qsearch(&mut self, board: &Board, mut alpha: i32, beta: i32, ply: usize) -> i32 {
+        self.nodes += 1;
+        self.poll_stop();
+        if self.stop { return alpha; }
+        if ply > self.seldepth { self.seldepth = ply; }
+        let in_check = board.checkers().0 != 0;
+        let stand = if in_check { -CHEAP_MATE } else { self.eval_cp(board) };
+        let mut best = stand;
+        if !in_check && stand >= beta { return stand; }
+        if !in_check && stand > alpha { alpha = stand; }
+        let mut moves = legal_moves(board);
+        if moves.is_empty() { return if in_check { -CHEAP_MATE + ply as i32 } else { stand }; }
+        moves.retain(|&m| in_check || m.promotion.is_some()
+            || (is_capture(board, m) && see_approx_cp(board, m) >= 0));
+        self.order(board, &mut moves, None, ply);
+        for m in moves {
+            let child = play(board, m);
+            let sc = -self.qsearch(&child, -beta, -alpha, ply + 1);
+            if self.stop { return alpha; }
+            if sc > best { best = sc; }
+            if sc > alpha { alpha = sc; }
+            if alpha >= beta { break; }
+        }
+        best
+    }
+
+    fn ab(&mut self, board: &Board, mut depth: i32, mut alpha: i32, beta: i32, ply: usize, pv_node: bool) -> i32 {
+        self.nodes += 1;
+        self.poll_stop();
+        if self.stop { return alpha; }
+        if ply > self.seldepth { self.seldepth = ply; }
+        let moves = legal_moves(board);
+        let in_check = board.checkers().0 != 0;
+        if ply > 0 {
+            if let Some(w) = terminal_wp_stm(board, &moves) {
+                return match w { 0.0 => -CHEAP_MATE + ply as i32, 0.5 => 0, _ => CHEAP_MATE - ply as i32 };
+            }
+        }
+        if moves.is_empty() { return if in_check { -CHEAP_MATE + ply as i32 } else { 0 }; }
+        if depth <= 0 { return self.qsearch(board, alpha, beta, ply); }
+        if in_check { depth += 1; } // check extension
+
+        let key = board.hash();
+        let mut tt_mv = None;
+        if let Some(e) = self.tt.get(&key) {
+            tt_mv = e.mv;
+            if e.depth >= depth {
+                match e.bound {
+                    CheapBound::Exact => return e.score,
+                    CheapBound::Lower if e.score >= beta => return e.score,
+                    CheapBound::Upper if e.score <= alpha => return e.score,
+                    _ => {}
+                }
+            }
+        }
+
+        let static_eval = self.eval_cp(board);
+        let beta_matey = beta.abs() >= CHEAP_MATE - 1000;
+        // Reverse futility (static pruning): shallow non-PV nodes where the
+        // static eval already clears beta by a depth-scaled margin.
+        if !pv_node && !in_check && !beta_matey && depth <= 4
+            && static_eval - 100 * depth >= beta {
+            return static_eval;
+        }
+        // Null-move pruning: pass the move at non-PV nodes; guarded by a
+        // non-pawn piece existing (zugzwang guard) and mate-score cap.
+        if !pv_node && !in_check && !beta_matey && depth >= 3 && static_eval >= beta {
+            let stm = board.side_to_move();
+            let has_nonpawn = [Piece::Knight, Piece::Bishop, Piece::Rook, Piece::Queen]
+                .iter().any(|&pc| (board.colors(stm) & board.pieces(pc)).0 != 0);
+            if has_nonpawn {
+                if let Some(nb) = null_board(board) {
+                    let r = if depth > 6 { 3 } else { 2 };
+                    let sc = -self.ab(&nb, depth - 1 - r, -beta, -beta + 1, ply + 1, false);
+                    if self.stop { return alpha; }
+                    if sc >= beta {
+                        return if sc >= CHEAP_MATE - 1000 { beta } else { sc };
+                    }
+                }
+            }
+        }
+
+        let mut moves = moves;
+        self.order(board, &mut moves, tt_mv, ply);
+        while self.killers.len() <= ply { self.killers.push([None, None]); }
+
+        let mut best = -CHEAP_MATE - 1;
+        let mut best_mv = None;
+        let old_alpha = alpha;
+        for (move_no, &m) in moves.iter().enumerate() {
+            let child = play(board, m);
+            let score = if move_no == 0 {
+                -self.ab(&child, depth - 1, -beta, -alpha, ply + 1, pv_node)
+            } else {
+                let child_in_check = child.checkers().0 != 0;
+                let r = if depth >= 3 && move_no > 2 && !in_check && !child_in_check
+                    && !is_capture(board, m) && m.promotion.is_none() {
+                    1 + (move_no >= 8) as i32
+                } else { 0 };
+                let mut s = -self.ab(&child, depth - 1 - r, -alpha - 1, -alpha, ply + 1, false);
+                if !self.stop && s > alpha {
+                    if r > 0 {
+                        s = -self.ab(&child, depth - 1, -alpha - 1, -alpha, ply + 1, false);
+                    }
+                    if !self.stop && s > alpha && s < beta {
+                        s = -self.ab(&child, depth - 1, -beta, -alpha, ply + 1, pv_node);
+                    }
+                }
+                s
+            };
+            if self.stop { return alpha; }
+            if score > best {
+                best = score; best_mv = Some(m);
+                if score > alpha { alpha = score; }
+            }
+            if alpha >= beta {
+                if !is_capture(board, m) {
+                    let si = if board.side_to_move() == cozy_chess::Color::White { 0 } else { 1 };
+                    let bonus = (depth * depth).min(400);
+                    let h = &mut self.hist[si][m.from as usize][m.to as usize];
+                    *h += bonus - *h * bonus.abs() / 1024;
+                    let k = &mut self.killers[ply];
+                    if k[0] != Some(m) { k[1] = k[0]; k[0] = Some(m); }
+                }
+                break;
+            }
+        }
+        let bound = if best <= old_alpha { CheapBound::Upper }
+            else if best >= beta { CheapBound::Lower } else { CheapBound::Exact };
+        // Depth here includes any check extension taken above (same
+        // convention as CheapAb).
+        self.tt.insert(key, CheapTt { depth, bound, score: best, mv: best_mv });
+        best
+    }
+}
+
+/// Mode D v1 (docs/search-depth-brainstorm.md §3/§6): iterative-deepening
+/// PVS alpha-beta over the Tier-1 student eval, one PAWN eval at the root
+/// for ordering, TT persisted in `ctx.d_tt`. Returns the student search's
+/// best move (mate oracle first, winning-repetition guard applied).
+/// PAWN PV-leaf verification/arbitration is v2 — not in this build.
+pub fn search_d(
+    ctx: &mut EvalCtx, history: Option<&HistoryBoard>, board: &Board, opts: &SearchDOptions,
+) -> (Option<Move>, FastStats) {
+    let (s_evals, s_hits) = (ctx.nn_evals, ctx.cache_hits);
+    let mut stats = FastStats::from_ctx(ctx, s_evals, s_hits);
+    let t0 = std::time::Instant::now();
+
+    if !ctx.deadline_exceeded() {
+        let (mate_mv, nodes_used) = find_forced_mate_nodes(board, 3, opts.mate_node_cap);
+        stats.mate_oracle_nodes += nodes_used;
+        if let Some(m) = mate_mv {
+            if root_allowed(&opts.root_allow, m) {
+                stats.mate_move = true;
+                stats.nn_evals = ctx.nn_evals - s_evals;
+                stats.cache_hits = ctx.cache_hits - s_hits;
+                return (Some(m), stats);
+            }
+        }
+    }
+    let legal = legal_moves(board);
+    if legal.is_empty() {
+        return (None, stats);
+    }
+    if legal.len() == 1 {
+        stats.forced_nodes += 1;
+        return (Some(legal[0]), stats);
+    }
+    let allowed: Vec<Move> = match &opts.root_allow {
+        Some(a) if !a.is_empty() => {
+            let f: Vec<Move> = legal.iter().copied().filter(|m| a.contains(m)).collect();
+            if f.is_empty() { legal.clone() } else { f }
+        }
+        _ => legal.clone(),
+    };
+
+    // Root PAWN ordering (1 eval; may be a cache hit across moves).
+    let (root_order, wp_root) = if opts.use_pawn_order && !ctx.deadline_exceeded() {
+        let ev = ctx.eval_one(board, &legal);
+        let mut idx: Vec<usize> = (0..legal.len()).collect();
+        idx.sort_by(|&a, &b| cmp_f32(ev.probs[b], ev.probs[a]));
+        (idx.iter().map(|&i| legal[i]).collect::<Vec<Move>>(), ev.wp)
+    } else {
+        (legal.clone(), 0.5)
+    };
+    let fallback = root_order.iter().copied().find(|m| allowed.contains(m))
+        .unwrap_or(allowed[0]);
+
+    let tt = std::mem::take(&mut ctx.d_tt);
+    let deadline = ctx.deadline;
+    let stop_flag = ctx.stop_flag.clone();
+    let student_net = if opts.use_ctx_net_as_student { Some(ctx.net) } else { None };
+    let mut ab = StudentAb::new(student_net, tt, opts.node_cap.max(1), deadline, stop_flag, root_order.clone());
+    let total_budget = deadline.map(|d| d.duration_since(t0));
+    let tt_root_mv = ab.tt.get(&board.hash()).and_then(|e| e.mv);
+
+    let mut best_mv = fallback;
+    let mut best_score: i32 = -CHEAP_MATE - 1;
+    let mut completed_depth: i32 = 0;
+    let mut root_scores: Vec<(Move, i32)> = Vec::new();
+
+    'id: for depth in 1..=64i32 {
+        if ab.stop || ctx.deadline_exceeded() {
+            break;
+        }
+        // Time/node guard: don't start an iteration we cannot finish
+        // (the previous completed depth's move stays valid regardless).
+        if completed_depth >= 2 {
+            if ab.nodes > ab.cap * 2 / 3 {
+                break;
+            }
+            if let Some(total) = total_budget {
+                if t0.elapsed() > total / 2 {
+                    break;
+                }
+            }
+        }
+        // Root move order: previous best, TT move, then PAWN prior order.
+        let mut ordered: Vec<Move> = Vec::with_capacity(allowed.len());
+        let push_mv = |ordered: &mut Vec<Move>, m: Move| {
+            if allowed.contains(&m) && !ordered.contains(&m) {
+                ordered.push(m);
+            }
+        };
+        if completed_depth > 0 { push_mv(&mut ordered, best_mv); }
+        if let Some(m) = tt_root_mv { push_mv(&mut ordered, m); }
+        for &m in &root_order { push_mv(&mut ordered, m); }
+        for &m in &allowed { push_mv(&mut ordered, m); }
+
+        let mut alpha = -CHEAP_MATE;
+        let mut beta = CHEAP_MATE;
+        let mut delta: i32 = 50;
+        if depth >= 4 && completed_depth > 0 {
+            alpha = best_score - 50;
+            beta = best_score + 50;
+        }
+        let mut widenings = 0u32;
+        let iter_score: i32;
+        let mut iter_scores: Vec<(Move, i32)> = Vec::with_capacity(ordered.len());
+        loop {
+            iter_scores.clear();
+            let mut cur_alpha = alpha;
+            let mut cur_best = -CHEAP_MATE - 1;
+            let mut cur_mv: Option<Move> = None;
+            for (i, &m) in ordered.iter().enumerate() {
+                let child = play(board, m);
+                let s = if i == 0 {
+                    -ab.ab(&child, depth - 1, -beta, -cur_alpha, 1, true)
+                } else {
+                    let sc = -ab.ab(&child, depth - 1, -cur_alpha - 1, -cur_alpha, 1, false);
+                    if !ab.stop && sc > cur_alpha && sc < beta {
+                        -ab.ab(&child, depth - 1, -beta, -cur_alpha, 1, true)
+                    } else { sc }
+                };
+                if ab.stop { break; }
+                iter_scores.push((m, s));
+                if s > cur_best { cur_best = s; cur_mv = Some(m); }
+                if s > cur_alpha { cur_alpha = s; }
+                // Root fail-high cutoff is handled by the aspiration
+                // widening below; search all moves for stable root scores
+                // unless the window already failed high.
+                if cur_alpha >= beta { break; }
+            }
+            if ab.stop {
+                break 'id;
+            }
+            if cur_mv.is_none() {
+                break 'id;
+            }
+            if cur_best <= alpha {
+                // Fail low: widen downward and re-search.
+                beta = (alpha + beta) / 2;
+                alpha -= delta;
+                delta *= 2;
+                widenings += 1;
+                if widenings > 10 || alpha < -CHEAP_MATE + 1000 {
+                    alpha = -CHEAP_MATE;
+                    beta = CHEAP_MATE;
+                }
+                continue;
+            }
+            if cur_best >= beta {
+                // Fail high: widen upward and re-search.
+                beta += delta;
+                delta *= 2;
+                widenings += 1;
+                if widenings > 10 || beta > CHEAP_MATE - 1000 {
+                    alpha = -CHEAP_MATE;
+                    beta = CHEAP_MATE;
+                }
+                continue;
+            }
+            iter_score = cur_best;
+            // Accept: first strict maximum tracked during the loop (NOT
+            // max_by_key over scores — that returns the *last* tied move,
+            // which let arbitrary quiet ties win the root).
+            best_mv = cur_mv.unwrap_or(fallback);
+            root_scores = iter_scores;
+            break;
+        }
+        best_score = iter_score;
+        completed_depth = depth;
+        if ctx.uci_info {
+            let pv = cheap_tt_pv(&ab.tt, board, best_mv, 32);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let mut line = format!("info depth {depth} seldepth {} score cp {} nodes {} nps {} time {}",
+                ab.seldepth.max(depth as usize), best_score.clamp(-CHEAP_MATE, CHEAP_MATE),
+                ab.nodes, (ab.nodes as f64 * 1000.0 / ms.max(1.0)) as u64, ms as u64);
+            if !pv.is_empty() {
+                line.push_str(&format!(" pv {}", pv.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(" ")));
+            }
+            line.push_str(&format!(" lily_dnodes {} lily_nn {}", ab.nodes, ctx.nn_evals - s_evals));
+            use std::io::Write;
+            let mut so = std::io::stdout().lock();
+            let _ = so.write_all(line.as_bytes());
+            let _ = so.write_all(b"\n");
+            let _ = so.flush();
+        }
+        if best_score.abs() > CHEAP_MATE - 1000 {
+            break; // forced mate found
+        }
+    }
+
+    stats.d_depth = completed_depth;
+    stats.d_nodes = ab.nodes;
+    stats.nn_evals = ctx.nn_evals - s_evals;
+    stats.cache_hits = ctx.cache_hits - s_hits;
+    ctx.d_tt = ab.tt;
+
+    // Winning-repetition guard (same policy as Mode C): never spend a won
+    // game on a repetition while a non-repeating alternative exists.
+    let mut final_mv = best_mv;
+    if let Some(h) = history {
+        if wp_root > opts.rep_wp && h.repetition_count(&play(board, best_mv)) >= 1 {
+            if let Some(&(m, _)) = root_scores.iter()
+                .filter(|(m, _)| h.repetition_count(&play(board, *m)) == 0)
+                .max_by_key(|x| x.1) {
+                final_mv = m;
+                stats.repetition_guard = true;
+            }
+        }
+    }
+    (Some(final_mv), stats)
+}
+
+/// Root candidate rows for `pick_best_c` (respecting `searchmoves`),
+/// with Q read through `edge_q_c` (recursive-aware when enabled).
+fn root_candidates_c(tree: &CTree, root: usize, opts: &SearchCOptions) -> Vec<(Move, u32, f32, f32, Option<SolverC>)> {
+    let all: Vec<(Move, u32, f32, f32, Option<SolverC>)> = tree.nodes[root].edges.iter()
+        .map(|e| {
+            let q = if e.visits > 0 { edge_q_c(tree, e, 0.0, opts) } else { 0.0 };
+            (e.mv, e.visits, q, e.prior, e.child.map(|ci| tree.nodes[ci].solver))
+        }).collect();
+    match &opts.root_allow {
+        Some(a) if !a.is_empty() => {
+            let f: Vec<_> = all.iter().copied().filter(|c| a.contains(&c.0)).collect();
+            if f.is_empty() { all } else { f }
+        }
+        _ => all,
+    }
+}
+
+/// Force-expand the cheap-AB refutation PV `pv` into the tree and back
+/// its leaf evaluation up along the injected path (PV-injection
+/// verifier, §15). Costs ~one NN eval per newly-expanded node on the
+/// line; already-expanded nodes are re-valued at their current estimate.
+/// When recursive backup is on, `q_backed` recomputation propagates the
+/// refutation to every transposition parent of the line immediately.
+#[allow(clippy::too_many_arguments)]
+fn inject_pv_c(
+    ctx: &mut EvalCtx, tree: &mut CTree, root: usize,
+    history: Option<&HistoryBoard>, opts: &SearchCOptions, stats: &mut FastStats, pv: &[Move],
+) {
+    let mut path: Vec<(usize, usize)> = Vec::with_capacity(pv.len());
+    let mut cur = root;
+    let mut leaf_wp = tree.nodes[cur].est_wp01();
+    let mut leaf_node: Option<usize> = None;
+    let mut finished = false;
+    for &mv in pv {
+        if !tree.nodes[cur].expanded {
+            match expand_node_c(ctx, tree, cur, history, opts, stats) {
+                ExpandC::Value(w) => { leaf_wp = w; leaf_node = Some(cur); finished = true; break; }
+                ExpandC::Forced => {}
+            }
+        }
+        if tree.nodes[cur].edges.is_empty() {
+            leaf_wp = tree.nodes[cur].est_wp01();
+            leaf_node = Some(cur);
+            finished = true;
+            break;
+        }
+        let Some(ei) = tree.nodes[cur].edges.iter().position(|e| e.mv == mv) else {
+            leaf_wp = tree.nodes[cur].est_wp01();
+            leaf_node = Some(cur);
+            finished = true;
+            break;
+        };
+        path.push((cur, ei));
+        let ci = match tree.nodes[cur].edges[ei].child {
+            Some(ci) => ci,
+            None => create_child_c(tree, cur, ei),
+        };
+        if ci == root || path.iter().any(|&(ni, _)| ni == ci) {
+            leaf_wp = tree.nodes[ci].est_wp01();
+            leaf_node = None;
+            finished = true;
+            break;
+        }
+        cur = ci;
+    }
+    if !finished {
+        if !tree.nodes[cur].expanded {
+            match expand_node_c(ctx, tree, cur, history, opts, stats) {
+                ExpandC::Value(w) => { leaf_wp = w; leaf_node = Some(cur); }
+                ExpandC::Forced => { leaf_wp = tree.nodes[cur].est_wp01(); leaf_node = Some(cur); }
+            }
+        } else {
+            leaf_wp = tree.nodes[cur].est_wp01();
+            leaf_node = Some(cur);
+        }
+    }
+    if let Some(ln) = leaf_node {
+        tree.nodes[ln].visits += 1;
+        tree.nodes[ln].value_sum += leaf_wp as f64;
+    }
+    let mut v = leaf_wp;
+    for &(ni, ei) in path.iter().rev() {
+        v = 1.0 - v;
+        tree.nodes[ni].edges[ei].visits += 1;
+        tree.nodes[ni].edges[ei].w += v as f64;
+        tree.nodes[ni].edges[ei].w2 += (v as f64) * (v as f64);
+        tree.nodes[ni].visits += 1;
+        tree.nodes[ni].value_sum += v as f64;
+    }
+    if opts.use_solver {
+        if let Some(ln) = leaf_node {
+            recompute_solver_c(tree, ln, opts);
+        }
+        for &(ni, _) in path.iter().rev() {
+            recompute_solver_c(tree, ni, opts);
+        }
+    }
+    if opts.recursive_backup {
+        if let Some(ln) = leaf_node {
+            recompute_q_backed_c(tree, ln, opts.backup_beta);
+        }
+        for &(ni, _) in path.iter().rev() {
+            recompute_q_backed_c(tree, ni, opts.backup_beta);
+        }
+    }
 }
 
 pub fn search_c(
@@ -2192,6 +2971,14 @@ pub fn search_c(
     };
     let tree = tree_owned.as_mut().unwrap();
     tree.root = root;
+    if !opts.recursive_backup {
+        // A previous move may have run with recursive backup on (same
+        // ctx): its q_backed values must not leak into the classic
+        // visit-mean estimates of this search.
+        for n in &mut tree.nodes {
+            n.q_backed_valid = false;
+        }
+    }
 
     // Bug 7: repetition-derived solver proofs are only valid for the
     // game history they were derived under. A continuing game appends
@@ -2219,6 +3006,9 @@ pub fn search_c(
     // Fresh root-visit snapshot for LCB (mode 5): taken lazily once the
     // root is expanded, before any sim traverses a root edge.
     let mut root_snap: Option<Vec<(Move, u32, f64, f64)>> = None;
+    // PV-injection verifier (§15): probe once at ~80% of the NN budget.
+    let mut pv_inject_checked = !opts.pv_inject;
+    let pv_inject_at = (budget * 4 / 5).max(1);
     // Live UCI info pacing (only when ctx.uci_info): first line after ~0.4s,
     // then at most ~2.5/s, so stdout stays readable for GUIs.
     let search_t0 = std::time::Instant::now();
@@ -2242,6 +3032,34 @@ pub fn search_c(
         if root_snap.is_none() && tree.nodes[root].expanded {
             root_snap = Some(tree.nodes[root].edges.iter()
                 .map(|e| (e.mv, e.visits, e.w, e.w2)).collect());
+        }
+        // ---- PV-injection verifier (once, at ~80% of budget) ----
+        // Cheap AB only *alarms*: if it strongly disagrees with the
+        // interim leader, force-expand its refutation PV into the tree
+        // and let NN evals + the remaining ~20% of search adjudicate.
+        // No hard override — a false alarm costs a few NN evals and the
+        // search keeps its move (cf. hard cheap veto, §7 H7).
+        if !pv_inject_checked && ctx.nn_evals - s_evals >= pv_inject_at {
+            pv_inject_checked = true;
+            if tree.nodes[root].expanded {
+                let cands = root_candidates_c(tree, root, opts);
+                if let Some(ci) = pick_best_c(&cands, opts.use_solver, opts.root_mode) {
+                    let interim = cands[ci].0;
+                    if let Some((cb, cbs, ccs, cdepth, pv)) = cheap_ab_root_pv(
+                        board, interim, opts.pv_inject_ab_nodes, opts.pv_inject_pst_pct) {
+                        if cb != interim && cdepth >= 5 && cbs - ccs > opts.pv_inject_cp
+                            && root_allowed(&opts.root_allow, cb) {
+                            eprintln!("pvinject alarm interim={interim} cheap_best={cb} scores interim={ccs}cp best={cbs}cp depth={cdepth} pv_len={} pv={:?}",
+                                pv.len(),
+                                pv.iter().map(|m| m.to_string()).collect::<Vec<_>>());
+                            let nn0 = ctx.nn_evals;
+                            inject_pv_c(ctx, tree, root, history, opts, &mut stats, &pv);
+                            stats.pv_injected = true;
+                            stats.pv_inject_nn += ctx.nn_evals - nn0;
+                        }
+                    }
+                }
+            }
         }
         // ---- selection + expansion (one simulation, B=1) ----
         let mut path: Vec<(usize, usize)> = Vec::with_capacity(32);
@@ -2406,6 +3224,15 @@ pub fn search_c(
                 recompute_solver_c(tree, ni, opts);
             }
         }
+        // ---- recursive backup along the path, leaf-up (§15) ----
+        if opts.recursive_backup {
+            if let Some(ln) = leaf_node {
+                recompute_q_backed_c(tree, ln, opts.backup_beta);
+            }
+            for &(ni, _) in path.iter().rev() {
+                recompute_q_backed_c(tree, ni, opts.backup_beta);
+            }
+        }
         if ctx.nn_evals > nn_before_sim || tree.nodes.len() > nodes_before_sim {
             productive_sims += 1;
         }
@@ -2416,7 +3243,7 @@ pub fn search_c(
         if ctx.uci_info && sims % 128 == 0 && last_info.elapsed() >= std::time::Duration::from_millis(400) {
             last_info = std::time::Instant::now();
             let cands: Vec<(Move, u32, f32, f32, Option<SolverC>)> = tree.nodes[root].edges.iter()
-                .map(|e| (e.mv, e.visits, if e.visits > 0 { (e.w / e.visits as f64) as f32 } else { 0.0 },
+                .map(|e| (e.mv, e.visits, if e.visits > 0 { edge_q_c(tree, e, 0.0, opts) } else { 0.0 },
                       e.prior, e.child.map(|ci| tree.nodes[ci].solver)))
                 .collect();
             let cur_mv = pick_best_c(&cands, opts.use_solver, opts.root_mode).map(|i| cands[i].0);
@@ -2433,7 +3260,7 @@ pub fn search_c(
     // ---- root choice (Bug 4): proved win > pool by solver rank/Q/visits ----
     let root_moves_all: Vec<(Move, u32, f32, f32, Option<SolverC>)> = tree.nodes[root].edges.iter()
         .map(|e| {
-            let q = if e.visits > 0 { (e.w / e.visits as f64) as f32 } else { 0.0 };
+            let q = if e.visits > 0 { edge_q_c(tree, e, 0.0, opts) } else { 0.0 };
             let cs = e.child.map(|ci| tree.nodes[ci].solver);
             (e.mv, e.visits, q, e.prior, cs)
         })
@@ -2519,7 +3346,16 @@ pub fn search_c(
                 }
                 let mean1 = ((ew - sw) / n1 as f64) as f32;
                 let var1 = (((ew2 - sw2) / n1 as f64) - (mean1 as f64) * (mean1 as f64)).max(0.0) as f32;
-                let lcb = mean1 - opts.lcb_z * var1.sqrt() / (n1 as f32).sqrt();
+                // Variance floor (§15): empirical Welford variance collapses
+                // toward 0 at small fresh-N (16 similar leaf values ⇒ σ≈0 ⇒
+                // no LCB penalty ⇒ noisy leaders flip). Pool the SSD with a
+                // σ0² prior (16 pseudo-observations) so σ_eff stays honest.
+                let var_eff = if opts.lcb_sigma0 > 0.0 {
+                    (var1 * n1 as f32 + 16.0 * opts.lcb_sigma0 * opts.lcb_sigma0) / (n1 as f32 + 16.0)
+                } else {
+                    var1
+                };
+                let lcb = mean1 - opts.lcb_z * var_eff.sqrt() / (n1 as f32).sqrt();
                 let key = (lcb, c.2, c.1);
                 if best_i.is_none() || key > best_key {
                     best_i = Some(i);
@@ -2541,6 +3377,65 @@ pub fn search_c(
         for (mv, v, q, p, s) in rows.iter().take(12) {
             eprintln!("  {} visits={:>5} Q={:.3} prior={:.4} solver={:?}{}", mv, v, q, p, s,
                 if Some(*mv) == chosen { "  <== chosen" } else { "" });
+        }
+    }
+
+    // Optional subtree dump (LINN_C_DEBUG_SUBTREE="e1e6,f6a1"): walk the
+    // comma-separated UCI line from the root and print the target node's
+    // edge table (visits / mean-Q / recursive-Q / prior / solver / child
+    // values) — for diagnosing ply-2/3 backup dilution (Exhibit B §15).
+    if let Ok(spec) = std::env::var("LINN_C_DEBUG_SUBTREE") {
+        if !spec.trim().is_empty() {
+            let mut cur = root;
+            eprintln!("debugsubtree spec={spec}");
+            for tok in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let host = tree.nodes[cur].board.clone();
+                let Ok(mv) = cozy_chess::util::parse_uci_move(&host, tok) else {
+                    eprintln!("  {tok}: unparseable at {}", host);
+                    break;
+                };
+                let Some(ei) = tree.nodes[cur].edges.iter().position(|e| e.mv == mv) else {
+                    eprintln!("  {tok}: no such root edge at depth node {cur}");
+                    break;
+                };
+                let e = &tree.nodes[cur].edges[ei];
+                let (cv, cq, cqb, cval) = match e.child {
+                    Some(ci) => {
+                        let cn = &tree.nodes[ci];
+                        (cn.visits, cn.est_wp01(), cn.q_backed, cn.eval_wp.unwrap_or(-1.0))
+                    }
+                    None => (0, 0.0, 0.0, -1.0),
+                };
+                eprintln!("  path {tok}: edge visits={} meanQ={:.3} recQ={:.3} prior={:.4} child_node={:?} child_visits={} child_est={:.3} child_qbacked={:.3} child_evalraw={:.3} child_solver={:?}",
+                    e.visits,
+                    if e.visits > 0 { (e.w / e.visits as f64) as f32 } else { 0.0 },
+                    edge_q_c(tree, e, 0.0, opts), e.prior, e.child, cv, cq, cqb, cval,
+                    e.child.map(|ci| tree.nodes[ci].solver));
+                match e.child {
+                    Some(ci) => cur = ci,
+                    None => break,
+                }
+            }
+            let node = &tree.nodes[cur];
+            eprintln!("  target node {cur} visits={} est={:.3} qbacked={:.3} valid={} evalraw={:.3} solver={:?} expanded={}",
+                node.visits, node.est_wp01(), node.q_backed, node.q_backed_valid,
+                node.eval_wp.unwrap_or(-1.0), node.solver, node.expanded);
+            if node.expanded {
+                let mut rows: Vec<&EdgeC> = node.edges.iter().collect();
+                rows.sort_by(|a, b| b.visits.cmp(&a.visits));
+                for e in rows.iter().take(12) {
+                    let (cv, cq, cqb) = match e.child {
+                        Some(ci) => (tree.nodes[ci].visits, tree.nodes[ci].est_wp01(), tree.nodes[ci].q_backed),
+                        None => (0, 0.0, 0.0),
+                    };
+                    eprintln!("    {} visits={:>5} meanQ={:.3} recQ={:.3} prior={:.4} rank={} child_visits={} child_est={:.3} child_qbacked={:.3} child_solver={:?}",
+                        e.mv,
+                        e.visits,
+                        if e.visits > 0 { (e.w / e.visits as f64) as f32 } else { 0.0 },
+                        edge_q_c(tree, e, 0.0, opts), e.prior, e.rank, cv, cq, cqb,
+                        e.child.map(|ci| tree.nodes[ci].solver));
+                }
+            }
         }
     }
 
@@ -3334,6 +4229,164 @@ mod tests {
         let tree = CTree { nodes, table: Default::default(), root: 0 };
         assert_eq!(tree.pv_line(), vec!["g1f3", "g8f6", "f3g1"]);
         assert_eq!(tree.pv_depth(), 3);
+    }
+
+    #[test]
+    fn recursive_backup_softmax_promotes_best_child() {
+        // Synthetic: root (White) with two visited edges to children whose
+        // current backed values (Black stm) are 0.9 (good for Black ⇒ bad
+        // for White) and 0.4. β=0 (recursive visit-mean) ⇒ Q ≈ (0.5 +
+        // 20·mean(0.1, 0.6))/21 ≈ 0.357. β=6 weights the better-for-White
+        // child ~e³ higher per visit ⇒ Q rises toward its 0.6. Also checks
+        // edge_q_c reads the child's current q_backed, not the frozen mean.
+        let b: Board = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1".parse().unwrap();
+        let legal = legal_moves(&b);
+        let b_child = b.clone();
+        let mk_child = |q: f32| {
+            let mut n = NodeC::new(b_child.clone());
+            n.eval_wp = Some(q);
+            n.q_backed = q;
+            n.q_backed_valid = true;
+            n
+        };
+        let mut root = NodeC::new(b.clone());
+        root.expanded = true;
+        root.eval_wp = Some(0.5);
+        root.edges = vec![
+            EdgeC { mv: legal[0], prior: 0.5, q_init: None, visits: 10, w: 9.0, w2: 8.1, child: Some(1), rank: 0, child_hash: 1 },
+            EdgeC { mv: legal[1], prior: 0.5, q_init: None, visits: 10, w: 4.0, w2: 1.6, child: Some(2), rank: 1, child_hash: 2 },
+        ];
+        let mut tree = CTree::new(b);
+        tree.nodes[0] = root;
+        tree.nodes.push(mk_child(0.9));
+        tree.nodes.push(mk_child(0.4));
+        let opts0 = SearchCOptions { recursive_backup: true, backup_beta: 0.0, ..Default::default() };
+        recompute_q_backed_c(&mut tree, 0, 0.0);
+        let q0 = tree.nodes[0].q_backed;
+        assert!((q0 - 0.357).abs() < 0.01, "beta0 q={q0}");
+        // Frozen-mean edge Q for edge0 would be 0.9; recursive reads child.
+        let e0 = &tree.nodes[0].edges[0];
+        let eq = edge_q_c(&tree, e0, 0.0, &opts0);
+        assert!((eq - 0.1).abs() < 1e-6, "edge_q recursive={eq}");
+        recompute_q_backed_c(&mut tree, 0, 6.0);
+        let q6 = tree.nodes[0].q_backed;
+        assert!(q6 > q0 + 0.1, "beta6 q={q6} should exceed beta0 {q0}");
+        assert!(q6 < 0.6, "beta6 q={q6} still blended with raw 0.5");
+        // With recursive off, edge_q falls back to the frozen mean.
+        let off = SearchCOptions::default();
+        let e0 = &tree.nodes[0].edges[0];
+        assert!((edge_q_c(&tree, e0, 0.0, &off) - 0.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cheap_pv_flags_exhibits_b_and_c() {
+        // Damped-PST probe at injection cap: B margin >100cp vs Re6 with
+        // Be6 best; C margin >150cp with the SF refutation as PV prefix.
+        let bb: Board = "5r1k/1p5p/p1pn1qp1/3B4/1PP2p2/P2Q1P2/5P1P/4R1K1 w - - 0 31".parse().unwrap();
+        let (best, bcp, ccp, depth, pv) = cheap_ab_root_pv(&bb, mv("e1e6"), 200_000, 25).unwrap();
+        assert_eq!(best, mv("d5e6"));
+        assert!(bcp - ccp > 100, "B margin {}cp", bcp - ccp);
+        assert!(depth >= 5);
+        assert_eq!(pv[0], mv("e1e6"));
+        assert!(pv.len() >= 4);
+        let bc: Board = "r1q2bk1/2pb1ppp/2nn4/p2N2B1/P7/1pPB1NQ1/1P3PPP/2KRr3 w - - 0 20".parse().unwrap();
+        let (best, bcp, ccp, depth, pv) = cheap_ab_root_pv(&bc, mv("d5f6"), 200_000, 25).unwrap();
+        assert_eq!(best, mv("d1e1"));
+        assert!(bcp - ccp > 150, "C margin {}cp", bcp - ccp);
+        assert!(depth >= 5);
+        assert_eq!(pv[..4], [mv("d5f6"), mv("g7f6"), mv("g5f6"), mv("d7g4")]);
+    }
+
+    #[test]
+    fn cheap_pv_diagnostic() {
+        // Margin/PV probe for the PV-injection verifier (§15): damped-PST
+        // cheap AB on Exhibits A/B/C at injection-sized caps.
+        let cases: [(&str, &str, &str); 3] = [
+            ("A_b4", "8/p1p1bkpp/PpP5/4p3/2P4P/5pP1/1P1B1P2/6K1 w - - 1 30", "b2b4"),
+            ("B_Re6", "5r1k/1p5p/p1pn1qp1/3B4/1PP2p2/P2Q1P2/5P1P/4R1K1 w - - 0 31", "e1e6"),
+            ("C_nf6", "r1q2bk1/2pb1ppp/2nn4/p2N2B1/P7/1pPB1NQ1/1P3PPP/2KRr3 w - - 0 20", "d5f6"),
+        ];
+        for (label, fen, chosen) in cases {
+            let b: Board = fen.parse().unwrap();
+            for (cap, pst) in [(100_000u64, 25i32), (200_000, 25), (100_000, 100), (200_000, 100), (1_000_000, 25)] {
+                let t0 = std::time::Instant::now();
+                let r = cheap_ab_root_pv(&b, mv(chosen), cap, pst);
+                match r {
+                    Some((best, bcp, ccp, depth, pv)) => eprintln!(
+                        "{label} cap={cap} pst={pst}: best={best} best_cp={bcp} chosen_cp={ccp} margin={} depth={depth} pv={:?} in {:.2}s",
+                        bcp - ccp, pv, t0.elapsed().as_secs_f64()),
+                    None => eprintln!("{label} cap={cap} pst={pst}: NO VERDICT in {:.2}s", t0.elapsed().as_secs_f64()),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mode_d_avoids_exhibit_blunders() {
+        // Mode D v1 (student AB + root PAWN ordering): on the three
+        // 2026-12-11 exhibits the student search must not pick the game
+        // blunder. A: cheap best is h5 (b4 margin small but positive at
+        // every depth probed). B: Re6 is heavily punished by the student
+        // search (Be6/Be4 both avoid it; SF ranks Be6 first, Be4 third).
+        // C (v3 net here; the v2 regression is covered by construction of
+        // the same search): Rxe1 over the Nf6+ sac.
+        let Some(net) = load_net_if_present() else { return };
+        let cases: [(&str, &[&str]); 3] = [
+            ("8/p1p1bkpp/PpP5/4p3/2P4P/5pP1/1P1B1P2/6K1 w - - 1 30", &["h4h5"]),
+            ("5r1k/1p5p/p1pn1qp1/3B4/1PP2p2/P2Q1P2/5P1P/4R1K1 w - - 0 31", &["d5e6", "d5e4"]),
+            ("r1q2bk1/2pb1ppp/2nn4/p2N2B1/P7/1pPB1NQ1/1P3PPP/2KRr3 w - - 0 20", &["d1e1"]),
+        ];
+        for (fen, ok_moves) in cases {
+            let b: Board = fen.parse().unwrap();
+            let mut ctx = EvalCtx::new(&net, 8192);
+            let o = SearchDOptions { node_cap: 300_000, ..Default::default() };
+            let (m, st) = search_d(&mut ctx, None, &b, &o);
+            let m = m.expect("mode d returns a move");
+            assert!(ok_moves.iter().any(|&s| mv(s) == m),
+                "fen {fen}: mode d picked {m}, expected one of {ok_moves:?} (depth {}, nodes {})",
+                st.d_depth, st.d_nodes);
+            assert!(st.d_depth >= 5, "mode d depth {} < 5 on {fen}", st.d_depth);
+        }
+    }
+
+    #[test]
+    fn mode_d_student_net_path() {
+        // Student seam: ctx net as Tier-1 eval (the mini-PAWN drop-in
+        // path). With a full PAWN net as student the search is node-capped
+        // tiny (each node is a real forward), but must still find the
+        // hanging queen from value alone.
+        let Some(net) = load_net_if_present() else { return };
+        let b: Board = "4q2k/8/8/8/8/8/8/4Q2K w - - 0 1".parse().unwrap();
+        let mut ctx = EvalCtx::new(&net, 8192);
+        let o = SearchDOptions { node_cap: 300, use_ctx_net_as_student: true, ..Default::default() };
+        let (m, _) = search_d(&mut ctx, None, &b, &o);
+        assert_eq!(m, Some(mv("e1e8")));
+    }
+
+    #[test]
+    fn mode_d_respects_root_allow_and_tiny_cap() {
+        let Some(net) = load_net_if_present() else { return };
+        let b: Board = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1".parse().unwrap();
+        let mut ctx = EvalCtx::new(&net, 8192);
+        let o = SearchDOptions { node_cap: 50_000, root_allow: Some(vec![mv("e2e4")]), ..Default::default() };
+        let (m, _) = search_d(&mut ctx, None, &b, &o);
+        assert_eq!(m, Some(mv("e2e4")));
+        // Tiny cap: no iteration completes -> fallback (root PAWN order)
+        // must still be a legal move.
+        let o = SearchDOptions { node_cap: 10, ..Default::default() };
+        let (m, _) = search_d(&mut ctx, None, &b, &o);
+        assert!(legal_moves(&b).contains(&m.expect("fallback move")));
+    }
+
+    #[test]
+    fn mode_d_wins_hanging_queen() {
+        let Some(net) = load_net_if_present() else { return };
+        // White Qe1 can capture the undefended black queen on e8.
+        let b: Board = "4q2k/8/8/8/8/8/8/4Q2K w - - 0 1".parse().unwrap();
+        let mut ctx = EvalCtx::new(&net, 8192);
+        let o = SearchDOptions { node_cap: 50_000, ..Default::default() };
+        let (m, _) = search_d(&mut ctx, None, &b, &o);
+        assert_eq!(m, Some(mv("e1e8")));
     }
 
     #[test]

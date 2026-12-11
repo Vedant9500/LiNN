@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Stockfish 19 vs Lily — live</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>♞</text></svg>">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap header-inner">
+      <div class="title-group">
+        <h1 id="title">Stockfish 19 <span class="vs">vs</span> Lily</h1>
+        <span class="pill" id="statuspill">idle</span>
+        <span class="pill" id="clockpill">10+0</span>
+        <span class="pill" id="elapsedpill">⏱ 0:00.0</span>
+      </div>
+      <div class="actions">
+        <button id="livebtn" disabled>● live</button>
+        <button id="stopbtn" disabled>Stop</button>
+        <button id="startbtn" class="primary">Start game</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="wrap">
+    <div id="resultbar"></div>
+
+    <details class="settings card" id="settingspanel">
+      <summary>⚙ Settings <span class="summary-note">game clock · search mode · per-move limits · opening — applied on next Start</span></summary>
+      <div class="sgrid">
+        <label>Clock minutes<input id="set_clock_min" type="number" step="0.5" min="0.25" max="120"></label>
+        <label>Increment sec<input id="set_inc_sec" type="number" step="1" min="0" max="120"></label>
+        <label>Lily color<select id="set_lily_color"><option value="w">White</option><option value="b">Black</option></select></label>
+        <label>Lily net<select id="set_lily_net"><option value="lily_v3.bin">lily_v3.bin</option><option value="lily_v2.bin">lily_v2.bin</option></select></label>
+        <label>Lily search<select id="set_search_mode"><option value="c">Mode C (PUCT)</option><option value="d">Mode D (student AB)</option><option value="ab">AB</option></select></label>
+        <label>Mode C backup<select id="set_recursive_mode"><option value="b0">recursive β0 (default)</option><option value="b6">recursive β6</option><option value="off">classic mean</option></select></label>
+        <label>Mode D node cap<input id="set_d_nodes" type="number" step="50000" min="1000"></label>
+        <label>Lily per-move limit<select id="set_lily_limit_mode"><option value="clock">clock</option><option value="nodes">nodes</option><option value="depth">depth</option><option value="movetime">movetime ms</option></select></label>
+        <label>Lily limit value<input id="set_lily_limit_value" type="number" min="1"></label>
+        <label>SF per-move limit<select id="set_sf_limit_mode"><option value="clock">clock</option><option value="nodes">nodes</option><option value="depth">depth</option><option value="movetime">movetime ms</option></select></label>
+        <label>SF limit value<input id="set_sf_limit_value" type="number" min="1"></label>
+        <label>SF threads<input id="set_sf_threads" type="number" min="1" max="16"></label>
+        <label>SF hash MB<input id="set_sf_hash" type="number" min="1" max="1024"></label>
+        <label>Opening plies<input id="set_opening_plies" type="number" min="0" max="30"></label>
+        <label>Opening seed (blank = random)<input id="set_opening_seed" type="number"></label>
+        <label>Opening window cp<input id="set_opening_window_cp" type="number" min="0" max="500"></label>
+        <label>Max plies (0 = unlimited)<input id="set_max_plies" type="number" min="0" max="400"></label>
+      </div>
+      <div class="settings-actions">
+        <button id="applysettings" class="primary">Apply settings</button>
+        <span class="snote" id="settingsnote">Engines respawn with these options on the next Start; a running game is unaffected.</span>
+      </div>
+    </details>
+
+    <main>
+      <section class="boardcol">
+        <div class="boardwrap">
+          <div class="evalbar" title="Evaluation (White perspective)"><div class="w" id="evalfill" style="height:50%"></div><div class="mid"></div></div>
+          <div class="board" id="board"></div>
+        </div>
+        <div class="clocks">
+          <div class="clock" id="clockw"><div class="who" id="whowho">White</div><div class="t" id="tw">10:00.0</div></div>
+          <div class="clock" id="clockb"><div class="who" id="bhwho">Black</div><div class="t" id="tb">10:00.0</div></div>
+        </div>
+        <div id="matline"></div>
+        <div class="graphcard">
+          <div class="cardlabel">Evaluation <span>(White perspective, ±1000 cp)</span></div>
+          <svg class="graph" id="graph" viewBox="0 0 600 90" preserveAspectRatio="none"></svg>
+        </div>
+      </section>
+
+      <section class="sidecol">
+        <div class="panels">
+          <div class="card engine" id="card-lily"></div>
+          <div class="card engine" id="card-stockfish"></div>
+        </div>
+        <div class="card movescard">
+          <h2 class="cardtitle">Moves <span class="sub" id="movesub">click a move to inspect that position</span></h2>
+          <div class="moves-scroll">
+            <table class="moves"><tbody id="movebody"></tbody></table>
+          </div>
+          <div id="movedetail"></div>
+        </div>
+      </section>
+    </main>
+
+    <p class="foot">
+      Clocks are real (10+0 by default, <code>go wtime/btime</code> — no fixed depth/time per move).
+      Games start from a preplayed opening sampled from Stockfish MultiPV (<code>--opening-plies</code>, seed in the PGN header)
+      or an arbitrary <code>--start-fen</code>, so repeated games differ like real engine matches.
+      Lily: Mode C persistent PUCT; <b>depth</b> = PV depth, <b>nodes</b> = NN evals this move,
+      <b>score</b> = 400·logit(root-edge win prob Q) (shown as centipawns for comparability),
+      sims = root visits, tree = persistent-tree arena size. Stockfish: standard UCI info.
+      Eval bar/graph use the side-to-move score converted to White's perspective, clamped ±1000cp.
+    </p>
+  </div>
+</body>
+</html>

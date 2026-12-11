@@ -24,6 +24,10 @@ Design notes:
     400*logit(Q)). Its stderr root-candidate dump (LINN_C_DEBUG_ROOT=1)
     is attached to each move record.
   * On finish/abort the game is saved as PGN + JSON under games/.
+  * The page itself lives in scripts/webui/ (index.html + style.css +
+    app.js) and is served as static files (re-read per request,
+    Cache-Control: no-store) — edit the page there, no restart needed.
+    Override the directory with --webui-dir.
 """
 
 import argparse
@@ -45,6 +49,7 @@ import chess
 import chess.pgn
 
 REPO = Path(__file__).resolve().parent.parent
+WEBUI_DIR = Path(__file__).resolve().parent / "webui"
 MOVE_RE = re.compile(r"^[a-h][1-8][a-h][1-8][qrbn]?$")
 INFO_KEYS = {
     "depth", "seldepth", "multipv", "nodes", "currmove", "currline",
@@ -687,317 +692,10 @@ class Game:
 
 
 # --------------------------------------------------------------------------
-# Web UI (single page, SSE)
+# Web UI — static page in scripts/webui/ (index.html / style.css / app.js),
+# served by Handler below. Edit those files directly; they are re-read
+# per request with Cache-Control: no-store, so page edits need no restart.
 # --------------------------------------------------------------------------
-HTML = r"""<!doctype html>
-<meta charset="utf-8">
-<title>Stockfish 19 vs Lily v3 — live</title>
-<style>
-  :root{--bg:#171a1e;--card:#21262c;--ink:#e8e6df;--dim:#9aa3ab;--acc:#7fb069;--red:#e06c60;--line:#333a41}
-  *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif}
-  header{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:12px 18px;border-bottom:1px solid var(--line)}
-  header h1{font-size:18px;margin:0;font-weight:650}
-  .pill{padding:2px 10px;border:1px solid var(--line);border-radius:99px;font-size:13px;color:var(--dim)}
-  .pill.on{color:#0d100e;background:var(--acc);border-color:var(--acc);font-weight:650}
-  button{background:#2c333b;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:7px 14px;cursor:pointer;font-size:14px}
-  button:disabled{opacity:.4;cursor:default}
-  button.primary{background:var(--acc);color:#0d100e;font-weight:650;border-color:var(--acc)}
-  main{display:grid;grid-template-columns:auto 1fr;gap:18px;padding:18px;max-width:1280px;margin:0 auto;align-items:start}
-  @media(max-width:900px){main{grid-template-columns:1fr}}
-  .boardwrap{display:flex;gap:8px;align-items:stretch}
-  .evalbar{width:16px;background:#3a3f45;border-radius:4px;position:relative;overflow:hidden;border:1px solid var(--line)}
-  .evalbar .w{position:absolute;left:0;right:0;bottom:0;background:#e8e6df;transition:height .3s}
-  .evalbar .mid{position:absolute;left:0;right:0;top:50%;height:1px;background:var(--red)}
-  .board{display:grid;grid-template-columns:repeat(8,min(9vw,64px));grid-template-rows:repeat(8,min(9vw,64px));border:1px solid var(--line);border-radius:6px;overflow:hidden}
-  .sq{display:flex;align-items:center;justify-content:center;font-size:min(7vw,44px);line-height:1;user-select:none;position:relative}
-  .sq.l{background:#b58863}.sq.d{background:#8a5f43}
-  .sq.last{box-shadow:inset 0 0 0 3px #d8b24a}
-  .sq.check{box-shadow:inset 0 0 0 4px var(--red)}
-  .sq .coord{position:absolute;font-size:10px;color:#0009;font-weight:700}
-  .P-w{color:#fff;text-shadow:0 1px 2px #000,0 0 3px #000}
-  .P-b{color:#111;text-shadow:0 1px 1px #fff6}
-  .clocks{display:flex;gap:10px;margin-top:10px}
-  .clock{flex:1;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 12px}
-  .clock .who{font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.06em}
-  .clock .t{font:600 26px ui-monospace,monospace}
-  .clock.active{border-color:var(--acc)}
-  .clock.low .t{color:var(--red)}
-  .panels{display:grid;grid-template-columns:1fr 1fr;gap:14px}
-  @media(max-width:640px){.panels{grid-template-columns:1fr}}
-  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px;min-height:150px}
-  .card h2{margin:0 0 2px;font-size:15px}
-  .card .sub{font-size:12px;color:var(--dim)}
-  .stats{display:grid;grid-template-columns:auto 1fr;gap:2px 12px;font:13px ui-monospace,monospace;margin-top:8px}
-  .stats dt{color:var(--dim)} .stats dd{margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .pv{margin-top:8px;font:12.5px ui-monospace,monospace;color:#cfd6bd;white-space:normal;word-break:break-word}
-  .thinking{color:var(--acc);font-weight:650}
-  .movescard{margin-top:14px}
-  table.moves{border-collapse:collapse;font:13.5px ui-monospace,monospace;width:100%}
-  table.moves td{padding:2px 8px;border-bottom:1px solid #ffffff10}
-  table.moves .n{color:var(--dim);width:34px}
-  table.moves td.mv{cursor:pointer;border-radius:4px}
-  table.moves td.mv:hover{background:#ffffff14}
-  table.moves td.sel{background:#d8b24a33}
-  .cands{font:12px ui-monospace,monospace;margin-top:6px}
-  .cands .row{display:grid;grid-template-columns:52px 1fr 118px;gap:8px;align-items:center;margin:2px 0}
-  .cands .bar{height:8px;background:#ffffff18;border-radius:3px;overflow:hidden}
-  .cands .bar i{display:block;height:100%;background:var(--acc)}
-  .cands .row.chosen{color:var(--acc);font-weight:650}
-  #resultbar{display:none;margin:0 18px;padding:10px 14px;border-radius:10px;background:#2c4a2f;border:1px solid var(--acc);font-weight:650}
-  .foot{padding:0 18px 18px;color:var(--dim);font-size:12.5px;max-width:1280px;margin:0 auto}
-  svg.graph{width:100%;height:90px;background:#ffffff08;border:1px solid var(--line);border-radius:10px;margin-top:14px}
-  details.settings{margin:0 18px 14px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 14px}
-  details.settings summary{cursor:pointer;font-weight:650}
-  .sgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:10px}
-  .sgrid label{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--dim)}
-  .sgrid input,.sgrid select{background:#171a1e;color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font-size:14px}
-  .snote{font-size:12px;color:var(--dim)}
-  .mvsub{font-size:10.5px;color:var(--dim)}
-  #matline{font-size:12.5px;color:var(--dim);margin-top:6px}
-</style>
-<header>
-  <h1 id="title">Stockfish 19 vs Lily v3</h1>
-  <span class="pill" id="statuspill">idle</span>
-  <span class="pill" id="clockpill">10+0</span>
-  <span class="pill" id="elapsedpill">⏱ 0:00.0</span>
-  <span style="flex:1"></span>
-  <button id="livebtn" disabled>● live</button>
-  <button id="stopbtn" disabled>Stop</button>
-  <button id="startbtn" class="primary">Start game</button>
-</header>
-<div id="resultbar"></div>
-<details class="settings" id="settingspanel">
-  <summary>⚙ Settings — game clock, search mode, per-move limits, opening (stored server-side, applied on next Start)</summary>
-  <div class="sgrid">
-    <label>Clock minutes<input id="set_clock_min" type="number" step="0.5" min="0.25" max="120"></label>
-    <label>Increment sec<input id="set_inc_sec" type="number" step="1" min="0" max="120"></label>
-    <label>Lily color<select id="set_lily_color"><option value="w">White</option><option value="b">Black</option></select></label>
-    <label>Lily net<select id="set_lily_net"><option value="lily_v3.bin">lily_v3.bin</option><option value="lily_v2.bin">lily_v2.bin</option></select></label>
-    <label>Lily search<select id="set_search_mode"><option value="c">Mode C (PUCT)</option><option value="d">Mode D (student AB)</option><option value="ab">AB</option></select></label>
-    <label>Mode C backup<select id="set_recursive_mode"><option value="b0">recursive β0 (default)</option><option value="b6">recursive β6</option><option value="off">classic mean</option></select></label>
-    <label>Mode D node cap<input id="set_d_nodes" type="number" step="50000" min="1000"></label>
-    <label>Lily per-move limit<select id="set_lily_limit_mode"><option value="clock">clock</option><option value="nodes">nodes</option><option value="depth">depth</option><option value="movetime">movetime ms</option></select></label>
-    <label>Lily limit value<input id="set_lily_limit_value" type="number" min="1"></label>
-    <label>SF per-move limit<select id="set_sf_limit_mode"><option value="clock">clock</option><option value="nodes">nodes</option><option value="depth">depth</option><option value="movetime">movetime ms</option></select></label>
-    <label>SF limit value<input id="set_sf_limit_value" type="number" min="1"></label>
-    <label>SF threads<input id="set_sf_threads" type="number" min="1" max="16"></label>
-    <label>SF hash MB<input id="set_sf_hash" type="number" min="1" max="1024"></label>
-    <label>Opening plies<input id="set_opening_plies" type="number" min="0" max="30"></label>
-    <label>Opening seed (blank = random)<input id="set_opening_seed" type="number"></label>
-    <label>Opening window cp<input id="set_opening_window_cp" type="number" min="0" max="500"></label>
-    <label>Max plies (0 = unlimited)<input id="set_max_plies" type="number" min="0" max="400"></label>
-  </div>
-  <div style="margin-top:10px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">
-    <button id="applysettings" class="primary">Apply settings</button>
-    <span class="snote" id="settingsnote">Engines respawn with these options on the next Start; a running game is unaffected.</span>
-  </div>
-</details>
-<main>
-  <section>
-    <div class="boardwrap">
-      <div class="evalbar" title="Evaluation (White perspective)"><div class="w" id="evalfill" style="height:50%"></div><div class="mid"></div></div>
-      <div class="board" id="board"></div>
-    </div>
-    <div class="clocks">
-      <div class="clock" id="clockw"><div class="who" id="whowho">White</div><div class="t" id="tw">10:00.0</div></div>
-      <div class="clock" id="clockb"><div class="who" id="bhwho">Black</div><div class="t" id="tb">10:00.0</div></div>
-    </div>
-    <div id="matline"></div>
-    <svg class="graph" id="graph" viewBox="0 0 600 90" preserveAspectRatio="none"></svg>
-  </section>
-  <section>
-    <div class="panels">
-      <div class="card" id="card-lily"></div>
-      <div class="card" id="card-stockfish"></div>
-    </div>
-    <div class="card movescard">
-      <h2 style="font-size:15px;margin:0 0 6px">Moves <span class="sub" id="movesub">(click a move to inspect that position)</span></h2>
-      <table class="moves"><tbody id="movebody"></tbody></table>
-      <div id="movedetail"></div>
-    </div>
-  </section>
-</main>
-<p class="foot">
-  Clocks are real (10+0 by default, `go wtime/btime` — no fixed depth/time per move).
-  Games start from a preplayed opening sampled from Stockfish MultiPV (`--opening-plies`, seed in the PGN header)
-  or an arbitrary `--start-fen`, so repeated games differ like real engine matches.
-  Lily: Mode C persistent PUCT; <b>depth</b> = PV depth, <b>nodes</b> = NN evals this move,
-  <b>score</b> = 400·logit(root-edge win prob Q) (shown as centipawns for comparability),
-  sims = root visits, tree = persistent-tree arena size. Stockfish: standard UCI info.
-  Eval bar/graph use the side-to-move score converted to White's perspective, clamped ±1000cp.
-</p>
-<script>
-const $=id=>document.getElementById(id);
-const GLYPH={w:{k:'♔',q:'♕',r:'♖',b:'♗',n:'♘',p:'♙'},b:{k:'♚',q:'♛',r:'♜',b:'♝',n:'♞',p:'♟'}};
-let S=null, viewPly=null, anchor=null;
-const fmtClock=s=>{s=Math.max(0,s);const m=Math.floor(s/60),ss=s-m*60;return m+':'+ss.toFixed(1).padStart(4,'0')};
-const fmtInt=n=>n==null?'—':Number(n).toLocaleString('en-US');
-function materialOf(fen){const V={p:1,n:3,b:3,r:5,q:9};let s=0;for(const ch of (fen.split(' ')[0]||'')){const l=ch.toLowerCase();if(l in V)s+=(ch===l?-V[l]:V[l]);}return s;}
-function scoreStr(i){if(!i||i.score_val==null)return'—';return i.score_type==='mate'?('mate '+i.score_val):(i.score_val>0?'+':'')+i.score_val+' cp';}
-function engineCard(key,name,info,moves){
-  const last=[...moves].reverse().find(m=>m.engine===key);
-  const d=info||(last?last.info:null);
-  const ex=d&&d.extras?d.extras:{};
-  const think=S.thinking===key;
-  const rows=[];
-  const row=(k,v)=>{if(v!=null&&v!=='')rows.push(`<dt>${k}</dt><dd>${v}</dd>`)};
-  row('score',d?scoreStr(d):null);
-  row('depth',d?(d.depth??'—')+' / sel '+(d.seldepth??'—'):null);
-  row('nodes',d?fmtInt(d.nodes):null);
-  row('nps',d?fmtInt(d.nps):null);
-  row('time / move',d&&d.time_ms!=null?(d.time_ms/1000).toFixed(1)+' s':(last?last.think_ms/1000+' s':null));
-  if(key==='lily'){row('sims (root visits)',fmtInt(ex.lily_sims));row('tree arena',fmtInt(ex.lily_tree));row('cache hits',fmtInt(ex.lily_hits));row('Q (win prob)',ex.lily_q!=null?ex.lily_q.toFixed(3):null);}
-  row('hashfull',d&&d.hashfull!=null?(d.hashfull>100?(d.hashfull/10)+'%':d.hashfull+'%'):null);
-  const em=moves.filter(m=>m.engine===key);
-  if(em.length){row('avg think',(em.reduce((a,m)=>a+m.think_ms,0)/em.length/1000).toFixed(1)+' s/move');
-    row('total nodes',fmtInt(em.reduce((a,m)=>a+(m.info?m.info.nodes||0:0),0)));}
-  let cands='';
-  if(key==='lily'&&last&&last.root_candidates&&last.root_candidates.length){
-    const top=last.root_candidates.slice(0,6),mx=top[0].visits||1;
-    cands='<div class="cands"><div style="color:var(--dim)">root candidates (last move):</div>'+
-      top.map(c=>`<div class="row ${c.chosen?'chosen':''}"><span>${c.san}</span><span class="bar"><i style="width:${100*c.visits/mx}%"></i></span><span>${fmtInt(c.visits)}v Q=${c.q.toFixed(2)} π=${c.prior.toFixed(2)}</span></div>`).join('')+'</div>';
-  }
-  return `<h2>${name} ${think?'<span class="thinking">● thinking…</span>':''}</h2>
-    <div class="sub">${key==='lily'?'LiNN Mode C · nets/lily_v3.bin':'Stockfish NNUE · 1 thread'}</div>
-    <dl class="stats">${rows.join('')||'<dt>—</dt><dd>no info yet</dd>'}</dl>
-    ${d&&d.pv_san?`<div class="pv"><span style="color:var(--dim)">PV:</span> ${d.pv_san}</div>`:''}${cands}`;
-}
-function renderBoard(fen,lastUci){
-  const b=$('board'); b.innerHTML='';
-  const rows=fen.split(' ')[0].split('/');
-  const pos={};let rank=7;
-  for(const r of rows){let f=0;for(const ch of r){if(/\d/.test(ch))f+=+ch;else{pos[f+','+rank]=ch;f++;}}rank--;}
-  const [a,b2]=lastUci? [lastUci.slice(0,2),lastUci.slice(2,4)]:[null,null];
-  const orient=S.config.lily_color; // Lily at bottom
-  const ranks=orient==='w'?[7,6,5,4,3,2,1,0]:[0,1,2,3,4,5,6,7];
-  const files=orient==='w'?[0,1,2,3,4,5,6,7]:[7,6,5,4,3,2,1,0];
-  for(const r of ranks)for(const f of files){
-    const d=document.createElement('div');
-    d.className='sq '+(((f+r)%2===0)?'l':'d');
-    const sq='abcdefgh'[f]+(r+1); if(sq===a||sq===b2)d.classList.add('last');
-    const p=pos[f+','+r];
-    const turn=S.turn||'w';
-    if(p){const col=p===p.toUpperCase()?'w':'b';const g=document.createElement('span');g.className='P-'+col;g.textContent=GLYPH[col][p.toLowerCase()];d.appendChild(g);
-      if(p.toLowerCase()==='k'&&col===turn&&S.status==='playing')d.classList.add('check');}
-    if(f===files[0]){const c=document.createElement('span');c.className='coord';c.style.left='2px';c.style.top='1px';c.textContent=r+1;d.appendChild(c);}
-    if(r===ranks[7]){const c=document.createElement('span');c.className='coord';c.style.right='2px';c.style.bottom='1px';c.textContent='abcdefgh'[f];d.appendChild(c);}
-    b.appendChild(d);
-  }
-}
-function renderGraph(){
-  const pts=S.moves.map((m,i)=>{let v=0;const inf=m.info;if(inf&&inf.score_val!=null){const s=inf.score_type==='mate'?Math.sign(inf.score_val)*1500:inf.score_val;v=(m.color==='w'?s:-s);}return[i+1,Math.max(-1000,Math.min(1000,v))];});
-  const g=$('graph'); if(pts.length<2){g.innerHTML='<line x1="0" y1="45" x2="600" y2="45" stroke="#e06c6066"/>';return;}
-  const mx=pts.length, path=pts.map((p,i)=>`${(i/(mx-1)*596+2).toFixed(1)},${(45-p[1]/1000*42).toFixed(1)}`).join(' ');
-  const zero='<line x1="0" y1="45" x2="600" y2="45" stroke="#ffffff33"/>';
-  g.innerHTML=zero+`<polyline fill="none" stroke="#7fb069" stroke-width="1.8" points="${path}"/>`;
-}
-function render(){
-  if(!S)return;
-  $('statuspill').textContent=S.status+(S.thinking?` — ${S.thinking} to move`:'');
-  $('statuspill').className='pill'+(S.status==='playing'?' on':'');
-  $('clockpill').textContent=`${S.config.clock_sec/60}+${S.config.inc_sec} · Lily ${S.config.lily_color==='w'?'White':'Black'}`;
-  $('startbtn').disabled=S.status==='playing';
-  $('stopbtn').disabled=S.status!=='playing';
-  $('livebtn').disabled=viewPly==null;
-  const rb=$('resultbar');
-  if(S.result||S.status==='finished'||S.status==='aborted'||S.status==='error'){
-    rb.style.display='block';
-    rb.textContent=`${S.result||''} ${S.termination||''}`.trim()+(S.pgn_path?` · PGN: ${S.pgn_path}`:'');
-  }else rb.style.display='none';
-  const whiteIsLily=S.config.lily_color==='w';
-  $('whowho').textContent=(whiteIsLily?'White · Lily':'White · Stockfish');
-  $('bhwho').textContent=(whiteIsLily?'Black · Stockfish':'Black · Lily');
-  let lastUci=null,fen=S.fen;
-  if(viewPly!=null){const m=S.moves[viewPly];if(m){fen=m.fen_after;lastUci=m.uci;}}
-  else if(S.moves.length)lastUci=S.moves[S.moves.length-1].uci;
-  renderBoard(fen,lastUci);
-  const cp=S.last_score_mate!=null?Math.sign(S.last_score_mate)*1000:S.last_score_white_cp||0;
-  const frac=50+50*Math.tanh(cp/600)/Math.tanh(1000/600)*0.92;
-  $('evalfill').style.height=Math.max(2,Math.min(98,frac))+'%';
-  $('evalfill').parentElement.title='Eval (White): '+(S.last_score_mate!=null?('mate '+S.last_score_mate):cp+' cp');
-  renderSettings();
-  const mat=materialOf(fen);
-  $('matline').textContent='Material: '+(mat===0?'level':(mat>0?'+':'')+mat+' pawn units (White)')+' · halfmove clock '+((fen.split(' ')[4])??'—');
-  $('card-lily').innerHTML=engineCard('lily',S.lily_name,S.live.lily,S.moves);
-  $('card-stockfish').innerHTML=engineCard('stockfish',S.sf_name,S.live.stockfish,S.moves);
-  const tb=$('movebody');tb.innerHTML='';
-  for(let i=0;i<S.moves.length;i+=2){
-    const tr=document.createElement('tr');
-    const w=S.moves[i],bl=S.moves[i+1];
-    tr.innerHTML=`<td class="n">${i/2+1}.</td>`;
-    const sel=viewPly;
-    const mk=(m,idx)=>{const td=document.createElement('td');td.className='mv'+(sel===idx?' sel':'');td.innerHTML=m.san+`<br><span class="mvsub">${(m.think_ms/1000).toFixed(1)}s · ⏱${m.clock_after}s</span>`;td.title=`${m.engine} · ${m.uci} · ${(m.think_ms/1000).toFixed(1)}s`;td.onclick=()=>{viewPly=idx;render();};return td;};
-    tr.appendChild(mk(w,i)); tr.appendChild(bl?mk(bl,i+1):document.createElement('td'));
-    tb.appendChild(tr);
-  }
-  if(viewPly!=null&&S.moves[viewPly]){
-    const m=S.moves[viewPly],inf=m.info||{};
-    $('movedetail').innerHTML=`<div class="pv">ply ${m.ply} · <b>${m.san}</b> (${m.uci}) by ${m.engine} · ${(m.think_ms/1000).toFixed(1)}s · clock left ${m.clock_after}s`+
-      (inf.score_val!=null?` · score ${scoreStr(inf)} (stm) · depth ${inf.depth??'—'} · nodes ${fmtInt(inf.nodes)}`:'')+
-      (inf.pv_san?`<br>PV: ${inf.pv_san}`:'')+'</div>';
-  }else $('movedetail').innerHTML='';
-  renderGraph();
-}
-// Clock extrapolation anchor: set when the server clocks or the thinking
-// side actually change, NOT on every snapshot. (Snapshots arrive per info
-// line; resetting on each one froze the displayed clock during thinking
-// and made it jump at move end, since the server deducts think time only
-// when a move completes.)
-function anchorState(){
-  const tc=(S.status==='playing'&&S.thinking)
-    ? (S.thinking==='lily'?S.config.lily_color:(S.config.lily_color==='w'?'b':'w'))
-    : null;
-  if(!anchor||anchor.w!==S.clocks.w||anchor.b!==S.clocks.b||anchor.tc!==tc){
-    anchor={at:performance.now(),w:S.clocks.w,b:S.clocks.b,tc};
-  }
-}
-function tickClocks(){
-  if(!S||!anchor)return;
-  const el=(performance.now()-anchor.at)/1000;
-  let w=anchor.w,b=anchor.b;
-  if(anchor.tc==='w')w=Math.max(0,w-el);
-  else if(anchor.tc==='b')b=Math.max(0,b-el);
-  $('tw').textContent=fmtClock(w); $('tb').textContent=fmtClock(b);
-  $('clockw').classList.toggle('active',S.status==='playing'&&S.turn==='w');
-  $('clockb').classList.toggle('active',S.status==='playing'&&S.turn==='b');
-  $('clockw').classList.toggle('low',w<30); $('clockb').classList.toggle('low',b<30);
-  const ep=$('elapsedpill');
-  if(ep&&S.started_at&&S.status==='playing')ep.textContent='⏱ '+fmtClock(Math.max(0,(Date.now()-Date.parse(S.started_at))/1000));
-}
-setInterval(tickClocks,100);
-// ---- settings panel (applies on next Start) ----
-let settingsDirty=false;
-const SETNUM=['clock_min','inc_sec','d_nodes','lily_limit_value','sf_limit_value','sf_threads','sf_hash','opening_plies','opening_window_cp','max_plies'];
-const SETSEL=['lily_color','lily_net','search_mode','recursive_mode','lily_limit_mode','sf_limit_mode'];
-function renderSettings(){
-  if(!S||!S.settings||settingsDirty)return;
-  const st=S.settings;
-  for(const k of SETNUM){const el=$('set_'+k);if(el)el.value=st[k]??'';}
-  for(const k of SETSEL){const el=$('set_'+k);if(el)el.value=st[k]??'';}
-  const sd=$('set_opening_seed');if(sd)sd.value=st.opening_seed??'';
-}
-const spanEl=document.getElementById('settingspanel');
-if(spanEl){spanEl.addEventListener('input',()=>{settingsDirty=true;});spanEl.addEventListener('change',()=>{settingsDirty=true;});}
-$('applysettings').onclick=async()=>{
-  const st={};
-  for(const k of SETNUM){const v=$('set_'+k).value;if(v!=='')st[k]=parseFloat(v);}
-  for(const k of SETSEL)st[k]=$('set_'+k).value;
-  const sv=$('set_opening_seed').value; st.opening_seed=sv===''?null:parseInt(sv,10);
-  const r=await fetch('/control',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'settings',settings:st})});
-  const j=await r.json().catch(()=>({}));
-  settingsDirty=false;
-  $('settingsnote').textContent=j.ok?'Saved ✓ (applies on next Start).':'Rejected: '+(j.error||r.status)+' — previous settings kept.';
-  if(S&&j.settings){S.settings=j.settings;renderSettings();}
-};
-$('startbtn').onclick=async()=>{viewPly=null;await fetch('/control',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'start'})});};
-$('stopbtn').onclick=async()=>{await fetch('/control',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'stop'})});};
-$('livebtn').onclick=()=>{viewPly=null;render();};
-fetch('/state').then(r=>r.json()).then(s=>{S=s;anchorState();render();});
-const es=new EventSource('/events');
-es.onmessage=e=>{S=JSON.parse(e.data);anchorState();if(viewPly!=null&&viewPly>=S.moves.length)viewPly=null;render();};
-</script>
-"""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1014,17 +712,37 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    _STATIC_TYPES = {
+        "/": ("index.html", "text/html; charset=utf-8"),
+        "/index.html": ("index.html", "text/html; charset=utf-8"),
+        "/style.css": ("style.css", "text/css; charset=utf-8"),
+        "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    }
+
+    def _serve_static(self, name, content_type):
+        """Serve one file from the webui dir (re-read per request so page
+        edits apply on a plain browser refresh). Only the fixed names in
+        _STATIC_TYPES reach here, so no path traversal is possible."""
+        root = Path(getattr(self.server, "webui_dir", WEBUI_DIR)).resolve()
+        f = (root / name).resolve()
+        if f.parent != root or not f.is_file():
+            return self._json({"error": f"webui file not found: {name}"}, 404)
+        body = f.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
-        if self.path in ("/", "/index.html"):
-            body = HTML.encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        elif self.path == "/state":
+        path = self.path.split("?", 1)[0]
+        if path in self._STATIC_TYPES:
+            name, ctype = self._STATIC_TYPES[path]
+            self._serve_static(name, ctype)
+        elif path == "/state":
             self._json(self.server.game.snapshot())
-        elif self.path == "/events":
+        elif path == "/events":
             self._events()
         else:
             self._json({"error": "not found"}, 404)
@@ -1099,11 +817,13 @@ def main():
                     help="sample uniformly among MultiPV moves within this many cp of SF's best")
     ap.add_argument("--start-fen", default=None,
                     help="start from this FEN (a preplayed state) instead of startpos; disables opening sampling")
+    ap.add_argument("--webui-dir", type=Path, default=WEBUI_DIR,
+                    help="directory holding the page (index.html/style.css/app.js); default scripts/webui/")
     ap.add_argument("--outdir", type=Path, default=REPO / "games")
     ap.add_argument("--no-autostart", action="store_true", help="wait for the Start button")
     args = ap.parse_args()
 
-    for p in (args.lily_bin, args.lily_net, args.sf_bin):
+    for p in (args.lily_bin, args.lily_net, args.sf_bin, args.webui_dir / "index.html"):
         if not Path(p).exists():
             ap.exit(f"error: not found: {p}")
 
@@ -1124,6 +844,7 @@ def main():
     game = Game(cfg)
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.game = game
+    server.webui_dir = args.webui_dir
     url = f"http://{args.host}:{args.port}"
     print(f"Stockfish 19 vs Lily ({Path(args.lily_net).name}) · "
           f"{args.minutes:g}+{args.inc_sec} · Lily {args.lily_color} · UI: {url}", flush=True)

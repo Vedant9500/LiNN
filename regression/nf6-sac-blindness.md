@@ -88,4 +88,6 @@ to check status; un-ignore it when a future net/search passes.
 - Related: on the predecessor engine's `blindspots.epd` avoid-move set
   (35 positions), default LiNN v3 @4000 nodes avoids the annotated bad
   move in only 21/35 — blindspot behaviour is broader than this one
-  position; see investigation doc §14.
+  position; see investigation doc §14. The experimental package
+  (mode5 LCB + floor + veto@100) avoids 24/35 there (flips 5, regresses
+  2) — directional only, not gated.

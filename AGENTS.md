@@ -1,0 +1,40 @@
+# LiNN — agent notes
+
+## Engines & nets on this machine (check here first — don't download/search)
+
+- **Stockfish 19** (already built, do NOT download another):
+  `/home/vedant/sf-src/src/stockfish` — source tree `/home/vedant/sf-src`,
+  NNUE nets `nn-*.nnue` sit in that same `src/` dir. It is **not on PATH**
+  (`which stockfish` fails — that is expected, not missing). Run it with
+  cwd `/home/vedant/sf-src/src`, or set `EvalFile`/`EvalFileSmall` to the
+  absolute `.nnue` paths. Pristine tarball: `/home/vedant/sf19/sf.tar.gz`.
+- **Lily v3 net**: `nets/lily_v3.bin` in this repo (moved 2026-12-11 from
+  `/mnt/games/lily_v3/runs/s2-tail/lily_v3_s2_tail.bin`; Stage-1 PAWN2 INT8
+  export with v3 heads — `training/export_v3.py --stage1 --int8`).
+  `nets/*.bin` is gitignored → the file is local-only; see
+  `nets/lily_v3.bin.provenance.txt`. Champion remains `nets/lily_v2.bin`
+  (the UCI default). Pick v3 via UCI `Net` option / `LINN_NET` /
+  `--net=nets/lily_v3.bin`.
+- **v3 training runs** (checkpoints, logs, exported variants):
+  `/mnt/games/lily_v3/runs/{s0-10m,s2-full,s2-tail}/` (`best.pt`,
+  `ema_final.pt`, `final.pt`, `lily_v3_s*.bin`, `metrics.jsonl`),
+  logs `/mnt/games/lily_v3/runs-s*.log`.
+- ⚠️ `/mnt/data/lily/` is a **different, older Lily codebase** (own engine +
+  its own `lily-v3-40.bin`). It is not this repo's v3 net — don't conflate.
+
+## This engine
+
+- UCI binary: `cargo build --release --bin uci` → `target/release/uci`
+  (default net `nets/lily_v2.bin`, default search Mode C).
+- Clock play (`go wtime/btime ...`): Lily converts the clock to an NN-eval
+  budget at a rolling measured ms/eval, deadline-guarded — there is **no
+  fixed depth or fixed-time-per-move cap**; don't impose one from a runner.
+- Mode C streams UCI `info depth/seldepth/score cp/nodes/nps/time/pv ...`
+  lines (plus `lily_sims/lily_tree/lily_hits/lily_q` extras; `score cp` is
+  `400*logit(Q)` of the root edge, `nodes` = NN evals this move,
+  `depth` = PV depth). `LINN_C_DEBUG_ROOT=1` dumps per-root-move
+  visits/Q/prior to stderr; `LINN_UCI_STATS=1` adds a per-move stats line.
+- Stockfish-vs-Lily watchable match (10-min rapid etc.):
+  `scripts/stockfish_vs_lily.py` (stdlib web UI + UCI runner, see its
+  `--help`). Defaults: Lily White, Stockfish 19 at the path above,
+  1 thread each.

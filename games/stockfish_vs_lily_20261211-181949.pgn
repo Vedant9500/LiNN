@@ -1,0 +1,10 @@
+[Event "LiNN exhibition"]
+[Site "localhost"]
+[Date "2026.12.11"]
+[Round "?"]
+[White "Lily (lily_v3)"]
+[Black "Stockfish 19"]
+[Result "0-1"]
+[TimeControl "600+0"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bb5 Nf6 4. O-O Nxe4 5. Re1 Nd6 6. Bf1 f6 7. b4 a6 8. d4 Nf7 9. a3 d6 10. Nc3 g6 11. dxe5 dxe5 12. Qd5 Bg7 13. Be3 O-O 14. Qb3 Bg4 15. Rad1 Qc8 16. Bc4 Kh8 17. Bc5 Bxf3 18. Be6 Qe8 19. Bd7 Qb8 20. gxf3 Nd4 21. Bxd4 exd4 22. Ne2 Qd8 23. Be6 Nd6 24. Nxd4 f5 25. Bd5 Bxd4 26. Rxd4 Qf6 27. Rdd1 Rae8 28. Qd3 f4 29. c4 Rxe1+ 30. Rxe1 c6 31. Re6 Qa1+ 32. Kg2 Nf5 33. Be4 Nh4+ 34. Kh3 Qh1 35. Qc3+ Kg8 36. Bxg6 Qg2+ 37. Kxh4 Qxh2+ 38. Kg4 Qg2+ 39. Kh4 Qxf2+ 40. Kg5 Qg2+ 41. Kh6 Qh3+ 42. Bh5 Qxe6+ 43. Kg5 h6+ 44. Kh4 Qe2 45. Kh3 Qf2 46. Bf7+ Rxf7 47. Qd4 Qg3# 0-1

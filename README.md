@@ -15,6 +15,23 @@ cargo build --release --bin uci
 ./target/release/uci   # UCI, net defaults to nets/lily_v2.bin
 ```
 
+## Engines & nets on this machine
+
+Check here first — the usual agent failure is re-downloading Stockfish or
+not finding the v3 net (details in `AGENTS.md`):
+
+- **Stockfish 19**: `/home/vedant/sf-src/src/stockfish` (built; nets
+  `nn-*.nnue` alongside it in `src/`; tarball `/home/vedant/sf19/sf.tar.gz`).
+  Not on `PATH` — that doesn't mean it's missing. Run with cwd
+  `/home/vedant/sf-src/src` or set `EvalFile`/`EvalFileSmall` absolutely.
+- **lily_v3**: `nets/lily_v3.bin` (Stage-1 PAWN2 INT8, moved from
+  `/mnt/games/lily_v3/runs/s2-tail/lily_v3_s2_tail.bin`; training runs and
+  checkpoints live under `/mnt/games/lily_v3/`). `nets/*.bin` is gitignored
+  — local-only, see `nets/lily_v3.bin.provenance.txt`. Select it with the
+  UCI `Net` option (default stays `lily_v2.bin`).
+- Watch them play (rapid clock, live search info in the browser):
+  `python3 scripts/stockfish_vs_lily.py` → http://127.0.0.1:8765
+
 UCI options: `Net`, `Hash`, `Search` (`c` = Mode C, default;
 `ab` = legacy AB hybrid), `AlwaysEscalate`. Clock play converts to a
 node budget via a rolling measured ms/eval with a hard deadline.

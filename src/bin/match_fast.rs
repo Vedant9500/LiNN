@@ -184,6 +184,8 @@ fn play_game(
     opts_c.q_fpu_offset = std::env::var("LINN_C_Q_OFFSET").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.q_fpu_offset);
     opts_c.q_fpu_alpha = std::env::var("LINN_C_Q_ALPHA").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.q_fpu_alpha);
     opts_c.err_cpuct_scale = std::env::var("LINN_C_ERR_CPUCT").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.err_cpuct_scale);
+    opts_c.root_floor_topk = std::env::var("LINN_C_ROOT_FLOOR").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.root_floor_topk);
+    opts_c.root_floor_div = std::env::var("LINN_C_ROOT_FLOOR_DIV").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.root_floor_div);
 
     while hist.plies() < 400 {
         use linn::board::GameOutcome;

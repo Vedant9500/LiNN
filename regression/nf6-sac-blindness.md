@@ -65,3 +65,27 @@ its higher Q (1287 < 1334 needed).
 and asserts the *correct* move (d1e1). Run with
 `cargo test --release --lib regression_nf6_sac_blindness -- --ignored`
 to check status; un-ignore it when a future net/search passes.
+
+## Status update (2026-12-11, root-choice investigation)
+
+- Default search (robust-Q mode 1, 4000 nodes, v2 net) **still picks the
+  sac** — verified on the rebuilt release binary. The ignored test above
+  (budget 400) also still fails by design: at 400 nodes the sac's Q is
+  genuinely higher (0.579 vs 0.540), so no pool rule can flip it there.
+- At 4000 nodes the correct move's Q *is* higher (0.528 vs 0.513) and is
+  excluded only by the half-max pool gate (1287 < 1334 visits). Root
+  modes 2 (absolute visit floor), 3 (top-3 pool), 4 (minimax re-scoring)
+  and 5 (LCB on fresh-visit deltas) all flip it to `d1e1` under
+  `go nodes 4000` (env `LINN_C_ROOTQ=2|3|4|5`).
+- The cheap material-AB veto (`LINN_CHEAP_VETO=1`, threshold 100cp) also
+  flips it at default mode 1: cheap scores Rxe1 −55cp vs sac −260cp at
+  depth 5 (margin 205cp).
+- Neither is default: full-1000 puzzle gate + paired matches showed no
+  aggregate gain for modes 2/5 or the floor (see
+  `docs/root-choice-blindness-investigation.md` §14). The test stays
+  ignored until a default config passes it at its stated budget *and*
+  clears the puzzle/match gates.
+- Related: on the predecessor engine's `blindspots.epd` avoid-move set
+  (35 positions), default LiNN v3 @4000 nodes avoids the annotated bad
+  move in only 21/35 — blindspot behaviour is broader than this one
+  position; see investigation doc §14.

@@ -355,6 +355,7 @@ fn main() {
                 let mut c = ctx.take().unwrap();
                 let (nodes, deadline) = budget_for(&params, board.side_to_move() == Color::White, ms_per_eval);
                 c.deadline = deadline;
+                c.uci_info = true; // live `info depth ... pv ...` lines during search
                 let stop_flag = Arc::new(AtomicBool::new(false));
                 c.stop_flag = Some(stop_flag.clone());
                 let hist_clone = hist.clone();
@@ -370,7 +371,15 @@ fn main() {
                     // not kill the engine process.
                     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         if mode_c {
-                            let o = SearchCOptions { budget_nn: nodes, root_allow: root_allow.clone(), ..Default::default() };
+                            let o = SearchCOptions { budget_nn: nodes, root_allow: root_allow.clone(),
+                                root_floor_topk: std::env::var("LINN_C_ROOT_FLOOR").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+                                root_floor_div: std::env::var("LINN_C_ROOT_FLOOR_DIV").ok().and_then(|v| v.parse().ok()).unwrap_or(20),
+                                cheap_veto: std::env::var_os("LINN_CHEAP_VETO").is_some(),
+                                cheap_veto_cp: std::env::var("LINN_CHEAP_VETO_CP").ok().and_then(|v| v.parse().ok()).unwrap_or(100),
+                                cheap_ab_nodes: std::env::var("LINN_CHEAP_AB_NODES").ok().and_then(|v| v.parse().ok()).unwrap_or(200_000),
+                                root_mode: std::env::var("LINN_C_ROOTQ").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
+                                lcb_z: std::env::var("LINN_C_LCB_Z").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
+                                ..Default::default() };
                             search_c(&mut c, Some(&hist_clone), &board_clone, &o)
                         } else {
                             let mut o = SearchABOptions { budget_nn: nodes, root_allow: root_allow.clone(), ..Default::default() };
@@ -459,18 +468,30 @@ fn main() {
                     ms_per_eval = (0.7 * ms_per_eval + 0.3 * inst).clamp(0.6, 12.0);
                 }
                 if stats_on {
-                    let (tn, trv) = outcome.ctx.c_tree.as_ref().map(|t| t.telemetry()).unwrap_or((0, 0));
-                    eprintln!("stats nn={} expansions={} hits={} ms={:.0} budget_nodes={} rate={:.2} ctree_nodes={} root_visits={}",
+                    let (tn, trv, pvd) = outcome.ctx.c_tree.as_ref()
+                        .map(|t| { let (n, r) = t.telemetry(); (n, r, t.pv_depth()) })
+                        .unwrap_or((0, 0, 0));
+                    eprintln!("stats nn={} expansions={} hits={} ms={:.0} budget_nodes={} rate={:.2} ctree_nodes={} root_visits={} pvdepth={}",
                         outcome.stats.nn_evals, outcome.stats.expansions, outcome.stats.cache_hits,
-                        outcome.elapsed_ms, outcome.budget_nodes, ms_per_eval, tn, trv);
+                        outcome.elapsed_ms, outcome.budget_nodes, ms_per_eval, tn, trv, pvd);
                 }
+                // Final rich info line (depth/score/PV + Lily extras) before
+                // bestmove; live lines were already streamed during search.
+                let final_info = outcome.ctx.c_tree.as_ref().map(|t| {
+                    let (_, root_visits) = t.telemetry();
+                    t.info_string(outcome.mv, outcome.stats.nn_evals, outcome.elapsed_ms,
+                        outcome.stats.cache_hits, root_visits as usize)
+                });
                 ctx = Some(outcome.ctx);
                 match outcome.mv {
                     Some(m) => {
                         if params.ponder && !ponder_hit && !stop_requested {
                             held = Some((board.clone(), m));
                         } else {
-                            let _ = writeln!(out, "info string depth search done");
+                            match &final_info {
+                                Some(line) => { let _ = writeln!(out, "{line}"); }
+                                None => { let _ = writeln!(out, "info string depth search done"); }
+                            }
                             let _ = writeln!(out, "bestmove {}", uci_of(&board, m));
                             let _ = out.flush();
                         }

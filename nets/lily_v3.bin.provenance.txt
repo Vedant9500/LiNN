@@ -1,0 +1,8 @@
+lily_v3.bin — Stage-1 PAWN2 (INT8) export with v3 heads (aq/ak, v_sf_bins,
+v_wdl, err_head, pk_under, promo_q). Export: training/export_v3.py --stage1 --int8.
+
+Moved 2026-12-11 from /mnt/games/lily_v3/runs/s2-tail/lily_v3_s2_tail.bin
+(source run: /mnt/games/lily_v3/runs/s2-tail/, log runs-s2-tail.log;
+cooldown tail of the s2-full run, 83984 steps, puzzles_acc 77.77% final).
+SHA256 in lily_v3.bin.sha256. nets/*.bin is gitignored: local-only file.
+Select via UCI `Net` option / LINN_NET / --net=nets/lily_v3.bin.

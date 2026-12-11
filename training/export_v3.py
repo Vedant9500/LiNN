@@ -53,6 +53,7 @@ def main():
         model.aux_flag = None
         model.rep_q = None
         model.rep_k = None
+        model.mlh_head = None
         model.cfg.use_aux = False
     else:
         model.strip_aux_heads()

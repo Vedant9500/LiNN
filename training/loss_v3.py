@@ -271,9 +271,11 @@ def compute_losses_v3(
     pol_w = w_sharp * has_pol
     l_pol = (per_pol * pol_w).sum() / pol_w.sum().clamp_min(1.0)
 
-    # 2. Value losses: HL-Gauss V_sf + 3-way V_wdl + PAWN2 scalar v2
+    # 2. Value losses: HL-Gauss V_sf + 3-way V_wdl + PAWN2 scalar v2 (masked to v_cp > CP_PAD)
+    has_v = (v_cp > CP_PAD).float()
+    v_denom = has_v.sum().clamp_min(1.0)
     hl_t = hl_gauss_targets(wp_v, tables.edges, tables.sigma)
-    l_v_sf = -(F.log_softmax(v_sf_bins.float(), dim=-1) * hl_t).sum(dim=-1).mean()
+    l_v_sf = (-(F.log_softmax(v_sf_bins.float(), dim=-1) * hl_t).sum(dim=-1) * has_v).sum() / v_denom
 
     wdl_sf = torch.stack([w_v, d_v, l_v], dim=-1)
     has_game_wdl = (wdl_game <= 2).unsqueeze(-1)
@@ -283,10 +285,10 @@ def compute_losses_v3(
         cfg.lambda_sf_blend * wdl_sf + (1.0 - cfg.lambda_sf_blend) * wdl_game_oh,
         wdl_sf,
     )
-    l_v_wdl = -(F.log_softmax(v_wdl.float(), dim=-1) * wdl_t).sum(dim=-1).mean()
+    l_v_wdl = (-(F.log_softmax(v_wdl.float(), dim=-1) * wdl_t).sum(dim=-1) * has_v).sum() / v_denom
 
     wp_wdl_target = (wdl_t[:, 0] + 0.5 * wdl_t[:, 1]).clamp(0.0, 1.0)
-    l_v_scalar = F.binary_cross_entropy_with_logits(val.float(), wp_wdl_target)
+    l_v_scalar = (F.binary_cross_entropy_with_logits(val.float(), wp_wdl_target, reduction="none") * has_v).sum() / v_denom
 
     # 3. Masked Dueling Q loss over all scored slots (0..num_scored)
     q_bce = F.binary_cross_entropy_with_logits(q_logits.float(), wp_q, reduction="none")
@@ -302,9 +304,16 @@ def compute_losses_v3(
     hinge_viol = F.relu(q_prob - wp_bound - cfg.hinge_eps) ** 2
     l_hinge = (hinge_viol * hinge_mask.float()).sum() / hinge_mask.float().sum().clamp_min(1.0)
 
-    # 5. Detached Value-Error head against pure wp_v
+    # 5. Detached Value-Error head against pure wp_v (masked to v_cp > CP_PAD)
     err_target = (2.0 * (wp_v - wp_sf_hat.detach()).abs()).clamp(0.0, 1.0)
-    l_err = F.smooth_l1_loss(torch.sigmoid(err_logit.float()), err_target, beta=0.05)
+    l_err = (F.smooth_l1_loss(torch.sigmoid(err_logit.float()), err_target, beta=0.05, reduction="none") * has_v).sum() / v_denom
+
+    # 5b. Moves-Left Head (masked strictly to plies_left < 255)
+    l_mlh = torch.zeros((), device=pol.device, dtype=torch.float32)
+    if "mlh" in out and cfg.w_mlh > 0.0:
+        has_mlh = (plies_left < 255).float()
+        mlh_t = plies_left.float().clamp_max(254.0) / 100.0
+        l_mlh = (F.smooth_l1_loss(out["mlh"].float(), mlh_t, beta=0.1, reduction="none") * has_mlh).sum() / has_mlh.sum().clamp_min(1.0)
 
     # 6. Auxiliary heads (bitboards, flags, 4096-way opponent reply)
     l_aux = torch.zeros((), device=pol.device, dtype=torch.float32)
@@ -331,6 +340,7 @@ def compute_losses_v3(
         + cfg.w_q * l_q
         + cfg.w_hinge * l_hinge
         + cfg.w_err * l_err
+        + cfg.w_mlh * l_mlh
         + aux_w * (l_aux + cfg.w_reply * l_rep)
     )
 
@@ -350,6 +360,7 @@ def compute_losses_v3(
         "q": l_q.detach(),
         "hinge": l_hinge.detach(),
         "err": l_err.detach(),
+        "mlh": l_mlh.detach(),
         "aux": l_aux.detach(),
         "rep": l_rep.detach(),
         "acc": acc.detach(),

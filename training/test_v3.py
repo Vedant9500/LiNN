@@ -145,10 +145,37 @@ def test_loss_hinge_and_overfit_smoke():
     print(f"overfit smoke: {losses[0]:.3f} -> {losses[-1]:.3f}, acc={float(m['acc']):.2f}")
 
 
+def test_chessbench_cp_pad_and_mlh_masking():
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    cfg = PawnV3Config(dim=64, layers=2, heads=2, gab=False, policy_dim=16, q_dim=16, backbone_bf16=False)
+    model = PawnV3Transformer(cfg, use_triton_attn=False).to(dev)
+    loss_cfg = LossV3Config(w_mlh=0.05, mirror_aug=False)
+    tables = LossHelperTables(dev, cfg.n_hl_bins, cfg.hl_sigma_bins)
+
+    # Pure ChessBench single-pair batch: v_cp = CP_PAD, num_pvs = 0, num_scored = 1, plies_left = 255
+    arr = np.zeros(8, dtype=REC_DT_V2)
+    arr["boards"][:, 12] = 1; arr["boards"][:, 4] = 6; arr["boards"][:, 60] = 12
+    arr["q_idx"][:] = IDX_PAD; arr["q_cp"][:] = CP_PAD
+    arr["q_idx"][:, 0] = 12 * 64 + 28; arr["q_cp"][:, 0] = -400
+    arr["v_cp"][:] = CP_PAD
+    arr["reply_idx"][:] = IDX_PAD
+    arr["wdl_game"][:] = 255
+    arr["num_pvs"][:] = 0; arr["num_scored"][:] = 1; arr["plies_left"][:] = 255
+    # Put MLH target on row 0 only
+    arr["plies_left"][0] = 30
+
+    raw = torch.from_numpy(arr.view(np.uint8).reshape(8, 160)).to(dev)
+    tot, m = compute_losses_v3(model, raw, loss_cfg, tables, aux_w=0.0, want_aux=False)
+    assert torch.isfinite(tot)
+    assert float(m["pol"]) == 0.0 and float(m["v_sf"]) == 0.0 and float(m["v_wdl"]) == 0.0
+    assert float(m["q"]) > 0.0 and float(m["mlh"]) > 0.0
+
+
 if __name__ == "__main__":
     test_rec_dt_v2_layout()
     test_wdl_and_monotonic_s_space()
     test_horizontal_mirror_parity()
     test_underpromotion_and_dueling_bound()
     test_loss_hinge_and_overfit_smoke()
+    test_chessbench_cp_pad_and_mlh_masking()
     print("ALL v3 TESTS PASSED")

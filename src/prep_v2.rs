@@ -708,6 +708,399 @@ pub fn build_record_v2(
     Some((pos_key(&board), rec))
 }
 
+/// Invert ChessBench static Lichess win probability (`1 / (1 + exp(-0.00368208 * cp))`)
+/// back to STM-relative `i16` centipawns, mapping exact `1.0`/`0.0` to `±29001`.
+pub fn invert_lichess_wp_to_cp(wp: f64) -> Option<i16> {
+    if !wp.is_finite() {
+        return None;
+    }
+    if wp >= 1.0 - 1e-7 {
+        return Some(29001);
+    }
+    if wp <= 1e-7 {
+        return Some(-29001);
+    }
+    let logit = (wp / (1.0 - wp)).ln();
+    let cp = (logit / 0.00368208).round().clamp(-29000.0, 29000.0) as i16;
+    Some(cp)
+}
+
+fn fill_board_aux_and_masks(
+    board: &Board,
+    best_mv: Option<Move>,
+    best_second: &str,
+    rep_state: u8,
+    rec: &mut [u8; REC_V2],
+) -> (Vec<Move>, bool, u16) {
+    let flip = board.side_to_move() == Color::Black;
+    let stm = if flip { 1usize } else { 0usize };
+    let pieces = board_pieces(board);
+    let piece_token = |color: usize, piece: usize| -> u8 {
+        (piece + 1 + if color == stm { 0 } else { 6 }) as u8
+    };
+    for color in 0..2 {
+        for piece in 0..6 {
+            let mut bb = pieces[color][piece];
+            while bb != 0 {
+                let s = bb.trailing_zeros() as usize;
+                rec[s ^ if flip { 56 } else { 0 }] = piece_token(color, piece);
+                bb &= bb - 1;
+            }
+        }
+    }
+
+    let mut gives_check = 0u64;
+    let mut unsafe_check = 0u64;
+    let mut checking_moves: Vec<Move> = Vec::new();
+    let opp_color = 1 - stm;
+    let all_legal = legal_moves(board);
+    for &mv in &all_legal {
+        let mut after = board.clone();
+        after.play_unchecked(mv);
+        if after.checkers().0 != 0 {
+            gives_check |= 1u64 << sq_idx(mv.from);
+            checking_moves.push(mv);
+            let after_pieces = board_pieces(&after);
+            if attack_map(&after_pieces, opp_color) >> sq_idx(mv.to) & 1 == 1 {
+                unsafe_check |= 1u64 << sq_idx(mv.from);
+            }
+        }
+    }
+    let pinned = pinned_both(&pieces);
+    let escape = king_zone_escape(&pieces);
+    let masks = [gives_check, pinned, escape, unsafe_check].map(|m| {
+        if flip { mirror_u64(m) } else { m }
+    });
+    for (i, m) in masks.iter().enumerate() {
+        rec[64 + 8 * i..72 + 8 * i].copy_from_slice(&m.to_le_bytes());
+    }
+
+    let best_is_check = best_mv.map_or(false, |bm| {
+        checking_moves.iter().any(|m| {
+            m.from == bm.from && m.to == bm.to && m.promotion == bm.promotion
+        })
+    });
+    let mut opp_reply_check = false;
+    let mut reply_idx: u16 = IDX_PAD;
+    if let Some(bm) = best_mv {
+        if all_legal.contains(&bm) {
+            let mut after = board.clone();
+            after.play_unchecked(bm);
+            for om in legal_moves(&after) {
+                let mut after2 = after.clone();
+                after2.play_unchecked(om);
+                if after2.checkers().0 != 0 {
+                    opp_reply_check = true;
+                    break;
+                }
+            }
+            if !best_second.is_empty() {
+                let sec_norm = normalize_castle(best_second, &after);
+                if let Some(rmv) = uci_to_cozy_move(&sec_norm, &after) {
+                    if legal_moves(&after).contains(&rmv) {
+                        if let Some(ri) = uci_to_q_idx(&sec_norm, flip) {
+                            reply_idx = ri & 0x0FFF;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let rights = |c: Color, short: bool| -> bool {
+        let r = board.castle_rights(c);
+        if short { r.short.is_some() } else { r.long.is_some() }
+    };
+    let opp = if flip { Color::White } else { Color::Black };
+    let castle_bits: u8 = (rights(board.side_to_move(), true) as u8)
+        | ((rights(board.side_to_move(), false) as u8) << 1)
+        | ((rights(opp, true) as u8) << 2)
+        | ((rights(opp, false) as u8) << 3);
+    let ep_bits: u8 = board.en_passant().map(|f| f as u8 + 1).unwrap_or(0);
+    let hm_bucket: u8 = (board.halfmove_clock() / 10).min(10);
+    rec[150] = castle_bits;
+    rec[151] = ep_bits;
+    rec[152] = hm_bucket;
+    rec[153] = rep_state.min(2);
+
+    let flags: u8 = ((board.checkers().0 != 0) as u8)
+        | ((opp_reply_check as u8) << 1)
+        | ((best_is_check as u8) << 2);
+    rec[155] = flags;
+    (all_legal, flip, reply_idx)
+}
+
+/// Build a `REC_DT_V2` record from ChessBench `(uci, win_prob)` pairs.
+/// - When `moves_wps.len() == 1` (shuffled single-pair shard): `v_cp = CP_PAD`,
+///   `num_pvs = 0`, `num_scored = 1`, `q_mask = 1`, `source_id = 1`.
+/// - When `moves_wps.len() >= 2` (grouped FEN): packs top-8 PVs (`0..num_pvs`)
+///   plus up to 4 worst/losing moves into `8..12` (`q_mask` bits set).
+pub fn build_chessbench_record_v2(
+    fen: &str,
+    moves_wps: &[(String, f64)],
+) -> Option<(String, [u8; REC_V2])> {
+    if moves_wps.is_empty() {
+        return None;
+    }
+    let board = parse_board(fen)?;
+    let flip = board.side_to_move() == Color::Black;
+    let mut parsed: Vec<(u16, i16, f64, String)> = Vec::with_capacity(moves_wps.len());
+    for (uci, wp) in moves_wps {
+        let Some(cp_i16) = invert_lichess_wp_to_cp(*wp) else { continue };
+        let mv_norm = normalize_castle(uci, &board);
+        let Some(qi) = uci_to_q_idx(&mv_norm, flip) else { continue };
+        parsed.push((qi, cp_i16, *wp, mv_norm));
+    }
+    if parsed.is_empty() {
+        return None;
+    }
+    parsed.sort_by(|a, b| b.2.total_cmp(&a.2));
+
+    let mut rec = [0u8; REC_V2];
+    let mut q_idx = [IDX_PAD; MAX_SLOTS];
+    let mut q_cp = [CP_PAD; MAX_SLOTS];
+    let mut q_mask: u16 = 0;
+
+    if parsed.len() == 1 {
+        let _ = fill_board_aux_and_masks(&board, None, "", 0, &mut rec);
+        q_idx[0] = parsed[0].0;
+        q_cp[0] = parsed[0].1;
+        q_mask = 1;
+        for i in 0..MAX_SLOTS {
+            rec[96 + 2 * i..98 + 2 * i].copy_from_slice(&q_idx[i].to_le_bytes());
+            rec[120 + 2 * i..122 + 2 * i].copy_from_slice(&q_cp[i].to_le_bytes());
+        }
+        rec[144..146].copy_from_slice(&CP_PAD.to_le_bytes());
+        rec[146..148].copy_from_slice(&q_mask.to_le_bytes());
+        rec[148..150].copy_from_slice(&IDX_PAD.to_le_bytes());
+        rec[154] = 255; // wdl_game unavailable
+        rec[156] = 0;   // num_pvs = 0 (no root policy)
+        rec[157] = 1;   // num_scored = 1
+        rec[158] = 1;   // source_id = 1 (ChessBench)
+        rec[159] = 255; // plies_left unavailable
+        return Some((pos_key(&board), rec));
+    }
+
+    let best_mv = uci_to_cozy_move(&parsed[0].3, &board);
+    let (_, _, reply_idx) = fill_board_aux_and_masks(&board, best_mv, "", 0, &mut rec);
+    let num_pvs = parsed.len().min(MAX_PV_SLOTS);
+    for i in 0..num_pvs {
+        q_idx[i] = parsed[i].0;
+        q_cp[i] = parsed[i].1;
+    }
+    let mut num_scored = num_pvs;
+    if parsed.len() > num_pvs {
+        // Pack worst/losing moves from the tail into 8..12 (`q_mask` bits set).
+        let tail_start = num_pvs.max(parsed.len().saturating_sub(MAX_SLOTS - num_pvs));
+        for item in parsed[tail_start..].iter().rev() {
+            if num_scored >= MAX_SLOTS {
+                break;
+            }
+            q_idx[num_scored] = item.0;
+            q_cp[num_scored] = item.1;
+            q_mask |= 1u16 << num_scored;
+            num_scored += 1;
+        }
+    }
+    for i in 0..MAX_SLOTS {
+        rec[96 + 2 * i..98 + 2 * i].copy_from_slice(&q_idx[i].to_le_bytes());
+        rec[120 + 2 * i..122 + 2 * i].copy_from_slice(&q_cp[i].to_le_bytes());
+    }
+    rec[144..146].copy_from_slice(&parsed[0].1.to_le_bytes());
+    rec[146..148].copy_from_slice(&q_mask.to_le_bytes());
+    rec[148..150].copy_from_slice(&reply_idx.to_le_bytes());
+    rec[154] = 255;
+    rec[156] = num_pvs as u8;
+    rec[157] = num_scored as u8;
+    rec[158] = 1;
+    rec[159] = 255;
+    Some((pos_key(&board), rec))
+}
+
+/// Build a `REC_DT_V2` record from an engine self-play / blunder-mined position.
+/// `pvs`: STM-sorted MultiPV lines; `hard_negs`: `(uci, stm_cp_i16)` for blunder/sampled moves.
+pub fn build_game_record_v2(
+    fen: &str,
+    pvs: &[PvIn],
+    hard_negs: &[(String, i16)],
+    wdl_game: u8,
+    plies_left: u8,
+    rep_state: u8,
+    source_id: u8,
+) -> Option<(String, [u8; REC_V2])> {
+    let board = parse_board(fen)?;
+    let flip = board.side_to_move() == Color::Black;
+
+    struct Cand<'a> {
+        q_idx: u16,
+        cp_i16: i16,
+        sort_key: f64,
+        raw_first: &'a str,
+        raw_second: &'a str,
+        mate_ply: Option<u8>,
+    }
+    let mut cands: Vec<Cand<'_>> = Vec::with_capacity(pvs.len());
+    let mut seen_qidx: Vec<u16> = Vec::with_capacity(MAX_SLOTS);
+    for pv in pvs {
+        if pv.first.is_empty() {
+            continue;
+        }
+        let Some((cp_i16, sort_key, mate_ply)) = encode_stm_score(pv.cp, pv.mate, flip) else {
+            continue;
+        };
+        let mv_norm = normalize_castle(&pv.first, &board);
+        let Some(q_idx) = uci_to_q_idx(&mv_norm, flip) else {
+            continue;
+        };
+        cands.push(Cand {
+            q_idx, cp_i16, sort_key,
+            raw_first: pv.first.as_str(),
+            raw_second: pv.second.as_str(),
+            mate_ply,
+        });
+    }
+    if cands.is_empty() {
+        return None;
+    }
+    cands.sort_by(|a, b| b.sort_key.total_cmp(&a.sort_key));
+    cands.retain(|c| {
+        if seen_qidx.contains(&c.q_idx) { false } else { seen_qidx.push(c.q_idx); true }
+    });
+    cands.truncate(MAX_PV_SLOTS);
+    let num_pvs = cands.len();
+
+    let mut rec = [0u8; REC_V2];
+    let best_mv = uci_to_cozy_move(cands[0].raw_first, &board);
+    let (all_legal, _, reply_idx) = fill_board_aux_and_masks(
+        &board, best_mv, cands[0].raw_second, rep_state, &mut rec,
+    );
+
+    let mut q_idx = [IDX_PAD; MAX_SLOTS];
+    let mut q_cp = [CP_PAD; MAX_SLOTS];
+    let mut q_mask: u16 = 0;
+    for (i, c) in cands.iter().enumerate() {
+        q_idx[i] = c.q_idx;
+        q_cp[i] = c.cp_i16;
+    }
+    let mut slot = num_pvs;
+    for (uci, neg_cp) in hard_negs {
+        if slot >= MAX_SLOTS {
+            break;
+        }
+        let mv_norm = normalize_castle(uci, &board);
+        if let Some(qi) = uci_to_q_idx(&mv_norm, flip) {
+            if !seen_qidx.contains(&qi) {
+                seen_qidx.push(qi);
+                q_idx[slot] = qi;
+                q_cp[slot] = *neg_cp;
+                q_mask |= 1u16 << slot;
+                slot += 1;
+            }
+        }
+    }
+    let num_scored = slot;
+    if num_pvs >= 2 && slot < MAX_SLOTS {
+        for &mv in &all_legal {
+            if slot >= MAX_SLOTS {
+                break;
+            }
+            let qi = move_to_q_idx(&mv, &board, flip);
+            if !seen_qidx.contains(&qi) {
+                seen_qidx.push(qi);
+                q_idx[slot] = qi;
+                q_cp[slot] = UNSCORED_NON_PV;
+                slot += 1;
+            }
+        }
+    }
+    for i in 0..MAX_SLOTS {
+        rec[96 + 2 * i..98 + 2 * i].copy_from_slice(&q_idx[i].to_le_bytes());
+        rec[120 + 2 * i..122 + 2 * i].copy_from_slice(&q_cp[i].to_le_bytes());
+    }
+    rec[144..146].copy_from_slice(&cands[0].cp_i16.to_le_bytes());
+    rec[146..148].copy_from_slice(&q_mask.to_le_bytes());
+    rec[148..150].copy_from_slice(&reply_idx.to_le_bytes());
+    rec[154] = wdl_game;
+    rec[156] = num_pvs as u8;
+    rec[157] = num_scored as u8;
+    rec[158] = source_id;
+    rec[159] = cands[0].mate_ply.map_or(plies_left, |mp| mp.min(plies_left));
+    Some((pos_key(&board), rec))
+}
+
+fn read_varint(buf: &[u8], mut pos: usize) -> Option<(usize, usize)> {
+    let mut shift = 0u32;
+    let mut val = 0usize;
+    while pos < buf.len() {
+        let b = buf[pos];
+        pos += 1;
+        val |= ((b & 0x7F) as usize) << shift;
+        if b & 0x80 == 0 {
+            return Some((val, pos));
+        }
+        shift += 7;
+        if shift >= 35 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Decode one DeepMind `TupleCoder((StrUtf8Coder, StrUtf8Coder, FloatCoder))` record.
+pub fn decode_bag_action_value(rec: &[u8]) -> Option<(&str, &str, f64)> {
+    let (n1, p1) = read_varint(rec, 0)?;
+    let fen = std::str::from_utf8(rec.get(p1..p1 + n1)?).ok()?;
+    let (n2, p2) = read_varint(rec, p1 + n1)?;
+    let mv = std::str::from_utf8(rec.get(p2..p2 + n2)?).ok()?;
+    let fp = rec.get(p2 + n2..p2 + n2 + 8)?;
+    let wp = f64::from_be_bytes(fp.try_into().ok()?);
+    Some((fen, mv, wp))
+}
+
+/// Iterate record slices inside a DeepMind uncompressed `.bag` file.
+pub fn bag_record_ranges(bytes: &[u8]) -> Result<Vec<(usize, usize)>, String> {
+    if bytes.len() < 8 {
+        return Err("bag file smaller than 8-byte footer".to_string());
+    }
+    let idx_start = u64::from_le_bytes(bytes[bytes.len() - 8..].try_into().unwrap()) as usize;
+    if idx_start > bytes.len() || (bytes.len() - idx_start) % 8 != 0 {
+        return Err("invalid bag index footer".to_string());
+    }
+    let n = (bytes.len() - idx_start) / 8;
+    let mut out = Vec::with_capacity(n);
+    let mut prev = 0usize;
+    for i in 0..n {
+        let off = idx_start + i * 8;
+        let end = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()) as usize;
+        if end < prev || end > idx_start {
+            return Err("corrupt bag record offset".to_string());
+        }
+        out.push((prev, end));
+        prev = end;
+    }
+    Ok(out)
+}
+
+pub fn exclusion_from_bag(path: &str) -> HashSet<String> {
+    let mut set = HashSet::new();
+    let Ok(bytes) = std::fs::read(path) else {
+        eprintln!("prep_v2: cannot read bag {path}");
+        return set;
+    };
+    let Ok(ranges) = bag_record_ranges(&bytes) else {
+        eprintln!("prep_v2: bad bag index {path}");
+        return set;
+    };
+    for (s, e) in ranges {
+        if let Some((fen, _, _)) = decode_bag_action_value(&bytes[s..e]) {
+            if let Some(b) = parse_board(fen) {
+                set.insert(pos_key(&b));
+            }
+        }
+    }
+    set
+}
+
 fn uci_play(b: &mut Board, uci: &str) -> bool {
     let norm = normalize_castle(uci, b);
     match uci_to_cozy_move(&norm, b) {
@@ -935,5 +1328,48 @@ mod tests {
         assert_eq!(rd_i16(&rec, 144), 200);
         // Reply e1(4^56=60)->d1(3^56=59)
         assert_eq!(rd_u16(&rec, 148), 60 * 64 + 59);
+    }
+
+    #[test]
+    fn chessbench_single_and_grouped_records() {
+        let fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        let (_, r1) = build_chessbench_record_v2(fen, &[("e2e4".to_string(), 0.54)]).unwrap();
+        assert_eq!(rd_i16(&r1, 144), CP_PAD);
+        assert_eq!(r1[156], 0); // num_pvs
+        assert_eq!(r1[157], 1); // num_scored
+        assert_eq!(r1[158], 1); // source_id = ChessBench
+        assert_eq!(rd_u16(&r1, 146), 1); // q_mask bit 0 set
+        assert!(rd_i16(&r1, 120) > 0);
+
+        // Grouped 10-move position -> top-8 PVs + 2 worst blunders in slots 8..10
+        let moves: Vec<(String, f64)> = [
+            ("e2e4", 0.55), ("d2d4", 0.54), ("c2c4", 0.53), ("g1f3", 0.52),
+            ("b1c3", 0.51), ("e2e3", 0.50), ("d2d3", 0.49), ("g2g3", 0.48),
+            ("f2f3", 0.30), ("g2g4", 0.20),
+        ]
+        .iter()
+        .map(|(m, w)| (m.to_string(), *w))
+        .collect();
+        let (_, rg) = build_chessbench_record_v2(fen, &moves).unwrap();
+        assert_eq!(rg[156], 8); // num_pvs = 8
+        assert_eq!(rg[157], 10); // num_scored = 10
+        assert_eq!(rd_u16(&rg, 146), (1 << 8) | (1 << 9)); // q_mask bits 8..9
+        assert!(rd_i16(&rg, 120 + 16) < -200); // g2g4 worst blunder packed first in tail
+    }
+
+    #[test]
+    fn game_record_wdl_and_plies_left() {
+        let fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1";
+        let pvs = vec![pv(Some(20), None, "e7e5", "g1f3")];
+        let (_, rec) = build_game_record_v2(
+            fen, &pvs, &[("g7g5".to_string(), -250)], 2, 42, 1, 2,
+        ).unwrap();
+        assert_eq!(rec[153], 1); // rep_state
+        assert_eq!(rec[154], 2); // wdl_game = Win
+        assert_eq!(rec[156], 1); // num_pvs
+        assert_eq!(rec[157], 2); // num_scored = 1 PV + 1 hard_neg
+        assert_eq!(rd_u16(&rec, 146), 1 << 1); // q_mask bit 1
+        assert_eq!(rec[158], 2); // source_id = selfplay
+        assert_eq!(rec[159], 42); // plies_left
     }
 }

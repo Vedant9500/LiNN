@@ -68,7 +68,7 @@ class AsyncGPURingLoaderV2:
 
     def __init__(
         self,
-        train_files: list[str],
+        weighted_files: list[tuple[str, int]],
         batch_size: int,
         seed: int = 0,
         chunk_rows: int = 128,
@@ -79,7 +79,7 @@ class AsyncGPURingLoaderV2:
         start_ring_idx: int = 0,
         dev: str = "cuda",
     ):
-        self.files = train_files
+        self.files = [p for p, _ in weighted_files]
         self.batch_size = batch_size
         self.seed = seed
         self.chunk_rows = chunk_rows
@@ -90,12 +90,13 @@ class AsyncGPURingLoaderV2:
         self.chunks_per_ring = ring_rows // chunk_rows
         assert self.chunks_per_ring * chunk_rows == ring_rows
 
-        self.fds = [os.open(p, os.O_RDONLY) for p in train_files]
+        self.fds = [os.open(p, os.O_RDONLY) for p in self.files]
         base_chunks = []
-        for fi, fd in enumerate(self.fds):
+        for fi, (fd, (_, mult)) in enumerate(zip(self.fds, weighted_files)):
             n_rows = os.fstat(fd).st_size // self.rec_size
-            for ci in range(n_rows // chunk_rows):
-                base_chunks.append((fi, ci * self.chunk_bytes))
+            for _ in range(mult):
+                for ci in range(n_rows // chunk_rows):
+                    base_chunks.append((fi, ci * self.chunk_bytes))
         self.base_chunks = np.array(base_chunks, dtype=np.int64)
         assert len(self.base_chunks) >= self.chunks_per_ring, (
             f"need >= {self.chunks_per_ring} chunks, got {len(self.base_chunks)}"
@@ -204,6 +205,7 @@ def main():
     ap.add_argument("--adam-lr", type=float, default=3e-3)
     ap.add_argument("--tau-pol", type=float, default=0.25)
     ap.add_argument("--sharp-alpha", type=float, default=1.0)
+    ap.add_argument("--w-mlh", type=float, default=0.05)
     ap.add_argument("--no-mirror", action="store_true")
     ap.add_argument("--no-triton", action="store_true")
     ap.add_argument("--compile", action="store_true")
@@ -226,16 +228,30 @@ def main():
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
-    train_files = sorted(glob.glob(os.path.join(args.data, "train_*.bin")))
-    val_path = os.path.join(args.data, "val.bin")
-    assert train_files and os.path.exists(val_path), f"missing train/val in {args.data}"
+    data_specs = [d.strip() for d in args.data.split(",") if d.strip()]
+    weighted_files: list[tuple[str, int]] = []
+    first_dir = None
+    for spec in data_specs:
+        if "*" in spec:
+            dd, mult_s = spec.rsplit("*", 1)
+            mult = int(mult_s)
+        else:
+            dd, mult = spec, 1
+        if first_dir is None:
+            first_dir = dd
+        for p in sorted(glob.glob(os.path.join(dd, "train_*.bin"))):
+            weighted_files.append((p, mult))
+    train_files = [p for p, _ in weighted_files]
+    val_path = os.path.join(first_dir, "val.bin")
+    assert weighted_files and os.path.exists(val_path), f"missing train/val in {args.data}"
 
-    total_rows = sum(os.path.getsize(p) // REC_DT_V2.itemsize for p in train_files)
+    total_rows = sum((os.path.getsize(p) // REC_DT_V2.itemsize) for p in train_files)
+    eff_rows = sum((os.path.getsize(p) // REC_DT_V2.itemsize) * mult for p, mult in weighted_files)
     total_steps = max(1, args.positions // args.batch)
     warmup = min(500, max(1, total_steps // 10))
     decay_start = int(0.75 * total_steps)
     print(
-        f"train_v3: dev={dev} files={len(train_files)} rows={total_rows:,} "
+        f"train_v3: dev={dev} files={len(train_files)} unique_rows={total_rows:,} eff_rows={eff_rows:,} "
         f"steps={total_steps:,} batch={args.batch} warmup={warmup} decay={decay_start}"
     )
 
@@ -248,11 +264,12 @@ def main():
         use_v3_heads=True,
     )
     model = PawnV3Transformer(cfg, use_triton_attn=not args.no_triton).to(dev)
-    print(f"model_v3: params={count_params(model):,} (stripped={sum(p.numel() for n, p in model.named_parameters() if not any(n.startswith(k) for k in ('aux_', 'rep_', 'pk_under', 'v_sf_bins', 'v_wdl', 'err_head', 'aq', 'ak', 'promo_q'))):,})")
+    print(f"model_v3: params={count_params(model):,} (stripped={sum(p.numel() for n, p in model.named_parameters() if not any(n.startswith(k) for k in ('aux_', 'rep_', 'pk_under', 'v_sf_bins', 'v_wdl', 'err_head', 'mlh_head', 'aq', 'ak', 'promo_q'))):,})")
 
     loss_cfg = LossV3Config(
         tau_pol=args.tau_pol,
         sharp_alpha=args.sharp_alpha,
+        w_mlh=args.w_mlh,
         mirror_aug=not args.no_mirror,
     )
     tables = LossHelperTables(dev, cfg.n_hl_bins, cfg.hl_sigma_bins)
@@ -348,7 +365,7 @@ def main():
     fallback_iter = None
     if use_ring:
         ring_loader = AsyncGPURingLoaderV2(
-            train_files, args.batch, seed=args.seed,
+            weighted_files, args.batch, seed=args.seed,
             start_pass=loader_state["pass"],
             start_chunk_cursor=loader_state["cursor"],
             start_batch_idx=loader_state["batch"],

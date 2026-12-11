@@ -160,6 +160,7 @@ class PawnV3Transformer(nn.Module):
             self.v_sf_bins = nn.Linear(64, cfg.n_hl_bins)
             self.v_wdl = nn.Linear(64, 3)
             self.err_head = nn.Linear(64, 1)
+            self.mlh_head = nn.Linear(64, 1)
             self.aq = nn.Linear(d, cfg.q_dim)
             self.ak = nn.Linear(d, cfg.q_dim)
             self.promo_q = nn.Parameter(torch.zeros(4, cfg.q_dim))
@@ -173,6 +174,7 @@ class PawnV3Transformer(nn.Module):
             self.v_sf_bins = None
             self.v_wdl = None
             self.err_head = None
+            self.mlh_head = None
             self.aq = None
             self.ak = None
             self.promo_q = None
@@ -198,6 +200,7 @@ class PawnV3Transformer(nn.Module):
         self.v_sf_bins = None
         self.v_wdl = None
         self.err_head = None
+        self.mlh_head = None
         self.aq = None
         self.ak = None
         self.promo_q = None
@@ -279,6 +282,8 @@ class PawnV3Transformer(nn.Module):
                 out["v_sf_bins"] = v_sf_logits
                 out["v_wdl"] = self.v_wdl(vh)
                 out["err"] = self.err_head(vh).squeeze(-1)
+                if self.mlh_head is not None:
+                    out["mlh"] = F.softplus(self.mlh_head(vh).squeeze(-1))
                 if q_idx is not None and self.aq is not None:
                     q_logits, wp_sf_hat = self.forward_q_slots(xn_sq, v_sf_logits, q_idx)
                     out["q_logits"] = q_logits

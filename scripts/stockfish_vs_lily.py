@@ -269,6 +269,13 @@ class RootCandidates:
             return []
 
 
+def _limit_prefix(eng_key):
+    """Config key prefix for an engine's limit settings. The cfg/settings
+    keys use `sf_*`, but the engine key is `stockfish` — looking up
+    f"{_limit_prefix(eng_key)}_limit_mode" silently fell back to clock mode for SF."""
+    return "lily" if eng_key == "lily" else "sf"
+
+
 def _limit_cmd(mode, val):
     """Fixed-limit `go` command for an engine (None = play the clock)."""
     val = int(val)
@@ -547,7 +554,7 @@ class Game:
                 eng_key, eng = engines[color]
                 with self.lock:
                     rem = dict(self.state["clocks"])
-                if rem[color] <= 0 and cfg.get(f"{eng_key}_limit_mode", "clock") == "clock":
+                if rem[color] <= 0 and cfg.get(f"{_limit_prefix(eng_key)}_limit_mode", "clock") == "clock":
                     result = "0-1" if color == "w" else "1-0"
                     termination = f"{'White' if color=='w' else 'Black'} flagged"
                     self._finish(board, result, termination)
@@ -574,8 +581,8 @@ class Game:
                 self.update(thinking=eng_key, fen=board.fen(), turn=color,
                             live={**self.state["live"], eng_key: None})
                 root_cands.reset()
-                limit_mode = cfg.get(f"{eng_key}_limit_mode", "clock")
-                limit_val = cfg.get(f"{eng_key}_limit_value", 0)
+                limit_mode = cfg.get(f"{_limit_prefix(eng_key)}_limit_mode", "clock")
+                limit_val = cfg.get(f"{_limit_prefix(eng_key)}_limit_value", 0)
                 go_override = _limit_cmd(limit_mode, limit_val)
                 if limit_mode == "movetime":
                     timeout_s = limit_val / 1000.0 + 30

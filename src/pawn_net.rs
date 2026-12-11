@@ -549,21 +549,30 @@ impl PawnNet {
 
     /// Batched forward pass using `rayon` only when the active pool has >1 thread.
     pub fn forward_batch(&self, boards: &[Board]) -> Vec<PawnForward> {
-        self.forward_batch_impl(boards, rayon::current_num_threads() > 1)
+        self.forward_batch_impl(boards, rayon::current_num_threads() > 1, None)
     }
 
     /// Zero-rayon sequential batched forward pass (for 1-thread-per-worker callers).
     pub fn forward_batch_seq(&self, boards: &[Board]) -> Vec<PawnForward> {
-        self.forward_batch_impl(boards, false)
+        self.forward_batch_impl(boards, false, None)
     }
 
     /// Parallel-enabled batched forward pass (for multi-thread callers/benchmarks);
     /// batches below 4 boards always run sequentially (dispatch overhead).
     pub fn forward_batch_par(&self, boards: &[Board]) -> Vec<PawnForward> {
-        self.forward_batch_impl(boards, true)
+        self.forward_batch_impl(boards, true, None)
     }
 
-    fn forward_batch_impl(&self, boards: &[Board], parallel: bool) -> Vec<PawnForward> {
+    /// Sequential forward running only the listed block indices (in order),
+    /// then the usual final norm + heads ("logit lens" at an early exit, or
+    /// uniform layer skipping). Cost scales ~linearly with `layers.len()`.
+    /// Layer 0 must be included for ValueResidual semantics; the probe bin
+    /// (`probe_layers`) measures wp/policy agreement vs the full forward.
+    pub fn forward_batch_seq_layers(&self, boards: &[Board], layers: &[usize]) -> Vec<PawnForward> {
+        self.forward_batch_impl(boards, false, Some(layers))
+    }
+
+    fn forward_batch_impl(&self, boards: &[Board], parallel: bool, layers: Option<&[usize]>) -> Vec<PawnForward> {
         let bs = boards.len();
         // Below 4 boards the sequential path wins: rayon dispatch over
         // 4 matmuls x layers costs more than the parallelizable work.
@@ -631,6 +640,11 @@ impl PawnNet {
 
         let has_vr = self.blocks.iter().any(|b| b.vr_logit.is_some());
         for (li, blk) in self.blocks.iter().enumerate() {
+            if let Some(run) = layers {
+                if !run.contains(&li) {
+                    continue;
+                }
+            }
             for ti in 0..total_t {
                 rms_norm_row(&x[ti * d..(ti + 1) * d], &blk.n1_w, &mut y[ti * d..(ti + 1) * d]);
             }

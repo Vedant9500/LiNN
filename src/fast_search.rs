@@ -1245,6 +1245,26 @@ impl CTree {
     pub fn telemetry(&self) -> (usize, u32) {
         (self.nodes.len(), self.nodes[self.root].visits)
     }
+    /// Principal-variation depth: follow most-visited edges from the root
+    /// until an unexpanded/terminal node. Depth probes compare searches by
+    /// wall-time depth reached, not just evals spent.
+    pub fn pv_depth(&self) -> usize {
+        let mut cur = self.root;
+        let mut depth = 0usize;
+        loop {
+            let node = &self.nodes[cur];
+            if !node.expanded || node.edges.is_empty() {
+                return depth;
+            }
+            let Some(e) = node.edges.iter().max_by_key(|e| e.visits) else { return depth };
+            let Some(ci) = e.child else { return depth + 1 };
+            depth += 1;
+            if depth > 512 {
+                return depth;
+            }
+            cur = ci;
+        }
+    }
     fn new(root_board: Board) -> Self {
         let node = NodeC::new(root_board);
         let hash = node.hash;

@@ -215,6 +215,9 @@ def main():
     ap.add_argument("--puzzles", default=None)
     ap.add_argument("--puzzle-limit", type=int, default=2000)
     ap.add_argument("--ema-decay", type=float, default=0.995)
+    ap.add_argument("--lr-min", type=float, default=0.05)
+    ap.add_argument("--tail-positions", type=int, default=0)
+    ap.add_argument("--tail-lr-start", type=float, default=0.05)
     ap.add_argument("--resume", default=None)
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
@@ -302,14 +305,26 @@ def main():
         ema_sd = {k: v.to(dev) for k, v in ckpt["ema_sd"].items()} if "ema_sd" in ckpt else None
         print(f"resumed at step {start_step}, best_val={best_val:.4f}")
 
+    is_tail = args.tail_positions > 0
+    if is_tail:
+        tail_steps = max(1, args.tail_positions // args.batch)
+        total_steps = start_step + tail_steps
+        decay_start = start_step
+        print(f"cooldown tail: start={start_step} -> total={total_steps} ({tail_steps} steps, lr {args.tail_lr_start}->{args.lr_min})")
+
     def lr_factor(s: int) -> float:
+        if is_tail:
+            frac = (s - start_step) / max(1, total_steps - start_step)
+            return max(args.lr_min, args.tail_lr_start * (1.0 - frac))
         if s < warmup:
             return (s + 1) / warmup
         if s < decay_start:
             return 1.0
-        return max(0.05, 1.0 - (s - decay_start) / max(1, total_steps - decay_start))
+        return max(args.lr_min, 1.0 - (s - decay_start) / max(1, total_steps - decay_start))
 
     def aux_weight(s: int) -> float:
+        if is_tail:
+            return 0.01
         if s < decay_start:
             return 0.08
         frac = min(1.0, (s - decay_start) / max(1, total_steps - decay_start))

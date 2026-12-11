@@ -13,6 +13,7 @@ pub mod fast_search;
 pub mod net;
 pub mod pawn_net;
 pub mod policy;
+pub mod prep_v2;
 pub mod search;
 
 pub use board::{HistoryBoard, GameOutcome};

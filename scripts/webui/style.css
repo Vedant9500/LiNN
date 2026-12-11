@@ -141,8 +141,10 @@ svg.graph{width:100%;height:92px;display:block;margin-top:8px;background:#ffffff
 .cands .row.chosen{color:var(--acc);font-weight:700}
 
 /* ---------- moves (top of sidebar, flexes to fill the column height) ---------- */
-.movescard{display:flex;flex-direction:column;flex:1 1 auto;min-height:280px}
-.moves-scroll{flex:1;overflow-y:auto;min-height:120px;margin:0 -6px;padding:0 6px}
+.movescard{display:flex;flex-direction:column;flex:1 1 auto;min-height:220px}
+/* min-height:0 + max-height cap are essential: as a flex item the scroll area
+   otherwise won't shrink below its content, so the card grew with every move. */
+.moves-scroll{flex:1 1 auto;overflow-y:auto;min-height:0;max-height:min(48vh,540px);margin:0 -6px;padding:0 6px}
 @media(max-width:980px){.movescard{flex:none}.moves-scroll{flex:none;max-height:380px}}
 table.moves{border-collapse:collapse;font:13.5px ui-monospace,SFMono-Regular,Menlo,monospace;width:100%;font-variant-numeric:tabular-nums}
 table.moves td{padding:4px 9px;border-bottom:1px solid #ffffff0d;vertical-align:top}

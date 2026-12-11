@@ -9,6 +9,7 @@ let S=null, viewPly=null, anchor=null;
 // then hidden until the state key changes (new result / new game).
 const RESULT_HIDE_MS=5000;
 let resultKey=null, resultTimer=null, resultDismissed=null;
+let lastMovesLen=-1; // for auto-scrolling the moves list on new moves (live view only)
 const fmtClock=s=>{s=Math.max(0,s);const m=Math.floor(s/60),ss=s-m*60;return m+':'+ss.toFixed(1).padStart(4,'0')};
 const fmtInt=n=>n==null?'—':Number(n).toLocaleString('en-US');
 function materialOf(fen){const V={p:1,n:3,b:3,r:5,q:9};let s=0;for(const ch of (fen.split(' ')[0]||'')){const l=ch.toLowerCase();if(l in V)s+=(ch===l?-V[l]:V[l]);}return s;}
@@ -127,6 +128,13 @@ function render(){
     const mk=(m,idx)=>{const td=document.createElement('td');td.className='mv'+(sel===idx?' sel':'');td.innerHTML=m.san+`<br><span class="mvsub">${(m.think_ms/1000).toFixed(1)}s · ⏱${m.clock_after}s</span>`;td.title=`${m.engine} · ${m.uci} · ${(m.think_ms/1000).toFixed(1)}s`;td.onclick=()=>{viewPly=idx;render();};return td;};
     tr.appendChild(mk(w,i)); tr.appendChild(bl?mk(bl,i+1):document.createElement('td'));
     tb.appendChild(tr);
+  }
+  // Auto-scroll to the newest move when one is added (live view only, so
+  // re-renders on every info line don't fight a user reading earlier moves).
+  if(viewPly==null&&S.moves.length!==lastMovesLen){
+    lastMovesLen=S.moves.length;
+    const ms=document.querySelector('.moves-scroll');
+    if(ms)ms.scrollTop=ms.scrollHeight;
   }
   if(viewPly!=null&&S.moves[viewPly]){
     const m=S.moves[viewPly],inf=m.info||{};

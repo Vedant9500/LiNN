@@ -599,7 +599,7 @@ HTML = r"""<!doctype html>
 <script>
 const $=id=>document.getElementById(id);
 const GLYPH={w:{k:'♔',q:'♕',r:'♖',b:'♗',n:'♘',p:'♙'},b:{k:'♚',q:'♛',r:'♜',b:'♝',n:'♞',p:'♟'}};
-let S=null, viewPly=null, gotAt=0;
+let S=null, viewPly=null, anchor=null;
 const fmtClock=s=>{s=Math.max(0,s);const m=Math.floor(s/60),ss=s-m*60;return m+':'+ss.toFixed(1).padStart(4,'0')};
 const fmtInt=n=>n==null?'—':Number(n).toLocaleString('en-US');
 function scoreStr(i){if(!i||i.score_val==null)return'—';return i.score_type==='mate'?('mate '+i.score_val):(i.score_val>0?'+':'')+i.score_val+' cp';}
@@ -701,12 +701,26 @@ function render(){
   }else $('movedetail').innerHTML='';
   renderGraph();
 }
+// Clock extrapolation anchor: set when the server clocks or the thinking
+// side actually change, NOT on every snapshot. (Snapshots arrive per info
+// line; resetting on each one froze the displayed clock during thinking
+// and made it jump at move end, since the server deducts think time only
+// when a move completes.)
+function anchorState(){
+  const tc=(S.status==='playing'&&S.thinking)
+    ? (S.thinking==='lily'?S.config.lily_color:(S.config.lily_color==='w'?'b':'w'))
+    : null;
+  if(!anchor||anchor.w!==S.clocks.w||anchor.b!==S.clocks.b||anchor.tc!==tc){
+    anchor={at:performance.now(),w:S.clocks.w,b:S.clocks.b,tc};
+  }
+}
 function tickClocks(){
-  if(!S)return;
-  const el=(performance.now()-gotAt)/1000;
-  let w=S.clocks.w,b=S.clocks.b;
-  if(S.status==='playing'&&S.thinking){if(S.turn==='w'||S.thinking==='lily'&&S.config.lily_color==='w'||S.thinking==='stockfish'&&S.config.lily_color==='b')w=Math.max(0,w-el);else b=Math.max(0,b-el);}
-  $('tw').textContent=fmtClock(S.clocks.w===w?w:w); $('tb').textContent=fmtClock(b);
+  if(!S||!anchor)return;
+  const el=(performance.now()-anchor.at)/1000;
+  let w=anchor.w,b=anchor.b;
+  if(anchor.tc==='w')w=Math.max(0,w-el);
+  else if(anchor.tc==='b')b=Math.max(0,b-el);
+  $('tw').textContent=fmtClock(w); $('tb').textContent=fmtClock(b);
   $('clockw').classList.toggle('active',S.status==='playing'&&S.turn==='w');
   $('clockb').classList.toggle('active',S.status==='playing'&&S.turn==='b');
   $('clockw').classList.toggle('low',w<30); $('clockb').classList.toggle('low',b<30);
@@ -715,9 +729,9 @@ setInterval(tickClocks,100);
 $('startbtn').onclick=async()=>{viewPly=null;await fetch('/control',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'start'})});};
 $('stopbtn').onclick=async()=>{await fetch('/control',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'stop'})});};
 $('livebtn').onclick=()=>{viewPly=null;render();};
-fetch('/state').then(r=>r.json()).then(s=>{S=s;gotAt=performance.now();render();});
+fetch('/state').then(r=>r.json()).then(s=>{S=s;anchorState();render();});
 const es=new EventSource('/events');
-es.onmessage=e=>{S=JSON.parse(e.data);gotAt=performance.now();if(viewPly!=null&&viewPly>=S.moves.length)viewPly=null;render();};
+es.onmessage=e=>{S=JSON.parse(e.data);anchorState();if(viewPly!=null&&viewPly>=S.moves.length)viewPly=null;render();};
 </script>
 """
 

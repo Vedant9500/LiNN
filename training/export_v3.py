@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Export LiNN v3 Stage-0 checkpoint (.pt) -> Rust PAWN1 (fp32) or PAWN2 (int8) binary.
+"""Export LiNN v3 checkpoint (.pt) -> Rust PAWN1 (fp32) or PAWN2 (int8) binary.
 
-Strips all training-only v3 & auxiliary heads (`strip_aux_heads()`), leaving the
-exact `PAWN1`/`PAWN2` tensor set expected by `src/pawn_net.rs`.
+Modes:
+  default (Stage 0): strips all v3 & aux heads (`151` tensors, exact `lily_v2` layout).
+  --stage1: keeps live v3 heads (`pk_under`, `v_sf_bins`, `v_wdl`, `err_head`, `aq`,
+            `ak`, `promo_q`) while stripping training-only aux heads (`aux_sq`,
+            `aux_flag`, `rep_q`, `rep_k`).
 """
 import argparse
 import os
@@ -10,7 +13,7 @@ import struct
 
 import torch
 
-from model_v3 import load_v3_checkpoint
+from model_v3 import PawnV3Config, PawnV3Transformer
 
 
 def quantize_per_row(v: torch.Tensor):
@@ -33,9 +36,28 @@ def main():
     ap.add_argument("inp")
     ap.add_argument("out")
     ap.add_argument("--int8", action="store_true")
+    ap.add_argument("--stage1", action="store_true")
     args = ap.parse_args()
 
-    model = load_v3_checkpoint(args.inp, device="cpu", stripped=True)
+    payload = torch.load(args.inp, map_location="cpu", weights_only=True)
+    cfg_d = dict(payload["cfg"])
+    if args.stage1:
+        assert "v_sf_bins.weight" in payload["sd"] and "aq.weight" in payload["sd"], (
+            "checkpoint does not contain Stage-1 v3 heads"
+        )
+        cfg_d["use_v3_heads"] = True
+    model = PawnV3Transformer(PawnV3Config(**cfg_d))
+    model.load_state_dict(payload["sd"], strict=False)
+    if args.stage1:
+        model.aux_sq = None
+        model.aux_flag = None
+        model.rep_q = None
+        model.rep_k = None
+        model.cfg.use_aux = False
+    else:
+        model.strip_aux_heads()
+    model.eval()
+
     sd = model.state_dict()
     magic = b"PAWN2" if args.int8 else b"PAWN1"
     total = sum(v.numel() for v in sd.values())
@@ -67,7 +89,7 @@ def main():
                 n_f32 += 1
     mb = os.path.getsize(args.out) / 1e6
     print(
-        f"export {args.inp} -> {args.out} ({magic.decode()}): "
+        f"export {args.inp} -> {args.out} ({magic.decode()}, stage={'1' if args.stage1 else '0'}): "
         f"{len(sd)} tensors ({n_q} int8, {n_f32} fp32), {total:,} params, {mb:.2f} MB"
     )
 

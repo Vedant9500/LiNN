@@ -178,7 +178,9 @@ pub fn allows_forced_mate(board_after: &Board, max_mate_in: u8, cap: u64) -> boo
 pub struct CachedEval {
     pub val_logit: f32,
     pub wp: f32,
+    pub err_hat: f32,
     pub logits: Vec<(Move, f32)>, // all legal moves of the cached board
+    pub q_wps: Option<Vec<(Move, f32)>>,
 }
 
 pub struct NnCache {
@@ -206,8 +208,10 @@ impl NnCache {
 pub struct EvalOut {
     pub wp: f32,          // stm win prob
     pub val_logit: f32,
+    pub err_hat: f32,
     pub logits: Vec<f32>, // aligned with the caller's legal list
     pub probs: Vec<f32>,
+    pub q_wps: Option<Vec<f32>>,
 }
 
 fn softmax(logits: &[f32]) -> Vec<f32> {
@@ -264,6 +268,16 @@ impl<'a> EvalCtx<'a> {
         Some(out)
     }
 
+    fn align_q(cached_q: Option<&Vec<(Move, f32)>>, legal: &[Move]) -> Option<Vec<f32>> {
+        let cq = cached_q?;
+        let mut out = Vec::with_capacity(legal.len());
+        for m in legal {
+            let q = cq.iter().find(|(cm, _)| cm == m).map(|(_, q)| *q)?;
+            out.push(q);
+        }
+        Some(out)
+    }
+
     /// Evaluate boards (batched sequential forwards for cache misses only).
     pub fn eval_batch(&mut self, boards: &[Board], legals: &[Vec<Move>]) -> Vec<EvalOut> {
         assert_eq!(boards.len(), legals.len());
@@ -275,7 +289,8 @@ impl<'a> EvalCtx<'a> {
                     Some(logits) => {
                         self.cache_hits += 1;
                         let probs = softmax(&logits);
-                        out.push(Some(EvalOut { wp: c.wp, val_logit: c.val_logit, logits, probs }));
+                        let q_wps = Self::align_q(c.q_wps.as_ref(), legal);
+                        out.push(Some(EvalOut { wp: c.wp, val_logit: c.val_logit, err_hat: c.err_hat, logits, probs, q_wps }));
                     }
                     None => { out.push(None); miss_idx.push(i); }
                 },
@@ -290,11 +305,14 @@ impl<'a> EvalCtx<'a> {
                 let fwd = &fwds[k];
                 let logits = self.net.legal_logits(fwd, &boards[i], &legals[i]);
                 let probs = softmax(&logits);
+                let q_wps = self.net.legal_q_wps(fwd, &boards[i], &legals[i]);
+                let cached_q = q_wps.as_ref().map(|qs| legals[i].iter().cloned().zip(qs.iter().cloned()).collect());
                 self.cache.put(boards[i].hash(), CachedEval {
-                    val_logit: fwd.val_logit, wp: fwd.wp,
+                    val_logit: fwd.val_logit, wp: fwd.wp, err_hat: fwd.err_hat,
                     logits: legals[i].iter().cloned().zip(logits.iter().cloned()).collect(),
+                    q_wps: cached_q,
                 });
-                out[i] = Some(EvalOut { wp: fwd.wp, val_logit: fwd.val_logit, logits, probs });
+                out[i] = Some(EvalOut { wp: fwd.wp, val_logit: fwd.val_logit, err_hat: fwd.err_hat, logits, probs, q_wps });
             }
         }
         out.into_iter().map(Option::unwrap).collect()
@@ -1173,6 +1191,7 @@ impl SolverC {
 struct EdgeC {
     mv: Move,
     prior: f32,
+    q_init: Option<f32>, // Dueling Q(s, a) estimate in [0, 1] when v3 heads present
     visits: u32,
     w: f64, // summed backed-up values, parent-stm win prob
     child: Option<usize>,
@@ -1186,6 +1205,7 @@ struct NodeC {
     legal: Vec<Move>,
     expanded: bool,
     eval_wp: Option<f32>,
+    err_hat: f32,
     terminal_wp01: Option<f32>,
     mate1: bool,
     solver: SolverC,
@@ -1215,7 +1235,7 @@ impl NodeC {
             Some(_) => SolverC::Draw,
             None => SolverC::Unknown,
         };
-        Self { board, hash, legal, expanded: false, eval_wp: None, terminal_wp01,
+        Self { board, hash, legal, expanded: false, eval_wp: None, err_hat: 0.0, terminal_wp01,
                mate1: false, solver, visits: 0, value_sum: 0.0, edges: Vec::new() }
     }
     /// Current stm win-prob estimate: backed-up mean if visited, else the
@@ -1304,6 +1324,12 @@ pub struct SearchCOptions {
     /// the robust-Q gate and UCB. Q means are preserved (w and visits
     /// scale together). 1.0 = no decay, 0.5 = default halving.
     pub reuse_decay: f32,
+    /// Stage 1: pessimistic Dueling-Q FPU blunder brake (`min(fpu, Q_hat - offset)`).
+    pub use_q_fpu: bool,
+    pub q_fpu_offset: f32,
+    pub q_fpu_alpha: f32,
+    /// Stage 1: value-error head c_puct modulation (0.0 disables).
+    pub err_cpuct_scale: f32,
 }
 
 impl Default for SearchCOptions {
@@ -1311,7 +1337,8 @@ impl Default for SearchCOptions {
         Self { budget_nn: 200, c_puct: 1.5, fpu_reduction: 0.3,
                mate_node_cap: DEFAULT_MATE_NODE_CAP, rep_wp: WINNING_REP_WP,
                use_solver: true, use_mate1: true, use_reuse: true,
-               widen_base: 0, root_mode: 1, root_allow: None, reuse_decay: 0.5 }
+               widen_base: 0, root_mode: 1, root_allow: None, reuse_decay: 0.5,
+               use_q_fpu: true, q_fpu_offset: 0.05, q_fpu_alpha: 1.0, err_cpuct_scale: 0.5 }
     }
 }
 
@@ -1357,7 +1384,7 @@ fn expand_node_c(
     if tree.nodes[idx].legal.len() == 1 {
         let mv = tree.nodes[idx].legal[0];
         let ch = play(&tree.nodes[idx].board, mv).hash_without_ep();
-        tree.nodes[idx].edges = vec![EdgeC { mv, prior: 1.0, visits: 0, w: 0.0, child: None, rank: 0, child_hash: ch }];
+        tree.nodes[idx].edges = vec![EdgeC { mv, prior: 1.0, q_init: None, visits: 0, w: 0.0, child: None, rank: 0, child_hash: ch }];
         tree.nodes[idx].expanded = true;
         stats.expansions += 1;
         stats.forced_nodes += 1;
@@ -1368,6 +1395,7 @@ fn expand_node_c(
     let ev = ctx.eval_one(&board, &legal);
     let node = &mut tree.nodes[idx];
     node.eval_wp = Some(ev.wp);
+    node.err_hat = ev.err_hat;
     // Prior ranks (for widening) and child hashes (so selection never has
     // to play the move just to test path repetition).
     let mut order: Vec<usize> = (0..legal.len()).collect();
@@ -1378,7 +1406,9 @@ fn expand_node_c(
     }
     node.edges = legal.iter().zip(ev.probs.iter()).enumerate()
         .map(|(i, (&mv, &p))| EdgeC {
-            mv, prior: p, visits: 0, w: 0.0, child: None,
+            mv, prior: p,
+            q_init: ev.q_wps.as_ref().map(|qs| qs[i]),
+            visits: 0, w: 0.0, child: None,
             rank: ranks[i], child_hash: play(&board, mv).hash_without_ep(),
         })
         .collect();
@@ -1393,6 +1423,11 @@ fn select_edge_c(tree: &CTree, idx: usize, opts: &SearchCOptions) -> usize {
     let est = node.est_wp01();
     let visited_prior_sum: f32 = node.edges.iter().filter(|e| e.visits > 0).map(|e| e.prior).sum();
     let fpu = est - opts.fpu_reduction * visited_prior_sum.sqrt();
+    let c_puct = if opts.err_cpuct_scale > 0.0 && node.err_hat > 0.0 {
+        opts.c_puct * (1.0 + opts.err_cpuct_scale * (node.err_hat - 0.15)).clamp(0.75, 1.5)
+    } else {
+        opts.c_puct
+    };
     let sqrt_parent = ((node.visits as f32) + 1.0).sqrt();
     // Progressive widening gate (off when widen_base == 0): fresh edges
     // beyond the current width are not selectable yet.
@@ -1408,12 +1443,23 @@ fn select_edge_c(tree: &CTree, idx: usize, opts: &SearchCOptions) -> usize {
         if e.visits == 0 && e.child.is_none() && (e.rank as usize) >= widen_limit {
             continue;
         }
+        let edge_fpu = if opts.use_q_fpu {
+            if let Some(q_hat) = e.q_init {
+                let q_pess = (q_hat - opts.q_fpu_offset).clamp(0.0, 1.0);
+                let blended = (1.0 - opts.q_fpu_alpha) * fpu + opts.q_fpu_alpha * q_pess;
+                fpu.min(blended)
+            } else {
+                fpu
+            }
+        } else {
+            fpu
+        };
         let q = match e.child {
             Some(ci) if opts.use_solver => tree.nodes[ci].solver.wp01().map(|w| 1.0 - w)
-                .unwrap_or_else(|| edge_q_c(tree, e, fpu)),
-            _ => edge_q_c(tree, e, fpu),
+                .unwrap_or_else(|| edge_q_c(tree, e, edge_fpu)),
+            _ => edge_q_c(tree, e, edge_fpu),
         };
-        let u = opts.c_puct * e.prior * sqrt_parent / (1.0 + e.visits as f32);
+        let u = c_puct * e.prior * sqrt_parent / (1.0 + e.visits as f32);
         let score = q + u;
         if score > best_score + 1e-12 || ((score - best_score).abs() <= 1e-12 && e.prior > best_prior) {
             best = ei;
@@ -2585,5 +2631,29 @@ mod tests {
         let o = SearchCOptions { budget_nn: 400, ..Default::default() };
         let (m, _st) = search_c(&mut ctx, None, &b, &o);
         assert_eq!(m, Some(mv("d1e1")), "expected Rxe1 recapture, not the Nf6+ sac");
+    }
+
+    #[test]
+    fn pessimistic_q_fpu_penalizes_blunder_edges() {
+        let b: Board = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1".parse().unwrap();
+        let mut tree = CTree::new(b.clone());
+        let legal = legal_moves(&b);
+        let mut node = NodeC::new(b);
+        node.expanded = true;
+        node.eval_wp = Some(0.55);
+        node.visits = 10;
+        node.value_sum = 5.5;
+        node.edges = vec![
+            EdgeC { mv: legal[0], prior: 0.40, q_init: Some(0.55), visits: 9, w: 4.95, child: None, rank: 0, child_hash: 1 },
+            EdgeC { mv: legal[1], prior: 0.30, q_init: Some(0.05), visits: 0, w: 0.0, child: None, rank: 1, child_hash: 2 },
+            EdgeC { mv: legal[2], prior: 0.25, q_init: Some(0.54), visits: 0, w: 0.0, child: None, rank: 2, child_hash: 3 },
+        ];
+        tree.nodes[0] = node;
+        let opts_on = SearchCOptions { use_q_fpu: true, ..Default::default() };
+        // Edge 1 has higher prior (0.30 vs 0.25) but terrible q_init=0.05 -> pessimistic Q-FPU picks edge 2.
+        assert_eq!(select_edge_c(&tree, 0, &opts_on), 2);
+        // With use_q_fpu=false, uniform FPU picks higher-prior edge 1.
+        let opts_off = SearchCOptions { use_q_fpu: false, ..Default::default() };
+        assert_eq!(select_edge_c(&tree, 0, &opts_off), 1);
     }
 }

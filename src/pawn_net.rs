@@ -154,6 +154,27 @@ enum ValueHeadWeights {
     },
 }
 
+#[derive(Debug, Clone)]
+struct V3Heads {
+    pk_under_w: Option<Vec<f32>>, // [3 * policy_dim, dim]
+    pk_under_b: Option<Vec<f32>>, // [3 * policy_dim]
+    n_hl_bins: usize,
+    v_sf_bins_w: Vec<f32>,        // [n_hl_bins, 64]
+    v_sf_bins_b: Vec<f32>,        // [n_hl_bins]
+    v_wdl_w: Option<Vec<f32>>,    // [3, 64]
+    v_wdl_b: Option<Vec<f32>>,    // [3]
+    err_w: Option<Vec<f32>>,      // [64]
+    err_b: f32,
+    q_dim: usize,
+    aq_w: Vec<f32>,               // [q_dim, dim]
+    aq_b: Vec<f32>,               // [q_dim]
+    ak_w: Vec<f32>,               // [q_dim, dim]
+    ak_b: Vec<f32>,               // [q_dim]
+    promo_q: Vec<f32>,            // [4 * q_dim]
+}
+
+const EPS_ADV_V3: f32 = 0.05;
+
 /// Loaded Track B / Pawn transformer weights (aux heads stripped).
 #[derive(Debug, Clone)]
 pub struct PawnNet {
@@ -187,6 +208,7 @@ pub struct PawnNet {
     pk_w: Vec<f32>,
     pk_b: Vec<f32>,
     value_head: ValueHeadWeights,
+    v3: Option<V3Heads>,
     /// Whether block Linears may use the INT8 VNNI kernel (CPU + env gate;
     /// the per-call path additionally requires runtime VNNI detection).
     use_int8: bool,
@@ -195,11 +217,16 @@ pub struct PawnNet {
 /// Intermediate output of one forward pass (sufficient for legal move gathering + value).
 #[derive(Debug, Clone)]
 pub struct PawnForward {
-    pub pq: Vec<f32>,     // [64 * policy_dim]
-    pub pk: Vec<f32>,     // [64 * policy_dim]
-    pub val_logit: f32,   // raw win-probability logit
-    pub wp: f32,          // sigmoid(val_logit) in [0, 1]
-    pub flip: bool,       // true when Black is to move
+    pub pq: Vec<f32>,              // [64 * policy_dim]
+    pub pk: Vec<f32>,              // [64 * policy_dim]
+    pub pk_under: Option<Vec<f32>>, // [8 * 3 * policy_dim] for rank-8 targets 56..63
+    pub aq: Option<Vec<f32>>,      // [64 * q_dim]
+    pub ak: Option<Vec<f32>>,      // [64 * q_dim]
+    pub val_logit: f32,            // raw win-probability logit
+    pub wp: f32,                   // win probability in [0, 1]
+    pub v_anchor: f32,             // logit(clamp(wp_sf, 1e-4, 1-1e-4)) for Dueling Q
+    pub err_hat: f32,              // detached value-error estimate in [0, 1] (0.0 if absent)
+    pub flip: bool,                // true when Black is to move
 }
 
 fn take_tensor(map: &mut HashMap<String, Tensor>, k: &str) -> Result<Tensor, String> {
@@ -409,6 +436,39 @@ impl PawnNet {
                 expect_dims(&map, "v3.weight", &[1, 64])?;
                 expect_dims(&map, "v3.bias", &[1])?;
             }
+            if map.contains_key("pk_under.weight") {
+                let pku_out = 3usize.checked_mul(v_pd)
+                    .ok_or_else(|| "PAWN pk_under dims overflow".to_string())?;
+                expect_dims(&map, "pk_under.weight", &[pku_out, vdim])?;
+                expect_dims(&map, "pk_under.bias", &[pku_out])?;
+            }
+            if map.contains_key("aq.weight") || map.contains_key("v_sf_bins.weight") {
+                if v_think == 0 {
+                    return Err("PAWN v3 heads require n_think > 0".to_string());
+                }
+                let vsfd = dims_of(&map, "v_sf_bins.weight")?;
+                if vsfd.len() != 2 || vsfd[0] == 0 || vsfd[1] != 64 {
+                    return Err(format!("bad v_sf_bins.weight dims {vsfd:?}"));
+                }
+                expect_dims(&map, "v_sf_bins.bias", &[vsfd[0]])?;
+                if map.contains_key("v_wdl.weight") {
+                    expect_dims(&map, "v_wdl.weight", &[3, 64])?;
+                    expect_dims(&map, "v_wdl.bias", &[3])?;
+                }
+                if map.contains_key("err_head.weight") {
+                    expect_dims(&map, "err_head.weight", &[1, 64])?;
+                    expect_dims(&map, "err_head.bias", &[1])?;
+                }
+                let aqd = dims_of(&map, "aq.weight")?;
+                if aqd.len() != 2 || aqd[0] == 0 || aqd[1] != vdim {
+                    return Err(format!("bad aq.weight dims {aqd:?}"));
+                }
+                let v_qd = aqd[0];
+                expect_dims(&map, "aq.bias", &[v_qd])?;
+                expect_dims(&map, "ak.weight", &[v_qd, vdim])?;
+                expect_dims(&map, "ak.bias", &[v_qd])?;
+                expect_dims(&map, "promo_q", &[4, v_qd])?;
+            }
         }
 
         let piece = take_tensor(&mut map, "piece.weight")?;
@@ -530,6 +590,61 @@ impl PawnNet {
             }
         };
 
+        let v3 = if map.contains_key("aq.weight") || map.contains_key("v_sf_bins.weight") {
+            let (pk_under_w, pk_under_b) = if map.contains_key("pk_under.weight") {
+                (
+                    Some(take_tensor(&mut map, "pk_under.weight")?.data),
+                    Some(take_tensor(&mut map, "pk_under.bias")?.data),
+                )
+            } else {
+                (None, None)
+            };
+            let v_sf_t = take_tensor(&mut map, "v_sf_bins.weight")?;
+            let n_hl_bins = v_sf_t.dims[0];
+            let v_sf_bins_b = take_tensor(&mut map, "v_sf_bins.bias")?.data;
+            let (v_wdl_w, v_wdl_b) = if map.contains_key("v_wdl.weight") {
+                (
+                    Some(take_tensor(&mut map, "v_wdl.weight")?.data),
+                    Some(take_tensor(&mut map, "v_wdl.bias")?.data),
+                )
+            } else {
+                (None, None)
+            };
+            let (err_w, err_b) = if map.contains_key("err_head.weight") {
+                (
+                    Some(take_tensor(&mut map, "err_head.weight")?.data),
+                    take_tensor(&mut map, "err_head.bias")?.data[0],
+                )
+            } else {
+                (None, 0.0)
+            };
+            let aq_t = take_tensor(&mut map, "aq.weight")?;
+            let q_dim = aq_t.dims[0];
+            let aq_b = take_tensor(&mut map, "aq.bias")?.data;
+            let ak_w = take_tensor(&mut map, "ak.weight")?.data;
+            let ak_b = take_tensor(&mut map, "ak.bias")?.data;
+            let promo_q = take_tensor(&mut map, "promo_q")?.data;
+            Some(V3Heads {
+                pk_under_w,
+                pk_under_b,
+                n_hl_bins,
+                v_sf_bins_w: v_sf_t.data,
+                v_sf_bins_b,
+                v_wdl_w,
+                v_wdl_b,
+                err_w,
+                err_b,
+                q_dim,
+                aq_w: aq_t.data,
+                aq_b,
+                ak_w,
+                ak_b,
+                promo_q,
+            })
+        } else {
+            None
+        };
+
         let templates_t_stride = if templates_t.is_some() { SQ * SQ + 64 } else { 0 };
         let use_int8 = std::env::var_os("LINN_NO_INT8").is_none();
         Ok(Self {
@@ -537,7 +652,7 @@ impl PawnNet {
             gab_pool, gab_hidden, gab_templates,
             piece: piece.data, square, castle, ep, think,
             templates_w, templates_t, templates_b, templates_t_stride, blocks, norm_w,
-            pq_w: pq_w_t.data, pq_b, pk_w, pk_b, value_head,
+            pq_w: pq_w_t.data, pq_b, pk_w, pk_b, value_head, v3,
             use_int8,
         })
     }
@@ -856,6 +971,9 @@ impl PawnNet {
         matmul_nt_ex(sq_slice, &self.pq_w, Some(&self.pq_b), &mut pq, bs * SQ, pd, d, parallel);
         matmul_nt_ex(sq_slice, &self.pk_w, Some(&self.pk_b), &mut pk, bs * SQ, pd, d, parallel);
 
+        let mut v_anchors = vec![0.0f32; bs];
+        let mut wps_override: Option<Vec<f32>> = None;
+        let mut err_hats = vec![0.0f32; bs];
         let val_logits: Vec<f32> = match &self.value_head {
             ValueHeadWeights::Think { v1_w, v1_b, v2_w, v2_b } => {
                 let mut pooled = vec![0.0f32; bs * d];
@@ -874,9 +992,51 @@ impl PawnNet {
                 for v in &mut vh {
                     *v = gelu(*v);
                 }
-                (0..bs)
+                let mut v2_out: Vec<f32> = (0..bs)
                     .map(|bi| dot_f32(&vh[bi * 64..(bi + 1) * 64], v2_w) + v2_b[0])
-                    .collect()
+                    .collect();
+                if let Some(v3) = &self.v3 {
+                    let nb = v3.n_hl_bins;
+                    let mut sf_logits = vec![0.0f32; bs * nb];
+                    matmul_nt_ex(&vh, &v3.v_sf_bins_w, Some(&v3.v_sf_bins_b), &mut sf_logits, bs, nb, 64, parallel);
+                    for bi in 0..bs {
+                        let sl = &sf_logits[bi * nb..(bi + 1) * nb];
+                        let mx = sl.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let mut sum = 0.0f32;
+                        let mut wp_sf = 0.0f32;
+                        for (i, &l) in sl.iter().enumerate() {
+                            let e = (l - mx).exp();
+                            sum += e;
+                            wp_sf += e * ((i as f32 + 0.5) / nb as f32);
+                        }
+                        wp_sf = (wp_sf / sum.max(1e-12)).clamp(1e-4, 1.0 - 1e-4);
+                        v_anchors[bi] = (wp_sf / (1.0 - wp_sf)).ln();
+                    }
+                    if let (Some(wdl_w), Some(wdl_b)) = (&v3.v_wdl_w, &v3.v_wdl_b) {
+                        let mut wdl_logits = vec![0.0f32; bs * 3];
+                        matmul_nt_ex(&vh, wdl_w, Some(wdl_b), &mut wdl_logits, bs, 3, 64, parallel);
+                        let mut wp_vec = vec![0.0f32; bs];
+                        for bi in 0..bs {
+                            let wl = &wdl_logits[bi * 3..(bi + 1) * 3];
+                            let mx = wl.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                            let e0 = (wl[0] - mx).exp();
+                            let e1 = (wl[1] - mx).exp();
+                            let e2 = (wl[2] - mx).exp();
+                            let s = (e0 + e1 + e2).max(1e-12);
+                            let wp = ((e0 + 0.5 * e1) / s).clamp(1e-6, 1.0 - 1e-6);
+                            wp_vec[bi] = wp;
+                            v2_out[bi] = (wp / (1.0 - wp)).ln();
+                        }
+                        wps_override = Some(wp_vec);
+                    }
+                    if let Some(err_w) = &v3.err_w {
+                        for bi in 0..bs {
+                            let el = dot_f32(&vh[bi * 64..(bi + 1) * 64], err_w) + v3.err_b;
+                            err_hats[bi] = 1.0 / (1.0 + (-el).exp());
+                        }
+                    }
+                }
+                v2_out
             }
             ValueHeadWeights::Flatten { value_dim, v1_w, v1_b, v2_w, v2_b, v3_w, v3_b } => {
                 let mut v1_out = vec![0.0f32; bs * SQ * *value_dim];
@@ -895,24 +1055,56 @@ impl PawnNet {
             }
         };
 
+        let (pku_all, aq_all, ak_all, q_dim) = if let Some(v3) = &self.v3 {
+            let pku = if let (Some(pku_w), Some(pku_b)) = (&v3.pk_under_w, &v3.pk_under_b) {
+                let mut r8 = vec![0.0f32; bs * 8 * d];
+                for bi in 0..bs {
+                    r8[bi * 8 * d..(bi + 1) * 8 * d]
+                        .copy_from_slice(&sq_slice[bi * SQ * d + 56 * d..bi * SQ * d + 64 * d]);
+                }
+                let mut out = vec![0.0f32; bs * 8 * 3 * pd];
+                matmul_nt_ex(&r8, pku_w, Some(pku_b), &mut out, bs * 8, 3 * pd, d, parallel);
+                Some(out)
+            } else {
+                None
+            };
+            let qd = v3.q_dim;
+            let mut aq = vec![0.0f32; bs * SQ * qd];
+            let mut ak = vec![0.0f32; bs * SQ * qd];
+            matmul_nt_ex(sq_slice, &v3.aq_w, Some(&v3.aq_b), &mut aq, bs * SQ, qd, d, parallel);
+            matmul_nt_ex(sq_slice, &v3.ak_w, Some(&v3.ak_b), &mut ak, bs * SQ, qd, d, parallel);
+            (pku, Some(aq), Some(ak), qd)
+        } else {
+            (None, None, None, 0)
+        };
+
         let sq_pd = SQ * pd;
+        let sq_pku = 8 * 3 * pd;
+        let sq_qd = SQ * q_dim;
         (0..bs)
             .map(|bi| {
                 let val_logit = val_logits[bi];
-                let wp = 1.0 / (1.0 + (-val_logit).exp());
+                let wp = wps_override
+                    .as_ref()
+                    .map_or_else(|| 1.0 / (1.0 + (-val_logit).exp()), |v| v[bi]);
                 PawnForward {
                     pq: pq[bi * sq_pd..(bi + 1) * sq_pd].to_vec(),
                     pk: pk[bi * sq_pd..(bi + 1) * sq_pd].to_vec(),
+                    pk_under: pku_all.as_ref().map(|v| v[bi * sq_pku..(bi + 1) * sq_pku].to_vec()),
+                    aq: aq_all.as_ref().map(|v| v[bi * sq_qd..(bi + 1) * sq_qd].to_vec()),
+                    ak: ak_all.as_ref().map(|v| v[bi * sq_qd..(bi + 1) * sq_qd].to_vec()),
                     val_logit,
                     wp,
+                    v_anchor: v_anchors[bi],
+                    err_hat: err_hats[bi],
                     flip: flips[bi],
                 }
             })
             .collect()
     }
 
-    /// Gather bilinear move logits for `legal` (under-promotions suppressed to -1e9
-    /// so they share the queen-promotion slot just like Python `eval_pawn.py`).
+    /// Gather bilinear move logits for `legal` (under-promotions use `pk_under`
+    /// when loaded, or fall back to -1e9 on legacy PAWN nets).
     pub fn legal_logits(&self, fwd: &PawnForward, board: &Board, legal: &[Move]) -> Vec<f32> {
         let pd = self.policy_dim;
         let scale = (pd as f32).powf(-0.5);
@@ -921,12 +1113,49 @@ impl PawnNet {
             .map(|m| {
                 let (f, t, pr) = net::move_slots(fwd.flip, board, m);
                 if pr == 1 || pr == 2 || pr == 3 {
+                    if let Some(pku) = &fwd.pk_under {
+                        if (48..56).contains(&f) && (56..64).contains(&t) {
+                            let row = (t - 56) * (3 * pd) + (pr - 1) * pd;
+                            return dot_f32(&fwd.pq[f * pd..(f + 1) * pd], &pku[row..row + pd]) * scale;
+                        }
+                    }
                     -1e9
                 } else {
                     dot_f32(&fwd.pq[f * pd..(f + 1) * pd], &fwd.pk[t * pd..(t + 1) * pd]) * scale
                 }
             })
             .collect()
+    }
+
+    /// Gather Dueling non-positive Q(s, a) win probabilities for `legal`
+    /// (`None` on legacy nets without v3 heads).
+    pub fn legal_q_wps(&self, fwd: &PawnForward, board: &Board, legal: &[Move]) -> Option<Vec<f32>> {
+        let v3 = self.v3.as_ref()?;
+        let aq = fwd.aq.as_ref()?;
+        let ak = fwd.ak.as_ref()?;
+        let qd = v3.q_dim;
+        let scale = (qd as f32).powf(-0.5);
+        Some(
+            legal
+                .iter()
+                .map(|m| {
+                    let (f, t, pr_raw) = net::move_slots(fwd.flip, board, m);
+                    let pr = if pr_raw == 4 { 0 } else { pr_raw.min(3) };
+                    let aq_f = &aq[f * qd..(f + 1) * qd];
+                    let ak_t = &ak[t * qd..(t + 1) * qd];
+                    let pq_pr = &v3.promo_q[pr * qd..(pr + 1) * qd];
+                    let mut r = 0.0f32;
+                    for c in 0..qd {
+                        r += aq_f[c] * (ak_t[c] + pq_pr[c]);
+                    }
+                    r *= scale;
+                    let neg_r = -r;
+                    let softplus = if neg_r > 20.0 { neg_r } else { neg_r.exp().ln_1p() };
+                    let adv = EPS_ADV_V3 - softplus;
+                    1.0 / (1.0 + (-(fwd.v_anchor + adv)).exp())
+                })
+                .collect(),
+        )
     }
 
     /// Convenience: run forward and return `(legal_logits, stm_value_in_m1_p1)`.

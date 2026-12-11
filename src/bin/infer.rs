@@ -112,14 +112,16 @@ fn main() {
             let fwd = pn.forward_raw(&board);
             let dt = t0.elapsed();
             let logits = pn.legal_logits(&fwd, &board, &legal);
+            let q_wps = pn.legal_q_wps(&fwd, &board, &legal);
             let probs = policy::softmax_over_legal(&logits);
             let mut order: Vec<usize> = (0..legal.len()).collect();
             order.sort_by(|&a, &b| policy::cmp_f32(probs[b], probs[a]));
             println!("infer: {} legal, forward={dt:?}", legal.len());
             for &i in order.iter().take(5) {
-                println!("  {} p={:.3}", cozy_chess::util::display_uci_move(&board, legal[i]), probs[i]);
+                let q_str = q_wps.as_ref().map_or(String::new(), |qs| format!(" q={:.4}", qs[i]));
+                println!("  {} p={:.4} logit={:.4}{q_str}", cozy_chess::util::display_uci_move(&board, legal[i]), probs[i], logits[i]);
             }
-            println!("value: wp={:.3} logit={:.3}", fwd.wp, fwd.val_logit);
+            println!("value: wp={:.4} logit={:.4} err_hat={:.4}", fwd.wp, fwd.val_logit, fwd.err_hat);
             println!("best: {}", cozy_chess::util::display_uci_move(&board, legal[order[0]]));
         }
     }

@@ -180,6 +180,10 @@ fn play_game(
     opts_c.use_reuse = env_on("LINN_C_REUSE");
     opts_c.widen_base = std::env::var("LINN_C_WIDEN").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     opts_c.root_mode = std::env::var("LINN_C_ROOTQ").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.root_mode);
+    opts_c.use_q_fpu = env_on("LINN_C_Q_FPU");
+    opts_c.q_fpu_offset = std::env::var("LINN_C_Q_OFFSET").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.q_fpu_offset);
+    opts_c.q_fpu_alpha = std::env::var("LINN_C_Q_ALPHA").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.q_fpu_alpha);
+    opts_c.err_cpuct_scale = std::env::var("LINN_C_ERR_CPUCT").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.err_cpuct_scale);
 
     while hist.plies() < 400 {
         use linn::board::GameOutcome;

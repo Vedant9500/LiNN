@@ -198,8 +198,8 @@ fn play_game(
     opts_c.root_floor_div = std::env::var("LINN_C_ROOT_FLOOR_DIV").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.root_floor_div);
     opts_c.lcb_z = std::env::var("LINN_C_LCB_Z").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.lcb_z);
     opts_c.lcb_sigma0 = std::env::var("LINN_C_LCB_SIGMA0").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.lcb_sigma0);
-    opts_c.recursive_backup = std::env::var("LINN_C_RECURSIVE_BACKUP").map_or(false, |v| v != "0")
-        || std::env::var_os("LINN_C_BACKUP_BETA").is_some();
+    if let Ok(v) = std::env::var("LINN_C_RECURSIVE_BACKUP") { opts_c.recursive_backup = v != "0"; }
+    if std::env::var_os("LINN_C_BACKUP_BETA").is_some() { opts_c.recursive_backup = true; }
     opts_c.backup_beta = std::env::var("LINN_C_BACKUP_BETA").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.backup_beta);
     opts_c.pv_inject = std::env::var("LINN_C_PV_INJECT").map_or(false, |v| v != "0");
     opts_c.pv_inject_cp = std::env::var("LINN_C_PV_INJECT_CP").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.pv_inject_cp);

@@ -1515,10 +1515,14 @@ pub struct SearchCOptions {
     /// fresh-visit Welford variance collapses at small N, so the pooled
     /// variance is (SSD + 16·σ0²)/(N+16). 0 disables (pure empirical).
     pub lcb_sigma0: f32,
-    /// Recursive (KataGo-style) backup experiment: recompute each path
-    /// node's `q_backed` bottom-up from children's current backed values
+    /// Recursive (KataGo-style) backup: recompute each path node's
+    /// `q_backed` bottom-up from children's current backed values
     /// (fixes stale transposition edge Qs) and read edge Q from the child
-    /// instead of the frozen visit-mean. Off by default.
+    /// instead of the frozen visit-mean. **Default on at β=0** (pure
+    /// recursive mean; adopted 2026-12-11 after blindspots 22/35 clean,
+    /// full-1000 puzzles 977, hard-set 22/263 default-misses solved, and
+    /// calibrated fixed-node matches +5.0/+3.5 pts per 60 — §15). β>0
+    /// softmax stays env-experimental (`LINN_C_BACKUP_BETA`).
     pub recursive_backup: bool,
     /// Softmax temperature for the recursive backup: child values are
     /// visit-weighted with weights `N_e·exp(β·(v−v_max))`. β=0 is the
@@ -1548,7 +1552,7 @@ impl Default for SearchCOptions {
                use_q_fpu: true, q_fpu_offset: 0.05, q_fpu_alpha: 1.0, err_cpuct_scale: 0.5,
                root_floor_topk: 0, root_floor_div: 20, cheap_veto: false, cheap_veto_cp: 100, cheap_ab_nodes: 200_000,
                lcb_z: 1.0, lcb_sigma0: 0.20,
-               recursive_backup: false, backup_beta: 0.0,
+               recursive_backup: true, backup_beta: 0.0,
                pv_inject: false, pv_inject_cp: 100, pv_inject_ab_nodes: 200_000, pv_inject_pst_pct: 25 }
     }
 }
@@ -4272,8 +4276,9 @@ mod tests {
         let q6 = tree.nodes[0].q_backed;
         assert!(q6 > q0 + 0.1, "beta6 q={q6} should exceed beta0 {q0}");
         assert!(q6 < 0.6, "beta6 q={q6} still blended with raw 0.5");
-        // With recursive off, edge_q falls back to the frozen mean.
-        let off = SearchCOptions::default();
+        // With recursive off (explicit; the shipped default is now on),
+        // edge_q falls back to the frozen mean.
+        let off = SearchCOptions { recursive_backup: false, ..Default::default() };
         let e0 = &tree.nodes[0].edges[0];
         assert!((edge_q_c(&tree, e0, 0.0, &off) - 0.9).abs() < 1e-6);
     }

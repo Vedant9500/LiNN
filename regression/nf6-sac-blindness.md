@@ -68,10 +68,15 @@ to check status; un-ignore it when a future net/search passes.
 
 ## Status update (2026-12-11, root-choice investigation)
 
-- Default search (robust-Q mode 1, 4000 nodes, v2 net) **still picks the
-  sac** — verified on the rebuilt release binary. The ignored test above
+- **Update later same day: recursive-mean backup (β=0) became the default**
+  after the §15 gates (blindspots 22/35 clean, full-1000 977, hard-set
+  22/263 solves, calibrated matches +8.5pts/120g pooled). Default search
+  (robust-Q mode 1 + recursive backup, 4000 nodes, v2 net) now **picks
+  `d1e1`** — verified on the rebuilt release binary; opt-out
+  `LINN_C_RECURSIVE_BACKUP=0` restores the sac. The ignored test above
   (budget 400) also still fails by design: at 400 nodes the sac's Q is
   genuinely higher (0.579 vs 0.540), so no pool rule can flip it there.
+  (Earlier same-day state, for the record: default picked the sac.)
 - At 4000 nodes the correct move's Q *is* higher (0.528 vs 0.513) and is
   excluded only by the half-max pool gate (1287 < 1334 visits). Root
   modes 2 (absolute visit floor), 3 (top-3 pool), 4 (minimax re-scoring)
@@ -80,11 +85,12 @@ to check status; un-ignore it when a future net/search passes.
 - The cheap material-AB veto (`LINN_CHEAP_VETO=1`, threshold 100cp) also
   flips it at default mode 1: cheap scores Rxe1 −55cp vs sac −260cp at
   depth 5 (margin 205cp).
-- Neither is default: full-1000 puzzle gate + paired matches showed no
-  aggregate gain for modes 2/5 or the floor (see
-  `docs/root-choice-blindness-investigation.md` §14). The test stays
-  ignored until a default config passes it at its stated budget *and*
-  clears the puzzle/match gates.
+- Modes 2/5, the floor, and the veto remain non-default experiments:
+  full-1000 puzzle gate + paired matches showed no aggregate gain for
+  them (see `docs/root-choice-blindness-investigation.md` §14–15). The
+  test stays ignored until a default config passes it at its stated
+  budget *and* clears the puzzle/match gates (the 400-node budget is
+  the blocker, not the 4000-node behaviour, which now passes).
 - Related: on the predecessor engine's `blindspots.epd` avoid-move set
   (35 positions), default LiNN v3 @4000 nodes avoids the annotated bad
   move in only 21/35 — blindspot behaviour is broader than this one

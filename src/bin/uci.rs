@@ -382,7 +382,7 @@ fn main() {
                                 root_mode: std::env::var("LINN_C_ROOTQ").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
                                 lcb_z: std::env::var("LINN_C_LCB_Z").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
                                 lcb_sigma0: std::env::var("LINN_C_LCB_SIGMA0").ok().and_then(|v| v.parse().ok()).unwrap_or(0.20),
-                                recursive_backup: std::env::var("LINN_C_RECURSIVE_BACKUP").map_or(false, |v| v != "0")
+                                recursive_backup: std::env::var("LINN_C_RECURSIVE_BACKUP").map_or(true, |v| v != "0")
                                     || std::env::var_os("LINN_C_BACKUP_BETA").is_some(),
                                 backup_beta: std::env::var("LINN_C_BACKUP_BETA").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
                                 pv_inject: std::env::var("LINN_C_PV_INJECT").map_or(false, |v| v != "0"),

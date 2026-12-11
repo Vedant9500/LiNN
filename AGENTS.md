@@ -34,6 +34,12 @@
   `400*logit(Q)` of the root edge, `nodes` = NN evals this move,
   `depth` = PV depth). `LINN_C_DEBUG_ROOT=1` dumps per-root-move
   visits/Q/prior to stderr; `LINN_UCI_STATS=1` adds a per-move stats line.
+- Mode C default includes **recursive-mean backup (β=0)**
+  (`SearchCOptions.recursive_backup=true`): edge/root Q read children's
+  backed values, not frozen visit-means. Opt out
+  `LINN_C_RECURSIVE_BACKUP=0`; β>0 softmax via `LINN_C_BACKUP_BETA`
+  (experimental, blindspot regressions). Hard gate asset:
+  `regression/hard-misses263.csv` (263 puzzles default misses @400).
 - **Mode D** (`Search=d` UCI option / `LINN_SEARCH=d`, `--mode=d` in
   puzzles_fast/match_fast): iterative-deepening PVS student AB
   (`search_d` in `src/fast_search.rs`), 1 PAWN eval at root for ordering.

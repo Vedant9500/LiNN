@@ -1,6 +1,6 @@
 # Root-choice blindness in LiNN Mode C — investigation handoff
 
-**Date:** 2026-12-11 · **Status:** diagnosis largely complete, fixes prototyped but not yet gated/defaulted
+**Date:** 2026-12-11 · **Status:** superseded in part by §§18–19 (2026-12-12): solver-picker bug found by external replay and **fixed + committed** (`5a4baee`); opponent-exploration sweep completed, **nothing defaulted** (`46b4d51`, env-gated experiments only). Original status at writing: diagnosis largely complete, fixes prototyped but not yet gated/defaulted.
 **Audience:** a strong chess-engineering model *without* access to this codebase. Everything needed to reason about the problem is included below: architecture, the relevant code logic (paraphrased/excerpted), exact positions, telemetry numbers, every hypothesis already tested and its verdict, and open questions where we want fresh ideas.
 
 ---
@@ -11,6 +11,8 @@ LiNN's default search (Mode C, a persistent B=1 PUCT over a neural net) plays we
 
 1. **Gate-exclusion class (nf6 exhibit):** the correct move is #2 by visits with a *higher* Q than the chosen blunder, but the root-choice pool rule (≥½ max visits) excludes it. **Fixable at the root-choice layer** — two alternative pool rules and a minimax re-scoring all flip this case. Verified.
 2. **Eval/depth-blindness class (b4 and Re6 exhibits):** *every* signal the engine has (visit-weighted Q, win-prob head, SF-score head, Dueling-Q head, legacy alpha-beta search, a cheap material alpha-beta) ranks the blunder first; Stockfish's refutation (a king march / interposition) only becomes visible at depth ~19–22, which Lily cannot reach at equal time because each NN eval costs ~2ms vs Stockfish's ~1µs NNUE node. **No root-choice rule fixes this class** — tested extensively (below). The principled fix is a distilled µs-cost student eval + SF-style search (already designed in `docs/search-depth-brainstorm.md`, §3 "Mode D"), not yet built.
+
+**Postscript (§§18–19, 2026-12-12):** Exhibit B's deeper cause was found by external replay — at ply 8 the winning reply `34…Qh1` gets 0 visits (prior 0.0018 + Dueling-Q FPU clamped to 0; a *queen-adjacent-to-king* move, not a check), so class 2 for Re6 is partly opponent-node allocation, not pure leaf blindness; b4 remains pure eval blindness. A third, separate bug class was also found: the solver picker played **zero-visit moves into mate-in-1** after burning the hard sim cap on proven losses — fixed and committed (`5a4baee`: proven-loss selection skip + `SolverC` mate distances + zero-visit mate audit). The opponent-exploration sweep that followed (§19) flips move 32 organically only via floor+β4, which is match-negative — nothing from it was defaulted.
 
 Two genuine bugs were also found and fixed along the way (PV traversal looping on DAG cycles; in-search repetition cycles valued as flat draws — the second is patched but not yet match-validated).
 

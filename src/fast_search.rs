@@ -1184,18 +1184,35 @@ pub fn search_ab(
 pub enum SolverC {
     #[default]
     Unknown,
-    Win,  // stm at this node forces a win
-    Loss, // stm at this node is lost under best play
+    // stm at this node forces a win; payload = plies until mate under best
+    // play (winner minimises): Win(1) = mate in 1 ply from this node.
+    Win(u8),
+    // stm at this node is lost under best play; payload = plies until mate
+    // (loser maximises): Loss(0) = this node is checkmate.
+    Loss(u8),
     Draw, // stm can force at least a draw, opponent can force at least a draw
 }
 
 impl SolverC {
     fn wp01(self) -> Option<f32> {
         match self {
-            SolverC::Win => Some(1.0),
-            SolverC::Loss => Some(0.0),
+            SolverC::Win(_) => Some(1.0),
+            SolverC::Loss(_) => Some(0.0),
             SolverC::Draw => Some(0.5),
             SolverC::Unknown => None,
+        }
+    }
+    fn is_win(self) -> bool {
+        matches!(self, SolverC::Win(_))
+    }
+    fn is_loss(self) -> bool {
+        matches!(self, SolverC::Loss(_))
+    }
+    /// Plies to mate for Win/Loss payloads, None otherwise.
+    fn mate_dist(self) -> Option<u8> {
+        match self {
+            SolverC::Win(d) | SolverC::Loss(d) => Some(d),
+            _ => None,
         }
     }
 }
@@ -1252,7 +1269,7 @@ impl NodeC {
             terminal_wp01 = None;
         }
         let solver = match terminal_wp01 {
-            Some(w) if w == 0.0 && legal.is_empty() && in_check(&board) => SolverC::Loss,
+            Some(w) if w == 0.0 && legal.is_empty() && in_check(&board) => SolverC::Loss(0),
             Some(_) => SolverC::Draw,
             None => SolverC::Unknown,
         };
@@ -1595,7 +1612,8 @@ fn expand_node_c(
         if mate_mv.is_some() {
             tree.nodes[idx].mate1 = true;
             if opts.use_solver {
-                tree.nodes[idx].solver = SolverC::Win;
+                // Mate in 1 ply from this node (child is mated next ply).
+                tree.nodes[idx].solver = SolverC::Win(1);
             }
             stats.expansions += 1;
             tree.nodes[idx].q_backed = 1.0;
@@ -1660,6 +1678,26 @@ fn select_edge_c(tree: &CTree, idx: usize, opts: &SearchCOptions, tabu: &[usize]
     } else {
         opts.widen_base.max(sqrt_parent as usize)
     };
+    // Solver-picker fix (2026-12-12): never spend sims on a child proven
+    // Win for the opponent (a proven loss for the mover) while a selectable
+    // unproven sibling exists. Previously such edges kept winning selection
+    // (their U bonus beat the negative FPU of untouched siblings), burning
+    // 100k+ zero-eval sims into an already-refuted subtree while unknown
+    // moves sat at 0 visits — and a zero-visit move was then played.
+    // "Selectable" respects the same tabu/widening gates as the loop below,
+    // so the loop always retains at least one candidate. Backup safety
+    // (Winands' caveat): `recompute_q_backed_c` weights only visited edges
+    // and solver propagation still scans every edge, so freezing a proven
+    // edge's visits cannot inflate the parent's proof or its backed value
+    // once siblings accumulate visits.
+    let proven_loss = |e: &EdgeC| -> bool {
+        opts.use_solver && e.child.is_some_and(|ci| tree.nodes[ci].solver.is_win())
+    };
+    let has_unproven_sibling = node.edges.iter().enumerate().any(|(ei, e)| {
+        !tabu.contains(&ei)
+            && !(e.visits == 0 && e.child.is_none() && (e.rank as usize) >= widen_limit)
+            && !proven_loss(e)
+    });
     let mut best = 0usize;
     let mut best_score = f32::NEG_INFINITY;
     let mut best_prior = f32::NEG_INFINITY;
@@ -1668,6 +1706,9 @@ fn select_edge_c(tree: &CTree, idx: usize, opts: &SearchCOptions, tabu: &[usize]
             continue;
         }
         if e.visits == 0 && e.child.is_none() && (e.rank as usize) >= widen_limit {
+            continue;
+        }
+        if has_unproven_sibling && proven_loss(e) {
             continue;
         }
         let edge_fpu = if opts.use_q_fpu {
@@ -1855,23 +1896,29 @@ fn recompute_solver_c(tree: &mut CTree, idx: usize, opts: &SearchCOptions) {
         return;
     }
     let mut all_known = true;
-    let mut any_child_loss = false;
+    let mut min_child_loss: Option<u8> = None;
+    let mut max_child_win: u8 = 0;
     let mut all_child_win = true;
     for e in &node.edges {
         match e.child {
             None => { all_known = false; all_child_win = false; }
             Some(ci) => match tree.nodes[ci].solver {
-                SolverC::Loss => { any_child_loss = true; all_child_win = false; }
-                SolverC::Win => {}
+                // Winner minimises mate distance: fastest forced mate.
+                SolverC::Loss(d) => {
+                    min_child_loss = Some(min_child_loss.map_or(d, |m: u8| m.min(d)));
+                    all_child_win = false;
+                }
+                // Loser maximises mate distance (only used if all children win).
+                SolverC::Win(d) => { max_child_win = max_child_win.max(d); }
                 SolverC::Draw => { all_child_win = false; }
                 SolverC::Unknown => { all_known = false; all_child_win = false; }
             },
         }
     }
-    let s = if any_child_loss {
-        SolverC::Win
+    let s = if let Some(d) = min_child_loss {
+        SolverC::Win(d.saturating_add(1))
     } else if all_known {
-        if all_child_win { SolverC::Loss } else { SolverC::Draw }
+        if all_child_win { SolverC::Loss(max_child_win.saturating_add(1)) } else { SolverC::Draw }
     } else {
         SolverC::Unknown
     };
@@ -1920,10 +1967,10 @@ fn history_is_append_only(
 fn invalidate_history_proofs(tree: &mut CTree) {
     for node in &mut tree.nodes {
         node.solver = if node.mate1 {
-            SolverC::Win
+            SolverC::Win(1)
         } else if let Some(w) = node.terminal_wp01 {
             if w == 0.0 && node.legal.is_empty() && in_check(&node.board) {
-                SolverC::Loss
+                SolverC::Loss(0)
             } else {
                 SolverC::Draw
             }
@@ -1936,9 +1983,9 @@ fn invalidate_history_proofs(tree: &mut CTree) {
 /// Solver-state rank for root tie-breaking (higher is better at equal Q).
 fn solver_rank_c(s: Option<SolverC>) -> u8 {
     match s {
-        Some(SolverC::Loss) => 3, // child is lost: winning for us
+        Some(SolverC::Loss(_)) => 3, // child is lost: winning for us
         Some(SolverC::Draw) => 2, // proved at least a draw for us
-        Some(SolverC::Win) => 0,  // child is won: losing for us
+        Some(SolverC::Win(_)) => 0,  // child is won: losing for us
         _ => 1,                   // Unknown or uncreated child
     }
 }
@@ -1952,24 +1999,43 @@ fn solver_rank_c(s: Option<SolverC>) -> u8 {
 /// (visits, Q, solver rank, prior) — rank is a tie-break only, never ahead
 /// of the primary evidence (a proved-draw quiet move at Q=0.5 must not
 /// outrank a Q=0.67 capture merely for being proved).
+/// Mate-distance rules (2026-12-12, solver-picker fix): among proved-Loss
+/// (winning) children take the *fastest* mate (min child Loss distance);
+/// if *every* candidate is a proved loss (child Win), take the *longest*
+/// mate (max child Win distance) so Lily delays mate instead of walking
+/// into mate-in-1 — previously all such moves tied at Q=0 and the picker
+/// fell through to visits/prior, including zero-visit moves.
 fn pick_best_c(
     cands: &[(Move, u32, f32, f32, Option<SolverC>)], use_solver: bool, root_mode: u32,
 ) -> Option<usize> {
     if cands.is_empty() {
         return None;
     }
+    let dist_of = |i: usize| cands[i].4.and_then(|s| s.mate_dist()).unwrap_or(u8::MAX);
     if use_solver {
-        // A move to a proved-loss child wins on the spot.
+        // A move to a proved-loss child wins on the spot: fastest mate first.
         let win: Vec<usize> = cands.iter().enumerate()
-            .filter(|(_, c)| c.4 == Some(SolverC::Loss)).map(|(i, _)| i).collect();
+            .filter(|(_, c)| c.4.is_some_and(|s| s.is_loss())).map(|(i, _)| i).collect();
         if !win.is_empty() {
-            return Some(*win.iter().max_by_key(|&&i| cands[i].1).unwrap());
+            return Some(*win.iter().max_by(|&&a, &&b| {
+                dist_of(b).cmp(&dist_of(a))
+                    .then_with(|| cands[a].1.cmp(&cands[b].1))
+                    .then_with(|| cmp_f32(cands[a].3, cands[b].3))
+            }).unwrap());
+        }
+        // Every move is proven lost: delay mate as long as possible.
+        if cands.iter().all(|c| matches!(c.4, Some(SolverC::Win(_)))) {
+            return Some(cands.iter().enumerate().max_by(|&(a, _), &(b, _)| {
+                dist_of(a).cmp(&dist_of(b))
+                    .then_with(|| cands[a].1.cmp(&cands[b].1))
+                    .then_with(|| cmp_f32(cands[a].3, cands[b].3))
+            }).map(|(i, _)| i).unwrap());
         }
     }
     // Pool: exclude proved-Win-for-opponent children when alternatives exist.
     let pool: Vec<usize> = if use_solver {
         let f: Vec<usize> = cands.iter().enumerate()
-            .filter(|(_, c)| c.4 != Some(SolverC::Win)).map(|(i, _)| i).collect();
+            .filter(|(_, c)| !matches!(c.4, Some(SolverC::Win(_)))).map(|(i, _)| i).collect();
         if f.is_empty() { (0..cands.len()).collect() } else { f }
     } else {
         (0..cands.len()).collect()
@@ -2023,6 +2089,16 @@ fn pick_best_c(
     }
     Some(pool.iter().copied()
         .max_by(|&a, &b| cmp_f32(cands[a].3, cands[b].3)).unwrap())
+}
+
+/// True when playing `mv` on `board` leaves the side to move at the child
+/// a mate in 1 (checks/evasions only, node-capped — the same oracle
+/// `expand_node_c` uses). Used by the zero-visit finalist audit in
+/// `search_c`: an unexamined move must never be played blind into mate
+/// when an examined alternative exists (2026-12-12 solver-picker fix).
+fn move_allows_mate1(board: &Board, mv: Move, mate_node_cap: u64) -> bool {
+    let child = play(board, mv);
+    find_forced_mate_nodes(&child, 1, mate_node_cap).0.is_some()
 }
 
 /// Scale one (count, summed-value) pair by `decay`, preserving the mean
@@ -3285,13 +3361,23 @@ pub fn search_c(
         // Pool = mode-2 absolute visit floor; solver rules mirror
         // pick_best_c (proved-Loss on the spot, proved-Win excluded).
         if opts.use_solver {
+            // Fastest forced mate, mirroring pick_best_c.
             let win: Vec<usize> = root_moves.iter().enumerate()
-                .filter(|(_, c)| c.4 == Some(SolverC::Loss)).map(|(i, _)| i).collect();
+                .filter(|(_, c)| c.4.is_some_and(|s| s.is_loss())).map(|(i, _)| i).collect();
             if !win.is_empty() {
-                chosen = Some(root_moves[*win.iter().max_by_key(|&&i| root_moves[i].1).unwrap()].0);
+                let dist_of = |i: usize| root_moves[i].4.and_then(|s| s.mate_dist()).unwrap_or(u8::MAX);
+                chosen = Some(root_moves[*win.iter().max_by(|&&a, &&b| {
+                    dist_of(b).cmp(&dist_of(a)).then_with(|| root_moves[a].1.cmp(&root_moves[b].1))
+                }).unwrap()].0);
             }
         }
-        if chosen.is_none() || !(opts.use_solver && root_moves.iter().any(|c| c.4 == Some(SolverC::Loss))) {
+        let any_win = opts.use_solver
+            && root_moves.iter().any(|c| matches!(c.4, Some(SolverC::Loss(_))));
+        // All proven lost: keep pick_best_c's longest-mate choice; minimax
+        // values tie at 0 here and would reintroduce the blind pick.
+        let all_lost = opts.use_solver
+            && root_moves.iter().all(|c| matches!(c.4, Some(SolverC::Win(_))));
+        if chosen.is_none() || (!any_win && !all_lost) {
             let mm_vals = tree.minimax_root_values(16);
             let mm_of: std::collections::HashMap<Move, f32> = tree.nodes[root].edges.iter()
                 .zip(mm_vals.iter())
@@ -3300,11 +3386,11 @@ pub fn search_c(
             let total: u32 = root_moves.iter().map(|c| c.1).sum();
             let thresh = (total / 50).max(32);
             let mut pool: Vec<usize> = root_moves.iter().enumerate()
-                .filter(|(_, c)| !(opts.use_solver && c.4 == Some(SolverC::Win)) && c.1 >= thresh)
+                .filter(|(_, c)| !(opts.use_solver && matches!(c.4, Some(SolverC::Win(_)))) && c.1 >= thresh)
                 .map(|(i, _)| i).collect();
             if pool.is_empty() {
                 pool = root_moves.iter().enumerate()
-                    .filter(|(_, c)| !(opts.use_solver && c.4 == Some(SolverC::Win)))
+                    .filter(|(_, c)| !(opts.use_solver && matches!(c.4, Some(SolverC::Win(_)))))
                     .map(|(i, _)| i).collect();
             }
             if pool.is_empty() {
@@ -3328,7 +3414,7 @@ pub fn search_c(
         // start (snapshot in the sim loop), Welford variance from edge w2.
         // Pool: fresh visits >= 16, proven-Win children excluded; solver
         // proved-Loss still wins on the spot (pick_best_c already chose it).
-        let has_win = opts.use_solver && root_moves.iter().any(|c| c.4 == Some(SolverC::Loss));
+        let has_win = opts.use_solver && root_moves.iter().any(|c| matches!(c.4, Some(SolverC::Loss(_))));
         if !has_win {
             let snap_of = |mv: Move| -> (u32, f64, f64) {
                 root_snap.as_ref()
@@ -3338,7 +3424,7 @@ pub fn search_c(
             let mut best_i: Option<usize> = None;
             let mut best_key = (f32::NEG_INFINITY, f32::NEG_INFINITY, 0u32);
             for (i, c) in root_moves.iter().enumerate() {
-                if opts.use_solver && c.4 == Some(SolverC::Win) {
+                if opts.use_solver && matches!(c.4, Some(SolverC::Win(_))) {
                     continue;
                 }
                 let (sv, sw, sw2) = snap_of(c.0);
@@ -3457,11 +3543,37 @@ pub fn search_c(
         if wp_root > opts.rep_wp && h.repetition_count(&play(board, mv)) >= 1 {
             let nonrep: Vec<(Move, u32, f32, f32, Option<SolverC>)> = root_moves.iter()
                 .filter(|c| h.repetition_count(&play(board, c.0)) == 0 && c.2 > 0.0)
-                .filter(|c| !(opts.use_solver && c.4 == Some(SolverC::Win)))
+                .filter(|c| !(opts.use_solver && matches!(c.4, Some(SolverC::Win(_)))))
                 .copied().collect();
             if let Some(i) = pick_best_c(&nonrep, opts.use_solver, opts.root_mode) {
                 final_mv = Some(nonrep[i].0);
                 stats.repetition_guard = true;
+            }
+        }
+    }
+
+    // Zero-visit finalist audit (2026-12-12 solver-picker fix): selection
+    // now skips proven-loss edges while unproven siblings exist, so an
+    // unexamined finalist should be rare (budget/deadline cut-off). If the
+    // game still ends on a 0-visit move, never play it blind into mate in
+    // 1: run the mate oracle on the child and fall back to pick_best_c
+    // over the moves that don't allow immediate mate (visited moves and
+    // longer delays survive this filter; pick_best_c's all-lost rule then
+    // keeps the longest mate). If every move allows mate in 1, keep the
+    // original choice — there is nothing better known.
+    if opts.use_mate1 {
+        if let Some(cm) = final_mv {
+            let chosen_row = root_moves.iter().find(|c| c.0 == cm);
+            if chosen_row.map(|c| c.1) == Some(0)
+                && chosen_row.is_some_and(|c| move_allows_mate1(board, c.0, opts.mate_node_cap))
+            {
+                let alts: Vec<(Move, u32, f32, f32, Option<SolverC>)> = root_moves.iter()
+                    .copied()
+                    .filter(|c| !(c.1 == 0 && move_allows_mate1(board, c.0, opts.mate_node_cap)))
+                    .collect();
+                if let Some(i) = pick_best_c(&alts, opts.use_solver, opts.root_mode) {
+                    final_mv = Some(alts[i].0);
+                }
             }
         }
     }
@@ -3636,7 +3748,7 @@ mod tests {
     /// still win on the spot; solver rank breaks Q/visits ties only.
     #[test]
     fn pick_best_c_excludes_proven_win_children() {
-        let won_child = (mv("e2e4"), 100, 0.95, 0.5, Some(SolverC::Win));
+        let won_child = (mv("e2e4"), 100, 0.95, 0.5, Some(SolverC::Win(2)));
         let unknown = (mv("d2d4"), 100, 0.60, 0.3, Some(SolverC::Unknown));
         let drawn = (mv("g1f3"), 60, 0.55, 0.2, Some(SolverC::Draw));
         let cands = vec![won_child, unknown, drawn];
@@ -3651,17 +3763,138 @@ mod tests {
 
         // Proved-Loss (winning move) wins on the spot over everything.
         let cands2 = vec![
-            (mv("e2e4"), 10, 0.10, 0.1, Some(SolverC::Loss)),
+            (mv("e2e4"), 10, 0.10, 0.1, Some(SolverC::Loss(0))),
             (mv("d2d4"), 100, 0.90, 0.3, Some(SolverC::Unknown)),
         ];
         assert_eq!(pick_best_c(&cands2, true, 1), Some(0));
 
-        // All proven-Win: pool falls back to all candidates.
+        // All proven-Win at equal mate distance: visits break the tie.
         let cands3 = vec![
-            (mv("e2e4"), 10, 0.40, 0.1, Some(SolverC::Win)),
-            (mv("d2d4"), 90, 0.30, 0.3, Some(SolverC::Win)),
+            (mv("e2e4"), 10, 0.40, 0.1, Some(SolverC::Win(1))),
+            (mv("d2d4"), 90, 0.30, 0.3, Some(SolverC::Win(1))),
         ];
         assert_eq!(pick_best_c(&cands3, true, 0), Some(1));
+    }
+
+    /// Solver-picker fix (2026-12-12): mate distances decide proven games.
+    /// All-lost -> longest mate; winning -> fastest mate. The pre-fix
+    /// picker tied every proven loss at Q=0 and fell through to
+    /// visits/prior, playing zero-visit moves into mate-in-1.
+    #[test]
+    fn pick_best_c_mate_distance_rules() {
+        let cands = vec![
+            (mv("e2e4"), 500, 0.0, 0.9, Some(SolverC::Win(1))),
+            (mv("d2d4"), 10, 0.0, 0.1, Some(SolverC::Win(5))),
+            (mv("g1f3"), 100, 0.0, 0.5, Some(SolverC::Win(3))),
+        ];
+        assert_eq!(pick_best_c(&cands, true, 1), Some(1), "all-lost: longest mate (mode1)");
+        assert_eq!(pick_best_c(&cands, true, 0), Some(1), "all-lost: longest mate (mode0)");
+        // Solver off: distances are ignored, most-visits (mode0) as before.
+        assert_eq!(pick_best_c(&cands, false, 0), Some(0));
+
+        // A zero-visit long defense beats a visited mate-in-1 walkover.
+        let cands2 = vec![
+            (mv("e2e4"), 500, 0.0, 0.9, Some(SolverC::Win(1))),
+            (mv("d2d4"), 0, 0.0, 0.1, Some(SolverC::Win(4))),
+        ];
+        assert_eq!(pick_best_c(&cands2, true, 1), Some(1), "zero-visit longest defense wins");
+
+        // Winning side: fastest mate beats most visits.
+        let cands3 = vec![
+            (mv("e2e4"), 1000, 1.0, 0.9, Some(SolverC::Loss(5))),
+            (mv("d2d4"), 10, 1.0, 0.1, Some(SolverC::Loss(1))),
+        ];
+        assert_eq!(pick_best_c(&cands3, true, 1), Some(1), "fastest mate wins");
+    }
+
+    /// Distance propagation: Win = 1 + min(child Loss), Loss = 1 + max(child Win).
+    #[test]
+    fn recompute_solver_c_mate_distances() {
+        fn tree_with(child_solvers: &[SolverC]) -> CTree {
+            let moves = ["e2e4", "d2d4", "g1f3", "b1c3"];
+            let mut tree = CTree::new(Board::default());
+            let mut edges = Vec::new();
+            for (i, s) in child_solvers.iter().enumerate() {
+                let ci = tree.nodes.len();
+                let mut child = NodeC::new(Board::default());
+                child.solver = *s;
+                tree.nodes.push(child);
+                edges.push(EdgeC {
+                    mv: mv(moves[i]), prior: 0.25, q_init: None, visits: 1, w: 0.0,
+                    w2: 0.0, child: Some(ci), rank: i as u16, child_hash: 0,
+                });
+            }
+            tree.nodes[0].expanded = true;
+            tree.nodes[0].edges = edges;
+            tree
+        }
+        let opts = SearchCOptions::default();
+        // Unknown sibling blocks the Loss proof; no Loss child -> Unknown.
+        let mut t = tree_with(&[SolverC::Win(3), SolverC::Win(7), SolverC::Unknown]);
+        recompute_solver_c(&mut t, 0, &opts);
+        assert_eq!(t.nodes[0].solver, SolverC::Unknown);
+        // Any Loss child proves Win at 1 + min distance.
+        let mut t = tree_with(&[SolverC::Win(3), SolverC::Loss(2), SolverC::Win(7)]);
+        recompute_solver_c(&mut t, 0, &opts);
+        assert_eq!(t.nodes[0].solver, SolverC::Win(3));
+        let mut t = tree_with(&[SolverC::Loss(0), SolverC::Loss(4)]);
+        recompute_solver_c(&mut t, 0, &opts);
+        assert_eq!(t.nodes[0].solver, SolverC::Win(1));
+        // All children Win -> Loss at 1 + max distance (loser delays).
+        let mut t = tree_with(&[SolverC::Win(3), SolverC::Win(7)]);
+        recompute_solver_c(&mut t, 0, &opts);
+        assert_eq!(t.nodes[0].solver, SolverC::Loss(8));
+        // All known with a Draw -> Draw.
+        let mut t = tree_with(&[SolverC::Win(3), SolverC::Draw]);
+        recompute_solver_c(&mut t, 0, &opts);
+        assert_eq!(t.nodes[0].solver, SolverC::Draw);
+    }
+
+    /// Selection must not dump sims into a proven-loss child while an
+    /// unproven sibling exists (the 100k-sim heating loop of 2026-12-12).
+    #[test]
+    fn select_edge_c_skips_proven_losses() {
+        fn build(second_solver: SolverC) -> CTree {
+            let mut tree = CTree::new(Board::default());
+            let mut proven = NodeC::new(Board::default());
+            proven.solver = SolverC::Win(2);
+            tree.nodes.push(proven);
+            let mut second = NodeC::new(Board::default());
+            second.solver = second_solver;
+            tree.nodes.push(second);
+            tree.nodes[0].expanded = true;
+            tree.nodes[0].visits = 100;
+            tree.nodes[0].value_sum = 50.0;
+            tree.nodes[0].edges = vec![
+                EdgeC { mv: mv("e2e4"), prior: 0.9, q_init: None, visits: 1, w: 0.0, w2: 0.0, child: Some(1), rank: 0, child_hash: 0 },
+                EdgeC { mv: mv("d2d4"), prior: 0.01, q_init: None, visits: 0, w: 0.0, w2: 0.0, child: Some(2), rank: 1, child_hash: 0 },
+            ];
+            tree
+        }
+        let opts = SearchCOptions::default();
+        // Proven-loss edge (index 0) would win on U alone; with an
+        // unproven sibling present it must be skipped.
+        let t = build(SolverC::Unknown);
+        assert_eq!(select_edge_c(&t, 0, &opts, &[]), 1, "skip proven loss while unknown sibling exists");
+        // All siblings proven: no skip, the proven edges compete normally.
+        let t = build(SolverC::Win(3));
+        assert_eq!(select_edge_c(&t, 0, &opts, &[]), 0, "all proven: selection falls back to scores");
+        // Solver off: no skipping (ablation semantics preserved).
+        let t = build(SolverC::Unknown);
+        let off = SearchCOptions { use_solver: false, ..Default::default() };
+        assert_eq!(select_edge_c(&t, 0, &off, &[]), 0, "solver off: proven edge not skipped");
+    }
+
+    /// The zero-visit audit oracle: detects mate-in-1 replies to a move.
+    #[test]
+    fn move_allows_mate1_audit_helper() {
+        // Fool's-mate pattern (f3, g4 played): Black has Qh4# next ply, so
+        // any White move that doesn't address it allows mate in 1.
+        let b: Board = "rnbqkbnr/pppp1ppp/8/4p3/6P1/5P2/PPPPP2P/RNBQKBNR w KQkq - 99 3".parse().unwrap();
+        assert!(move_allows_mate1(&b, mv("b1a3"), 2000), "setup: b1a3 allows Qh4#");
+        // Same pattern with the g-pawn still home: Qh4+ is not mate (g3 blocks).
+        let b2: Board = "rnbqkbnr/pppp1ppp/8/4p3/8/5P2/PPPPPP1P/RNBQKBNR w KQkq - 0 2".parse().unwrap();
+        assert!(!move_allows_mate1(&b2, mv("b1a3"), 2000), "no mate in 1 available");
     }
 
     #[test]
@@ -3822,7 +4055,7 @@ mod tests {
 
         tree.nodes[0].mate1 = true;
         invalidate_history_proofs(&mut tree);
-        assert_eq!(tree.nodes[0].solver, SolverC::Win);
+        assert_eq!(tree.nodes[0].solver, SolverC::Win(1));
 
         // Stalemate terminal stays Draw.
         let stale: Board = "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1".parse().unwrap();
@@ -3834,9 +4067,9 @@ mod tests {
         // Mated terminal stays Loss.
         let mated: Board = "rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3".parse().unwrap();
         let mut tree = CTree::new(mated);
-        assert_eq!(tree.nodes[0].solver, SolverC::Loss);
+        assert_eq!(tree.nodes[0].solver, SolverC::Loss(0));
         invalidate_history_proofs(&mut tree);
-        assert_eq!(tree.nodes[0].solver, SolverC::Loss);
+        assert_eq!(tree.nodes[0].solver, SolverC::Loss(0));
     }
 
     fn load_lily_v2() -> Option<crate::pawn_net::PawnNet> {
@@ -3936,7 +4169,7 @@ mod tests {
         let b: Board = "rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 100 3".parse().unwrap();
         let n = NodeC::new(b);
         assert_eq!(n.terminal_wp01, Some(0.0));
-        assert_eq!(n.solver, SolverC::Loss);
+        assert_eq!(n.solver, SolverC::Loss(0));
     }
 
     /// Re-audit M2: per-arrival fifty-move must trump a *reused* solver
@@ -3965,7 +4198,17 @@ mod tests {
         let ci = create_child_c(&mut tree, 0, ei);
         // Simulate a prior search that proved the child: mate-in-1 Win.
         tree.nodes[ci].mate1 = true;
-        tree.nodes[ci].solver = SolverC::Win;
+        tree.nodes[ci].solver = SolverC::Win(1);
+        // Prove every sibling too: selection now skips proven-loss edges
+        // while an unproven sibling exists (2026-12-12), so with all
+        // siblings proven the quiet edge is selectable again and the
+        // fifty-arrival path below is exercised as originally intended.
+        let sibling_eis: Vec<usize> = tree.nodes[0].edges.iter().enumerate()
+            .filter(|(_, e)| e.mv != quiet).map(|(i, _)| i).collect();
+        for sei in sibling_eis {
+            let sci = create_child_c(&mut tree, 0, sei);
+            tree.nodes[sci].solver = SolverC::Win(2);
+        }
         // Force selection onto the quiet edge (prior 1, unvisited; all
         // others prior 0 with established Q=0.5).
         tree.nodes[0].visits = 100;
@@ -3988,6 +4231,39 @@ mod tests {
         let q = e.w / e.visits as f64;
         assert!((q - 0.5).abs() < 1e-9,
             "fifty arrival must score the draw (Q=0.5), got Q={q} — reused mate-1 proof trumped the 50-move rule");
+    }
+
+    /// Solver-picker regression (2026-12-12): in both recorded mate endings
+    /// Lily previously played a zero-visit move (Qa8 / Qd4) into mate-in-1
+    /// after burning the hard sim cap (136,192 sims / 39 NN evals). With
+    /// proven-loss skipping + mate distances, search proves every root
+    /// move lost, terminates early, and picks the longest defense
+    /// (Kh4 / Qe1, SF mate-in-3). Requires the local-only v3 net.
+    #[test]
+    fn solver_endings_pick_longest_mate_not_zero_visit_move() {
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/nets/lily_v3.bin");
+        if !std::path::Path::new(p).exists() {
+            return;
+        }
+        let net = match crate::pawn_net::Model::load(p).unwrap() {
+            crate::pawn_net::Model::Pawn(pn) => pn,
+            _ => panic!("expected PAWN model"),
+        };
+        // Game 1 (…175849) before move 45: pre-fix c8a8 (Qa8), 0 visits.
+        let mut ctx = EvalCtx::new(&net, 8192);
+        let b: Board = "2Q5/p5p1/P1Pb4/7p/4p3/3k1p1K/5P2/2q5 w - - 0 45".parse().unwrap();
+        let o = SearchCOptions { budget_nn: 2000, ..Default::default() };
+        let (m, st) = search_c(&mut ctx, None, &b, &o);
+        assert_eq!(m, Some(mv("h3h4")), "game1 ending must delay mate (Kh4), not play Qa8 blind");
+        assert!(st.nn_evals < 200, "root proves early, no sim-cap burn; got nn={}", st.nn_evals);
+
+        // Game 2 (…181949) before move 47: pre-fix c3d4 (Qd4), 0 visits.
+        let mut ctx = EvalCtx::new(&net, 8192);
+        let b2: Board = "6k1/1p3r2/p1p4p/8/1PP2p2/P1Q2P1K/5q2/8 w - - 0 47".parse().unwrap();
+        let o2 = SearchCOptions { budget_nn: 400, ..Default::default() };
+        let (m2, st2) = search_c(&mut ctx, None, &b2, &o2);
+        assert_eq!(m2, Some(mv("c3e1")), "game2 ending must delay mate (Qe1), not play Qd4 blind");
+        assert!(st2.nn_evals < 200, "root proves early, no sim-cap burn; got nn={}", st2.nn_evals);
     }
 
     /// Bug 6a: the persistent tree is reused when only the clocks differ

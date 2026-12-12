@@ -205,6 +205,11 @@ fn play_game(
     opts_c.pv_inject_cp = std::env::var("LINN_C_PV_INJECT_CP").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.pv_inject_cp);
     opts_c.pv_inject_ab_nodes = std::env::var("LINN_C_PV_INJECT_NODES").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.pv_inject_ab_nodes);
     opts_c.pv_inject_pst_pct = std::env::var("LINN_C_PV_INJECT_PST").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.pv_inject_pst_pct);
+    opts_c.policy_temp = std::env::var("LINN_C_POLICY_TEMP").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.policy_temp);
+    opts_c.cpuct_log_factor = std::env::var("LINN_C_CPUCT_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.cpuct_log_factor);
+    opts_c.opp_tact_floor_k = std::env::var("LINN_C_OPP_TACT_K").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.opp_tact_floor_k);
+    opts_c.opp_tact_min_node_visits = std::env::var("LINN_C_OPP_TACT_MINV").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.opp_tact_min_node_visits);
+    opts_c.opp_tact_min_depth = std::env::var("LINN_C_OPP_TACT_MINDEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.opp_tact_min_depth);
     opts_c.cheap_veto = std::env::var_os("LINN_CHEAP_VETO").is_some();
     opts_c.cheap_veto_cp = std::env::var("LINN_CHEAP_VETO_CP").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.cheap_veto_cp);
     opts_c.cheap_ab_nodes = std::env::var("LINN_CHEAP_AB_NODES").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.cheap_ab_nodes);

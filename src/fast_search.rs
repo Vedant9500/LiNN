@@ -39,7 +39,7 @@ pub fn in_check(board: &Board) -> bool {
     board.checkers().0 != 0
 }
 
-pub fn gives_check(board: &Board, mv: Move) -> bool {
+pub fn tactical(board: &Board, mv: Move) -> bool {
     in_check(&play(board, mv))
 }
 
@@ -498,7 +498,7 @@ pub fn search_a(
 
     // Early exit: confident prior and no tactical triggers at the root.
     let quiet = !in_check(board)
-        && !legal.iter().any(|&m| gives_check(board, m))
+        && !legal.iter().any(|&m| tactical(board, m))
         && !legal.iter().any(|&m| is_capture(board, m));
     if p1 >= opts.early_p1 && quiet {
         stats.early_exit = true;
@@ -597,7 +597,7 @@ pub fn search_a(
             if replies.contains(&mv) {
                 continue;
             }
-            let chk = gives_check(&c.child, mv) as i32;
+            let chk = tactical(&c.child, mv) as i32;
             let see = see_approx_cp(&c.child, mv);
             if chk == 1 || see > 0 {
                 let key = (chk, see, mv);
@@ -1071,9 +1071,9 @@ pub fn search_ab(
     }
 
     // ---- escalation triggers ----
-    let tactical = surv.iter().any(|&ci| {
+    let surv_tactical = surv.iter().any(|&ci| {
         let m = cands[ci].mv;
-        gives_check(board, m) || is_capture(board, m) || m.promotion.is_some()
+        tactical(board, m) || is_capture(board, m) || m.promotion.is_some()
     });
     let best_pass1 = surv.iter().map(|&ci| cands[ci].value_us)
         .fold(f32::NEG_INFINITY, f32::max);
@@ -1088,7 +1088,7 @@ pub fn search_ab(
             }).unwrap();
             let child = &cands[best_ci].child;
             legal_moves(child).iter().any(|&m| {
-                gives_check(child, m) || (is_capture(child, m) && see_approx_cp(child, m) > 0)
+                tactical(child, m) || (is_capture(child, m) && see_approx_cp(child, m) > 0)
             })
         } else {
             false
@@ -1122,7 +1122,7 @@ pub fn search_ab(
         };
         let t_forcing = surv.iter().any(|&ci| {
             let m = cands[ci].mv;
-            gives_check(board, m) || m.promotion.is_some()
+            tactical(board, m) || m.promotion.is_some()
                 || (is_capture(board, m) && (see_approx_cp(board, m) < 0 || see_approx_cp(board, m) >= 200))
         });
         if !opts.always_escalate && !t_disagree && !t_tight && !t_forcing {
@@ -1140,7 +1140,7 @@ pub fn search_ab(
             // No allowed candidate in Pass-1: fall through to B (filtered).
         }
         // Triggered: fall through to the B escalation below.
-    } else if !opts.always_escalate && !tactical && !disagree && !tight_sharp {
+    } else if !opts.always_escalate && !surv_tactical && !disagree && !tight_sharp {
         // Quiet: finish through the Search A floor (pass-1 evals are hits).
         let a_opts = SearchAOptions { mate_node_cap: opts.mate_node_cap, rep_wp: opts.rep_wp, root_allow: opts.root_allow.clone(), ..Default::default() };
         let (mv, sub) = search_a(ctx, history, board, &a_opts);
@@ -1227,6 +1227,7 @@ struct EdgeC {
     child: Option<usize>,
     rank: u16,      // prior rank at expansion (0 = top prior); widening gate
     child_hash: u64, // hash of play(parent, mv), computed once at expansion
+    tactical: bool, // gives check, or queen lands within Chebyshev 2 of the enemy king (expansion-time)
 }
 
 struct NodeC {
@@ -1558,6 +1559,33 @@ pub struct SearchCOptions {
     /// PST weight (%) for the injection probe's eval (25 = heavily damped:
     /// material + SEE qsearch dominate, PST only tie-breaks).
     pub pv_inject_pst_pct: i32,
+    /// Policy temperature at expansion (experiment, 2026-12-12): priors are
+    /// tempered `p^(1/T)` renormalised (softmax(logits/T) equivalently).
+    /// T=1.0 (default) is identity; T>1 flattens the over-peaked policy
+    /// head so low-prior tactical replies (Qh1 at 0.0018) retain enough
+    /// UCB mass to be explored. Env `LINN_C_POLICY_TEMP`.
+    pub policy_temp: f32,
+    /// Log-scaled c_puct growth (experiment, 2026-12-12, Lc0-style):
+    /// effective c = base + factor·ln((visits+base)/base) in selection.
+    /// 0.0 (default) disables (flat c_puct as before). Widening mainly
+    /// kicks in at high-visit tactical hubs. Env `LINN_C_CPUCT_LOG`.
+    pub cpuct_log_factor: f32,
+    /// Opponent check floor (experiment, 2026-12-12): at opponent nodes
+    /// (stm != root stm) with at least `opp_tact_min_node_visits` visits,
+    /// selection forcibly visits tactical replies (checks, queen moves
+    /// landing within Chebyshev 2 of our king) until each reaches
+    /// `opp_tact_floor_k` visits (0 = off, the default). Rationale: the
+    /// Qh1 exhibit — a winning check with prior 0.0018 never enters the
+    /// visited set under PUCT, and 1-8 visits are poisoned by the shallow
+    /// leaf eval; only a Q-blind floor bootstraps the refutation subtree.
+    /// Env `LINN_C_OPP_TACT_K` / `LINN_C_OPP_TACT_MINV`.
+    pub opp_tact_floor_k: u32,
+    pub opp_tact_min_node_visits: u32,
+    /// Minimum sim-path depth for the tactical floor (default 2). Raising
+    /// it restricts forcing to deep tactical nodes only (the shallow
+    /// principal opponent nodes are where forcing dilutes values most).
+    /// Env `LINN_C_OPP_TACT_MINDEPTH`.
+    pub opp_tact_min_depth: usize,
 }
 
 impl Default for SearchCOptions {
@@ -1570,7 +1598,9 @@ impl Default for SearchCOptions {
                root_floor_topk: 0, root_floor_div: 20, cheap_veto: false, cheap_veto_cp: 100, cheap_ab_nodes: 200_000,
                lcb_z: 1.0, lcb_sigma0: 0.20,
                recursive_backup: true, backup_beta: 0.0,
-               pv_inject: false, pv_inject_cp: 100, pv_inject_ab_nodes: 200_000, pv_inject_pst_pct: 25 }
+               pv_inject: false, pv_inject_cp: 100, pv_inject_ab_nodes: 200_000, pv_inject_pst_pct: 25,
+               policy_temp: 1.0, cpuct_log_factor: 0.0,
+               opp_tact_floor_k: 0, opp_tact_min_node_visits: 64, opp_tact_min_depth: 2 }
     }
 }
 
@@ -1624,7 +1654,7 @@ fn expand_node_c(
     if tree.nodes[idx].legal.len() == 1 {
         let mv = tree.nodes[idx].legal[0];
         let ch = play(&tree.nodes[idx].board, mv).hash_without_ep();
-        tree.nodes[idx].edges = vec![EdgeC { mv, prior: 1.0, q_init: None, visits: 0, w: 0.0, w2: 0.0, child: None, rank: 0, child_hash: ch }];
+        tree.nodes[idx].edges = vec![EdgeC { mv, prior: 1.0, q_init: None, visits: 0, w: 0.0, w2: 0.0, child: None, rank: 0, child_hash: ch, tactical: false }];
         tree.nodes[idx].expanded = true;
         stats.expansions += 1;
         stats.forced_nodes += 1;
@@ -1639,19 +1669,37 @@ fn expand_node_c(
     node.q_backed_valid = opts.recursive_backup;
     node.err_hat = ev.err_hat;
     // Prior ranks (for widening) and child hashes (so selection never has
-    // to play the move just to test path repetition).
+    // to play the move just to test path repetition). Optional policy
+    // temperature flattens priors before they are stored on edges.
+    let probs = temper_probs(&ev.probs, opts.policy_temp);
     let mut order: Vec<usize> = (0..legal.len()).collect();
-    order.sort_by(|&a, &b| cmp_f32(ev.probs[b], ev.probs[a]));
+    order.sort_by(|&a, &b| cmp_f32(probs[b], probs[a]));
     let mut ranks = vec![0u16; legal.len()];
     for (r, &i) in order.iter().enumerate() {
         ranks[i] = r.min(u16::MAX as usize) as u16;
     }
-    node.edges = legal.iter().zip(ev.probs.iter()).enumerate()
-        .map(|(i, (&mv, &p))| EdgeC {
-            mv, prior: p,
-            q_init: ev.q_wps.as_ref().map(|qs| qs[i]),
-            visits: 0, w: 0.0, w2: 0.0, child: None,
-            rank: ranks[i], child_hash: play(&board, mv).hash_without_ep(),
+    // Enemy king square (for the tactical queen-adjacency flag): the
+    // Qh1 exhibit is not a check — it is a queen landing two squares from
+    // the enemy king (h1 vs Kh3), a mate-netting motif the policy head
+    // rated 0.0018. Flagging it at expansion costs one king lookup/node.
+    let enemy_king_sq: Option<usize> = board.colored_pieces(!board.side_to_move(), Piece::King)
+        .into_iter().next().map(|sq| sq as usize);
+    node.edges = legal.iter().zip(probs.iter()).enumerate()
+        .map(|(i, (&mv, &p))| {
+            let cb = play(&board, mv);
+            let queen_adj_king = board.piece_on(mv.from) == Some(Piece::Queen)
+                && enemy_king_sq.is_some_and(|k| {
+                    let (tf, tr) = ((mv.to as usize) % 8, (mv.to as usize) / 8);
+                    let (kf, kr) = (k % 8, k / 8);
+                    tf.abs_diff(kf) <= 2 && tr.abs_diff(kr) <= 2
+                });
+            EdgeC {
+                mv, prior: p,
+                q_init: ev.q_wps.as_ref().map(|qs| qs[i]),
+                visits: 0, w: 0.0, w2: 0.0, child: None,
+                rank: ranks[i], child_hash: cb.hash_without_ep(),
+                tactical: in_check(&cb) || queen_adj_king,
+            }
         })
         .collect();
     node.expanded = true;
@@ -1659,8 +1707,40 @@ fn expand_node_c(
     ExpandC::Value(ev.wp)
 }
 
+/// Temper a policy distribution: `p^(1/T)` renormalised (= softmax(logits/T)).
+/// T=1 (or non-positive, or all-zero input) is the identity. Monotonic, so
+/// prior ranks are unchanged; only UCB mass is redistributed.
+fn temper_probs(probs: &[f32], temp: f32) -> Vec<f32> {
+    if !(temp > 1.0) {
+        return probs.to_vec();
+    }
+    let inv = 1.0 / temp;
+    let w: Vec<f32> = probs.iter().map(|p| p.powf(inv)).collect();
+    let s: f32 = w.iter().sum();
+    if s > 0.0 && s.is_finite() {
+        w.iter().map(|x| x / s).collect()
+    } else {
+        probs.to_vec()
+    }
+}
+
+/// Effective c_puct at a node: flat `base` when `log_factor` is 0, else
+/// Lc0-style log growth `base + factor·ln((visits+base)/base)` (equals
+/// `base` at 0 visits, grows ~logarithmically at high-visit hubs).
+fn cpuct_at(base: f32, parent_visits: u32, log_factor: f32) -> f32 {
+    if log_factor <= 0.0 || base <= 0.0 {
+        base
+    } else {
+        base + log_factor * ((parent_visits as f32 + base) / base).ln()
+    }
+}
+
 /// PUCT selection at an expanded node (all values parent-stm win prob).
-fn select_edge_c(tree: &CTree, idx: usize, opts: &SearchCOptions, tabu: &[usize]) -> usize {
+/// `parent_visits`/`depth` describe the sim-path arrival at this node
+/// (parent node's visit count, edges traversed from the root); used only
+/// by the opponent tactical floor to restrict forcing to principal
+/// opponent nodes (see below).
+fn select_edge_c(tree: &CTree, idx: usize, opts: &SearchCOptions, tabu: &[usize], parent_visits: u32, depth: usize) -> usize {
     let node = &tree.nodes[idx];
     let est = node.est_wp01();
     let visited_prior_sum: f32 = node.edges.iter().filter(|e| e.visits > 0).map(|e| e.prior).sum();
@@ -1670,6 +1750,7 @@ fn select_edge_c(tree: &CTree, idx: usize, opts: &SearchCOptions, tabu: &[usize]
     } else {
         opts.c_puct
     };
+    let c_puct = cpuct_at(c_puct, node.visits, opts.cpuct_log_factor);
     let sqrt_parent = ((node.visits as f32) + 1.0).sqrt();
     // Progressive widening gate (off when widen_base == 0): fresh edges
     // beyond the current width are not selectable yet.
@@ -1698,6 +1779,46 @@ fn select_edge_c(tree: &CTree, idx: usize, opts: &SearchCOptions, tabu: &[usize]
             && !(e.visits == 0 && e.child.is_none() && (e.rank as usize) >= widen_limit)
             && !proven_loss(e)
     });
+    // Opponent tactical floor (experiment, default off): at *principal*
+    // opponent nodes — stm != root stm, depth >= 2, and holding at least
+    // half of the sim-path parent's visits — force tactical replies
+    // (checks / queen near our king) up to the visit floor regardless of
+    // Q. PUCT alone never enters a 0.0018-prior tactical reply, and the
+    // first visits are poisoned by shallow leaf evals (Qh1 exhibit:
+    // 1v→Q0.058, 8v→0.226, ~32v bootstraps). The depth/share restrictions
+    // are load-bearing: forcing tactical breadth at *every* opponent node
+    // was measured to divert budget from the main line and dilute backed
+    // values (the H9 effect — Kg2's Q rose), while the oracle single-node
+    // force flipped cleanly. Least-visited tactical reply first; tabu,
+    // widening and proven-loss gates respected.
+    let principal_opp_node = depth >= opts.opp_tact_min_depth && parent_visits > 0
+        && (node.visits as u64) * 2 >= parent_visits as u64;
+    if opts.opp_tact_floor_k > 0 && principal_opp_node && node.visits >= opts.opp_tact_min_node_visits {
+        let root_stm = tree.nodes[tree.root].board.side_to_move();
+        if node.board.side_to_move() != root_stm {
+            let mut forced: Option<usize> = None;
+            for (ei, e) in node.edges.iter().enumerate() {
+                if tabu.contains(&ei) || !e.tactical || e.visits >= opts.opp_tact_floor_k {
+                    continue;
+                }
+                if e.visits == 0 && e.child.is_none() && (e.rank as usize) >= widen_limit {
+                    continue;
+                }
+                if proven_loss(e) {
+                    continue;
+                }
+                match forced {
+                    None => forced = Some(ei),
+                    Some(b) if e.visits < node.edges[b].visits
+                        || (e.visits == node.edges[b].visits && e.prior > node.edges[b].prior) => forced = Some(ei),
+                    _ => {}
+                }
+            }
+            if let Some(ei) = forced {
+                return ei;
+            }
+        }
+    }
     let mut best = 0usize;
     let mut best_score = f32::NEG_INFINITY;
     let mut best_prior = f32::NEG_INFINITY;
@@ -3218,13 +3339,17 @@ pub fn search_c(
             // edge so the sim reaches a fighting leaf instead of ending on
             // the loop (up to 8 retries, then fall through to cycle leaf).
             let mut tabu: Vec<usize> = Vec::new();
+            // Sim-path arrival context for the opponent tactical floor:
+            // parent node's visits + depth of `cur` (path = edges so far).
+            let parent_visits = path.last().map(|&(ni, _)| tree.nodes[ni].visits).unwrap_or(0);
+            let depth = path.len();
             let ei = loop {
                 let cand = if cur == root {
                     let target = ((budget / opts.root_floor_div.max(1)).clamp(8, 4000)) as u32;
                     forced_root_floor_edge(tree, root, opts, target)
-                        .unwrap_or_else(|| select_edge_c(tree, cur, opts, &tabu))
+                        .unwrap_or_else(|| select_edge_c(tree, cur, opts, &tabu, parent_visits, depth))
                 } else {
-                    select_edge_c(tree, cur, opts, &tabu)
+                    select_edge_c(tree, cur, opts, &tabu, parent_visits, depth)
                 };
                 let ch = tree.nodes[cur].edges[cand].child_hash;
                 let cyc = tree.nodes[root].hash == ch
@@ -3821,7 +3946,7 @@ mod tests {
                 tree.nodes.push(child);
                 edges.push(EdgeC {
                     mv: mv(moves[i]), prior: 0.25, q_init: None, visits: 1, w: 0.0,
-                    w2: 0.0, child: Some(ci), rank: i as u16, child_hash: 0,
+                    w2: 0.0, child: Some(ci), rank: i as u16, child_hash: 0, tactical: false,
                 });
             }
             tree.nodes[0].expanded = true;
@@ -3866,8 +3991,8 @@ mod tests {
             tree.nodes[0].visits = 100;
             tree.nodes[0].value_sum = 50.0;
             tree.nodes[0].edges = vec![
-                EdgeC { mv: mv("e2e4"), prior: 0.9, q_init: None, visits: 1, w: 0.0, w2: 0.0, child: Some(1), rank: 0, child_hash: 0 },
-                EdgeC { mv: mv("d2d4"), prior: 0.01, q_init: None, visits: 0, w: 0.0, w2: 0.0, child: Some(2), rank: 1, child_hash: 0 },
+                EdgeC { mv: mv("e2e4"), prior: 0.9, q_init: None, visits: 1, w: 0.0, w2: 0.0, child: Some(1), rank: 0, child_hash: 0, tactical: false },
+                EdgeC { mv: mv("d2d4"), prior: 0.01, q_init: None, visits: 0, w: 0.0, w2: 0.0, child: Some(2), rank: 1, child_hash: 0, tactical: false },
             ];
             tree
         }
@@ -3875,14 +4000,55 @@ mod tests {
         // Proven-loss edge (index 0) would win on U alone; with an
         // unproven sibling present it must be skipped.
         let t = build(SolverC::Unknown);
-        assert_eq!(select_edge_c(&t, 0, &opts, &[]), 1, "skip proven loss while unknown sibling exists");
+        assert_eq!(select_edge_c(&t, 0, &opts, &[], 0, 0), 1, "skip proven loss while unknown sibling exists");
         // All siblings proven: no skip, the proven edges compete normally.
         let t = build(SolverC::Win(3));
-        assert_eq!(select_edge_c(&t, 0, &opts, &[]), 0, "all proven: selection falls back to scores");
+        assert_eq!(select_edge_c(&t, 0, &opts, &[], 0, 0), 0, "all proven: selection falls back to scores");
         // Solver off: no skipping (ablation semantics preserved).
         let t = build(SolverC::Unknown);
         let off = SearchCOptions { use_solver: false, ..Default::default() };
-        assert_eq!(select_edge_c(&t, 0, &off, &[]), 0, "solver off: proven edge not skipped");
+        assert_eq!(select_edge_c(&t, 0, &off, &[], 0, 0), 0, "solver off: proven edge not skipped");
+    }
+
+    /// Opponent check floor: at opponent nodes with enough visits, the
+    /// least-visited checking reply is forced (Q-blind) until it reaches
+    /// the floor; off by default and inactive at the root side's nodes.
+    #[test]
+    fn select_edge_c_opp_tact_floor() {
+        fn edges() -> Vec<EdgeC> {
+            vec![
+                EdgeC { mv: mv("a7a6"), prior: 0.0018, q_init: None, visits: 0, w: 0.0, w2: 0.0, child: None, rank: 15, child_hash: 0, tactical: true },
+                EdgeC { mv: mv("e7e5"), prior: 0.9, q_init: None, visits: 10, w: 9.0, w2: 8.1, child: None, rank: 0, child_hash: 0, tactical: false },
+                EdgeC { mv: mv("g8f6"), prior: 0.05, q_init: None, visits: 3, w: 1.5, w2: 0.75, child: None, rank: 2, child_hash: 0, tactical: true },
+            ]
+        }
+        let mut tree = CTree::new(Board::default()); // root 0: White stm
+        let bb: Board = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1".parse().unwrap();
+        let mut opp = NodeC::new(bb);
+        opp.expanded = true; opp.visits = 100; opp.value_sum = 50.0; opp.edges = edges();
+        tree.nodes.push(opp); // node 1: Black stm (opponent node)
+        let mut own = NodeC::new(Board::default());
+        own.expanded = true; own.visits = 100; own.value_sum = 50.0; own.edges = edges();
+        tree.nodes.push(own); // node 2: White stm (same side as root)
+
+        let on = SearchCOptions { opp_tact_floor_k: 16, opp_tact_min_node_visits: 64, ..Default::default() };
+        assert_eq!(select_edge_c(&tree, 1, &on, &[], 100, 5), 0, "least-visited check forced despite tiny prior");
+        // Floor on (K=0): normal PUCT picks the high-Q/high-prior edge.
+        let off = SearchCOptions::default();
+        assert_eq!(select_edge_c(&tree, 1, &off, &[], 100, 5), 1, "floor off: PUCT unchanged");
+        // Same-side node: floor inactive even when enabled.
+        assert_eq!(select_edge_c(&tree, 2, &on, &[], 100, 5), 1, "root-side node: floor inactive");
+        // First check at floor -> second check forced.
+        tree.nodes[1].edges[0].visits = 16;
+        assert_eq!(select_edge_c(&tree, 1, &on, &[], 100, 5), 2, "next under-floor check forced");
+        // Both at floor -> PUCT fallthrough.
+        tree.nodes[1].edges[2].visits = 16;
+        assert_eq!(select_edge_c(&tree, 1, &on, &[], 100, 5), 1, "all checks at floor: PUCT fallthrough");
+        // Node below min-visits threshold: no forcing.
+        tree.nodes[1].edges[0].visits = 0;
+        tree.nodes[1].visits = 10;
+        tree.nodes[1].value_sum = 5.0; // keep est at 0.5
+        assert_eq!(select_edge_c(&tree, 1, &on, &[], 100, 5), 1, "below min node visits: no forcing");
     }
 
     /// The zero-visit audit oracle: detects mate-in-1 replies to a move.
@@ -3895,6 +4061,28 @@ mod tests {
         // Same pattern with the g-pawn still home: Qh4+ is not mate (g3 blocks).
         let b2: Board = "rnbqkbnr/pppp1ppp/8/4p3/8/5P2/PPPPPP1P/RNBQKBNR w KQkq - 0 2".parse().unwrap();
         assert!(!move_allows_mate1(&b2, mv("b1a3"), 2000), "no mate in 1 available");
+    }
+
+    /// Opponent-exploration helpers (2026-12-12): temperature lifts tiny
+    /// priors (the Qh1 0.0018 pathology) without changing ranks; log
+    /// c_puct is flat at 0 visits / factor 0 and grows with parent visits.
+    #[test]
+    fn temper_probs_and_cpuct_log_helpers() {
+        let p = vec![0.64f32, 0.25, 0.09, 0.0018];
+        assert_eq!(temper_probs(&p, 1.0), p, "T=1 identity");
+        assert_eq!(temper_probs(&p, 0.9), p, "T<1 treated as identity (only flattening supported)");
+        let t = temper_probs(&p, 2.0);
+        assert!((t.iter().sum::<f32>() - 1.0).abs() < 1e-6, "renormalised");
+        assert!(t[3] > p[3] * 2.0, "tiny prior lifted: {} vs {}", t[3], p[3]);
+        assert!(t[0] < p[0] && t[0] > t[1] && t[1] > t[2] && t[2] > t[3], "order preserved");
+        assert_eq!(temper_probs(&[0.0, 0.0], 2.0), vec![0.0, 0.0], "all-zero stays (no panic/NaN)");
+
+        assert_eq!(cpuct_at(1.5, 0, 0.0), 1.5);
+        assert_eq!(cpuct_at(1.5, 2919, 0.0), 1.5, "factor 0 disables");
+        assert_eq!(cpuct_at(1.5, 0, 0.3), 1.5, "0 visits = base");
+        let grew = cpuct_at(1.5, 2919, 0.3);
+        assert!(grew > 3.0, "high-visit hub widens: {grew}");
+        assert!(cpuct_at(1.5, 2919, 0.3) > cpuct_at(1.5, 100, 0.3), "monotonic in visits");
     }
 
     #[test]
@@ -4491,7 +4679,7 @@ mod tests {
         let mk_edge = |parent: &Board, m: Move, child: usize, visits: u32| EdgeC {
             mv: m, prior: 1.0, q_init: None, visits, w: 0.0, w2: 0.0,
             child: Some(child), rank: 0,
-            child_hash: play(parent, m).hash_without_ep(),
+            child_hash: play(parent, m).hash_without_ep(), tactical: false,
         };
         let mut nodes: Vec<NodeC> = [b0.clone(), b1.clone(), b2.clone(), b3]
             .iter().cloned().map(NodeC::new).collect();
@@ -4533,8 +4721,8 @@ mod tests {
         root.expanded = true;
         root.eval_wp = Some(0.5);
         root.edges = vec![
-            EdgeC { mv: legal[0], prior: 0.5, q_init: None, visits: 10, w: 9.0, w2: 8.1, child: Some(1), rank: 0, child_hash: 1 },
-            EdgeC { mv: legal[1], prior: 0.5, q_init: None, visits: 10, w: 4.0, w2: 1.6, child: Some(2), rank: 1, child_hash: 2 },
+            EdgeC { mv: legal[0], prior: 0.5, q_init: None, visits: 10, w: 9.0, w2: 8.1, child: Some(1), rank: 0, child_hash: 1, tactical: false },
+            EdgeC { mv: legal[1], prior: 0.5, q_init: None, visits: 10, w: 4.0, w2: 1.6, child: Some(2), rank: 1, child_hash: 2, tactical: false },
         ];
         let mut tree = CTree::new(b);
         tree.nodes[0] = root;
@@ -4821,16 +5009,16 @@ mod tests {
         node.visits = 10;
         node.value_sum = 5.5;
         node.edges = vec![
-            EdgeC { mv: legal[0], prior: 0.40, q_init: Some(0.55), visits: 9, w: 4.95, w2: 2.7225, child: None, rank: 0, child_hash: 1 },
-            EdgeC { mv: legal[1], prior: 0.30, q_init: Some(0.05), visits: 0, w: 0.0, w2: 0.0, child: None, rank: 1, child_hash: 2 },
-            EdgeC { mv: legal[2], prior: 0.25, q_init: Some(0.54), visits: 0, w: 0.0, w2: 0.0, child: None, rank: 2, child_hash: 3 },
+            EdgeC { mv: legal[0], prior: 0.40, q_init: Some(0.55), visits: 9, w: 4.95, w2: 2.7225, child: None, rank: 0, child_hash: 1, tactical: false },
+            EdgeC { mv: legal[1], prior: 0.30, q_init: Some(0.05), visits: 0, w: 0.0, w2: 0.0, child: None, rank: 1, child_hash: 2, tactical: false },
+            EdgeC { mv: legal[2], prior: 0.25, q_init: Some(0.54), visits: 0, w: 0.0, w2: 0.0, child: None, rank: 2, child_hash: 3, tactical: false },
         ];
         tree.nodes[0] = node;
         let opts_on = SearchCOptions { use_q_fpu: true, ..Default::default() };
         // Edge 1 has higher prior (0.30 vs 0.25) but terrible q_init=0.05 -> pessimistic Q-FPU picks edge 2.
-        assert_eq!(select_edge_c(&tree, 0, &opts_on, &[]), 2);
+        assert_eq!(select_edge_c(&tree, 0, &opts_on, &[], 0, 0), 2);
         // With use_q_fpu=false, uniform FPU picks higher-prior edge 1.
         let opts_off = SearchCOptions { use_q_fpu: false, ..Default::default() };
-        assert_eq!(select_edge_c(&tree, 0, &opts_off, &[]), 1);
+        assert_eq!(select_edge_c(&tree, 0, &opts_off, &[], 0, 0), 1);
     }
 }

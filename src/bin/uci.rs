@@ -389,6 +389,12 @@ fn main() {
                                 pv_inject_cp: std::env::var("LINN_C_PV_INJECT_CP").ok().and_then(|v| v.parse().ok()).unwrap_or(100),
                                 pv_inject_ab_nodes: std::env::var("LINN_C_PV_INJECT_NODES").ok().and_then(|v| v.parse().ok()).unwrap_or(200_000),
                                 pv_inject_pst_pct: std::env::var("LINN_C_PV_INJECT_PST").ok().and_then(|v| v.parse().ok()).unwrap_or(25),
+                                q_fpu_alpha: std::env::var("LINN_C_Q_ALPHA").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
+                                policy_temp: std::env::var("LINN_C_POLICY_TEMP").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
+                                cpuct_log_factor: std::env::var("LINN_C_CPUCT_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                                opp_tact_floor_k: std::env::var("LINN_C_OPP_TACT_K").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+                                opp_tact_min_node_visits: std::env::var("LINN_C_OPP_TACT_MINV").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
+                                opp_tact_min_depth: std::env::var("LINN_C_OPP_TACT_MINDEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(2),
                                 ..Default::default() };
                             search_c(&mut c, Some(&hist_clone), &board_clone, &o)
                         } else if mode_d {

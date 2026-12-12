@@ -21,6 +21,7 @@ from loss_v3 import (
     _BITREV_U8_NP,
     _MAT_WEIGHTS_NP,
     apply_horizontal_mirror,
+    blend_wdl_targets,
     compute_losses_v3,
     hl_gauss_targets,
     material_from_boards,
@@ -36,6 +37,20 @@ def test_rec_dt_v2_layout():
     assert REC_DT_V2.itemsize == 160
     for name, (dt, off) in REC_DT_V2.fields.items():
         assert off % dt.alignment == 0, f"unaligned {name} at {off}"
+
+
+def test_game_result_order_and_missing_label():
+    records = np.zeros(4, dtype=REC_DT_V2)
+    records["wdl_game"] = [0, 1, 2, 255]
+    raw = torch.from_numpy(records.view(np.uint8).reshape(4, 160))
+    game = unpack_raw_records_v2_gpu(raw)[8]
+    sf = torch.tensor([[0.25, 0.5, 0.25]]).expand(4, -1)
+    target = blend_wdl_targets(sf, game, 0.8)
+    torch.testing.assert_close(target, torch.tensor([
+        [0.2, 0.4, 0.4], [0.2, 0.6, 0.2], [0.4, 0.4, 0.2], [0.25, 0.5, 0.25],
+    ]))
+    torch.testing.assert_close(target[:, 0] + 0.5 * target[:, 1],
+                               torch.tensor([0.4, 0.5, 0.6, 0.5]))
 
 
 def test_wdl_and_monotonic_s_space():
@@ -173,6 +188,7 @@ def test_chessbench_cp_pad_and_mlh_masking():
 
 if __name__ == "__main__":
     test_rec_dt_v2_layout()
+    test_game_result_order_and_missing_label()
     test_wdl_and_monotonic_s_space()
     test_horizontal_mirror_parity()
     test_underpromotion_and_dueling_bound()

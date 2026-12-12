@@ -1,0 +1,7 @@
+Experimental v3 WDL fine-tune, 2026-12-12. No policy edits.
+Parent checkpoint /mnt/games/lily_v3/runs/s2-tail/final.pt (step 83984)
+Pilot checkpoint /mnt/games/lily_v3/runs/wdl-pilot/corrected/final.pt (step 84224)
+Export training/export_v3.py --stage1 --int8
+Use target/release/uci --net=nets/lily_v3_wdl_pilot.bin
+Run commands, control and validation results in /mnt/games/lily_v3/runs/wdl-pilot/
+See docs/wdl-pilot-2026-12-12.md for interpretation.

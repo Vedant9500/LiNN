@@ -1,0 +1,10 @@
+Experimental policy edit, 2026-12-12. Base engine revision 16886d7.
+Base SHA-256 a72af4ba5d2316535b8202ef6451d97b9dd3ad191f4e2c8a800062aea2f13554
+Output SHA-256 859fbad2f71b1fab4e8cdc5c809605d72bed5d59e145c1dda20c714ef8e3289a
+
+Use target/release/uci --net=nets/lily_v3_edit.bin
+Rebuild to a new file with python3 training/apply_v3_edit.py /tmp/lily_v3_rebuilt.bin
+The script uses nets/lily_v3.bin and nets/lily_v3_edit.json. It verifies both hashes
+and refuses to overwrite an existing output. Only pq.weight and pk.weight change.
+No search modifications. The default net remains v2. No retraining has been done
+with the game-result label fix. See docs/v3-weight-audit-2026-12-12.md for limits.

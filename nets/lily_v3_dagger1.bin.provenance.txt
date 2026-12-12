@@ -1,0 +1,9 @@
+Experimental v3 DAgger cooldown, 2026-12-12. No weight surgery.
+Parent: nets/lily_v3_wdl_pilot.bin checkpoint (/mnt/games/lily_v3/runs/wdl-pilot/corrected/final.pt, step 84224)
+Run: /mnt/games/lily_v3/runs/dagger1/run2 (912 steps batch512, tail-lr 0.05->0, seed 999)
+Data: 7206 SF-labelled positions (blunder windows +-2 plies, SF-best successors, anchors, dense replay tails)
+from 602 own games vs SF2500 (448 train games / 153 holdout games by hash, 0 key leakage), upweighted
+blunder/replay x60, window/successor x25, anchor x8 + HF filler; puzzles.csv excluded at build.
+Export: training/export_v3.py --stage1 --int8. Use target/release/uci --net=nets/lily_v3_dagger1.bin
+Results: docs/dagger1-2026-12-12.md. Fixes the 3 replay decisions (train positions); holdout transfer nil;
+hard-misses263 41/263 vs pilot 27/263; ModeC puzzles 196/200 = pilot. NOT promoted; no match Elo.

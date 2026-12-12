@@ -214,6 +214,18 @@ class LossHelperTables:
         self.slot_range = torch.arange(12, device=self.device, dtype=torch.int32).unsqueeze(0)
 
 
+def blend_wdl_targets(wdl_sf: torch.Tensor, wdl_game: torch.Tensor, sf_weight: float):
+    """REC_DT_V2 stores loss/draw/win as 0/1/2. Both model heads use win first."""
+    # Clamp unavailable results before one_hot. Those rows use pure SF below.
+    game_class = 2 - wdl_game.long().clamp(max=2)
+    game = F.one_hot(game_class, num_classes=3).float()
+    return torch.where(
+        (wdl_game <= 2).unsqueeze(-1),
+        sf_weight * wdl_sf + (1.0 - sf_weight) * game,
+        wdl_sf,
+    )
+
+
 def compute_losses_v3(
     model,
     raw_batch: torch.Tensor,
@@ -278,13 +290,7 @@ def compute_losses_v3(
     l_v_sf = (-(F.log_softmax(v_sf_bins.float(), dim=-1) * hl_t).sum(dim=-1) * has_v).sum() / v_denom
 
     wdl_sf = torch.stack([w_v, d_v, l_v], dim=-1)
-    has_game_wdl = (wdl_game <= 2).unsqueeze(-1)
-    wdl_game_oh = F.one_hot(wdl_game.clamp(max=2).long(), num_classes=3).float()
-    wdl_t = torch.where(
-        has_game_wdl,
-        cfg.lambda_sf_blend * wdl_sf + (1.0 - cfg.lambda_sf_blend) * wdl_game_oh,
-        wdl_sf,
-    )
+    wdl_t = blend_wdl_targets(wdl_sf, wdl_game, cfg.lambda_sf_blend)
     l_v_wdl = (-(F.log_softmax(v_wdl.float(), dim=-1) * wdl_t).sum(dim=-1) * has_v).sum() / v_denom
 
     wp_wdl_target = (wdl_t[:, 0] + 0.5 * wdl_t[:, 1]).clamp(0.0, 1.0)

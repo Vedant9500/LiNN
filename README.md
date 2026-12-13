@@ -16,6 +16,20 @@ Built from scratch in Rust and PyTorch, on one RTX 4060 laptop.
 
 Against a real engine, that Blunder match is the headline game result, not just the puzzle numbers above.
 
+## Flash: the 0.74M-parameter model (2026-12-13)
+
+`nets/lily_v4_flash.bin` is a much smaller net — 742,795 parameters, 917K on disk — trained on 150M positions (Stockfish MultiPV plus an action-value slice, decontaminated puzzles and self-play). It is not the champion, but it gets most of the way there at a quarter of the size:
+
+| Test | Flash |
+| --- | --- |
+| DeepMind puzzles, searchless | 74.6% (7,456 / 10,000) |
+| DeepMind puzzles, Mode C, 400 evals | 96.5% (965 / 1,000 subset) |
+| Hard-miss regression set, Mode C, 400 evals | 92 / 263 (v2: 110, v3: 25) |
+| Inference, sequential batch 1 | ~0.9 ms/eval |
+| Games, equal clock vs v3 | ~2,680 Elo (±85, anchored estimate) |
+
+That Elo is ~90 below v3 at equal clock (fixed-node Stockfish ladder, flash at double the evals to match move time), so V2 stays champion — Flash wins on speed, size, and hard tactics. Full audit, gates, and method: `docs/v4-flashlite-2026-12-13.md`. Try it: `./target/release/uci --net=nets/lily_v4_flash.bin`
+
 ## What is unique
 
 - **A net that is already strong with no search.** An 8-layer transformer over the 64 squares, with geometric attention bias and a bilinear policy head scoring all 4,096 from-to move pairs. Trained in one pass on Stockfish MultiPV evaluations, with win-probability targets.
@@ -56,10 +70,11 @@ UCI options: `Net`, `Hash`, `Search` (`c` = Mode C, default; `ab` = legacy AB hy
 - `scripts/stockfish_vs_lily.py`, `scripts/webui/` — live match runner and browser UI
 - `nets/lily_v2.bin` — champion net, UCI default
 - `nets/lily_v3.bin` — experimental v3 net, local-only, see `nets/lily_v3.bin.provenance.txt`
+- `nets/lily_v4_flash.bin` — 0.74M-parameter Flash net (~2,680 Elo), local-only, see `nets/lily_v4_flash.bin.provenance.txt`
 - `regression/` — known-failure positions and the hard 263-puzzle miss set
 
 ## What is next
 
-Lily v3, with Dueling-Q and error heads in Mode C. A 10M-position pilot already solves 968/1,000 puzzles at 400 evals and picks the correct move in the Nf6+ position. V2 stays champion until v3 beats it on puzzles and in games.
+Close the Flash gap: at 0.74M parameters it already plays ~2,680-Elo chess and solves hard tactics better than the 3.16M v3 — the next models (v5/v6) chase the remaining ~90 Elo to v3 without giving the speed back. V2 stays champion until a smaller net beats it in games, not just on puzzles.
 
 Legacy training code and old nets were archived to `/mnt/data/LiNN-Archive-20261210/`. Git history retains everything.

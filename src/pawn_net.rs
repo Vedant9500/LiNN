@@ -179,6 +179,10 @@ struct V3Heads {
     ak_w: Vec<f32>,               // [q_dim, dim]
     ak_b: Vec<f32>,               // [q_dim]
     promo_q: Vec<f32>,            // [4 * q_dim]
+    // INT8-packed action heads; fp32 copies freed when present (see pq_q).
+    aq_q: Option<QuantLinear>,
+    ak_q: Option<QuantLinear>,
+    pk_under_q: Option<QuantLinear>,
 }
 
 const EPS_ADV_V3: f32 = 0.05;
@@ -220,6 +224,10 @@ pub struct PawnNet {
     pq_b: Vec<f32>,
     pk_w: Vec<f32>,
     pk_b: Vec<f32>,
+    /// INT8-packed policy heads (pq/pk); present only when the VNNI path
+    /// will be taken, in which case the fp32 `pq_w`/`pk_w` are freed.
+    pq_q: Option<QuantLinear>,
+    pk_q: Option<QuantLinear>,
     value_head: ValueHeadWeights,
     v3: Option<V3Heads>,
     /// Whether block Linears may use the INT8 VNNI kernel (CPU + env gate;
@@ -701,19 +709,43 @@ impl PawnNet {
                 ak_w,
                 ak_b,
                 promo_q,
+                aq_q: None,
+                ak_q: None,
+                pk_under_q: None,
             })
         } else {
             None
         };
 
         let templates_t_stride = if templates_t.is_some() { SQ * SQ + 64 } else { 0 };
-        let pq_w = pq_w_t.data;
+        let mut pq_w = pq_w_t.data;
+        let mut pk_w = pk_w;
+        let mut pq_q: Option<QuantLinear> = None;
+        let mut pk_q: Option<QuantLinear> = None;
+        let mut v3 = v3;
+        if use_int8 && vnni_available() {
+            pq_q = Some(QuantLinear::from_fp32(&pq_w, policy_dim, dim));
+            pk_q = Some(QuantLinear::from_fp32(&pk_w, policy_dim, dim));
+            pq_w = Vec::new();
+            pk_w = Vec::new();
+            if let Some(v3h) = &mut v3 {
+                v3h.aq_q = Some(QuantLinear::from_fp32(&v3h.aq_w, v3h.q_dim, dim));
+                v3h.ak_q = Some(QuantLinear::from_fp32(&v3h.ak_w, v3h.q_dim, dim));
+                v3h.aq_w = Vec::new();
+                v3h.ak_w = Vec::new();
+                if let Some(w) = &v3h.pk_under_w {
+                    let rows = w.len() / dim;
+                    v3h.pk_under_q = Some(QuantLinear::from_fp32(w, rows, dim));
+                    v3h.pk_under_w = None;
+                }
+            }
+        }
         Ok(Self {
             dim, layers, heads, head_dim, hid, n_think, policy_dim,
             gab_pool, gab_hidden, gab_templates,
             piece: piece.data, square, castle, ep, think,
             templates_w, templates_t, templates_q, templates_b, templates_t_stride, blocks, norm_w,
-            pq_w, pq_b, pk_w, pk_b, value_head, v3,
+            pq_w, pq_b, pk_w, pk_b, pq_q, pk_q, value_head, v3,
             use_int8,
         })
     }
@@ -759,6 +791,23 @@ impl PawnNet {
         let d = self.dim;
         let t_len = SQ + self.n_think;
         let total_t = bs * t_len;
+        // Section timers (LINN_SECTIONS=1): accumulate wall ns per forward
+        // section, print one line per call. Zero-cost when disabled.
+        struct SecProf { on: bool, last: std::time::Instant, acc: [u64; 12] }
+        impl SecProf {
+            fn beat(&mut self, idx: usize) {
+                if self.on {
+                    let now = std::time::Instant::now();
+                    self.acc[idx] += now.duration_since(self.last).as_nanos() as u64;
+                    self.last = now;
+                }
+            }
+        }
+        let mut prof = SecProf {
+            on: std::env::var_os("LINN_SECTIONS").is_some(),
+            last: std::time::Instant::now(),
+            acc: [0; 12],
+        };
         let mut x = vec![0.0f32; total_t * d];
         let mut flips = Vec::with_capacity(bs);
 
@@ -781,6 +830,7 @@ impl PawnNet {
             }
         }
 
+        prof.beat(0);
         let h = self.heads;
         let hd = self.head_dim;
         let scale = (hd as f32).powf(-0.5);
@@ -799,6 +849,11 @@ impl PawnNet {
         let mut down_out = vec![0.0f32; total_t * d];
         let mut scores = vec![0.0f32; 8 * t_len];
         let mut kpack = vec![0.0f32; t_len.next_multiple_of(16) * hd];
+        // BF16 QK word-pair scratch (rebuilt per head inside attn_head).
+        let mut qwords = vec![0u32; t_len * (hd / 2).max(1)];
+        let mut kwords = vec![0u32; (hd / 2).max(1) * t_len.next_multiple_of(16)];
+        let mut vwords = vec![0u32; (t_len / 2).max(1) * hd];
+        let mut swords = vec![0u32; 8 * (t_len / 2).max(1)];
         // INT8 activation scratch (offset u8, row stride = k padded to 4).
         let aq_stride = d.max(self.hid).next_multiple_of(4);
         let mut aq = vec![128u8; total_t * aq_stride];
@@ -820,43 +875,32 @@ impl PawnNet {
         let mut ascales2 = vec![0.0f32; bh_tot];
 
         let has_vr = self.blocks.iter().any(|b| b.vr_logit.is_some());
+        // Hoisted once: per-row feature checks inside rms_norm_row cost
+        // measurably across ~7k norm rows per forward.
+        let use512 = avx512f_available();
         for (li, blk) in self.blocks.iter().enumerate() {
             if let Some(run) = layers {
                 if !run.contains(&li) {
                     continue;
                 }
             }
-            for ti in 0..total_t {
-                rms_norm_row(&x[ti * d..(ti + 1) * d], &blk.n1_w, &mut y[ti * d..(ti + 1) * d]);
-            }
+            rms_norm_rows(&x, &blk.n1_w, &mut y, total_t, d, use512);
+            prof.beat(1);
             matmul_block(&y, &blk.qkv_w, &blk.qkv_q, &mut qkv, total_t, 3 * d, d, parallel,
                          self.use_int8, &mut aq, &mut ascales);
+            prof.beat(2);
 
             // Split qkv [B, T, 3, H, hd] -> q, k, v [B, H, T, hd], applying QK-RMSNorm.
-            for bi in 0..bs {
-                for ti in 0..t_len {
-                    let row = &qkv[(bi * t_len + ti) * 3 * d..(bi * t_len + ti + 1) * 3 * d];
-                    for hi in 0..h {
-                        let dst = ((bi * h + hi) * t_len + ti) * hd;
-                        let q_src = &row[hi * hd..(hi + 1) * hd];
-                        let k_src = &row[d + hi * hd..d + (hi + 1) * hd];
-                        let v_src = &row[2 * d + hi * hd..2 * d + (hi + 1) * hd];
-                        rms_norm_row(q_src, &blk.qn_w, &mut q[dst..dst + hd]);
-                        rms_norm_row(k_src, &blk.kn_w, &mut k[dst..dst + hd]);
-                        v[dst..dst + hd].copy_from_slice(v_src);
-                    }
-                }
-            }
+            split_qkv(&qkv, &blk.qn_w, &blk.kn_w, &mut q, &mut k, &mut v,
+                      bs, t_len, h, hd, d, use512);
 
+            prof.beat(3);
             // ValueResidual: store layer-0 V, blend on subsequent layers.
             if li == 0 && has_vr {
                 v0 = v.clone();
             } else if let Some(vr_logit) = blk.vr_logit {
                 let lam = 1.0 / (1.0 + (-vr_logit).exp());
-                let one_m = 1.0 - lam;
-                for (dst, &src0) in v.iter_mut().zip(v0.iter()) {
-                    *dst = one_m * *dst + lam * src0;
-                }
+                vr_blend(&mut v, &v0, lam, use512);
             }
 
             // GAB bias over the 64 square tokens per board.
@@ -933,6 +977,7 @@ impl PawnNet {
                 }
             }
 
+            prof.beat(4);
             // Multi-head attention across [0..T] per board.
             let has_bias = !bias_64.is_empty();
             if avx512f_available() {
@@ -948,7 +993,7 @@ impl PawnNet {
                                 &v[bhi * t_len * hd..(bhi + 1) * t_len * hd],
                                 bh, t_len, hd, d, scale, &mut scores,
                                 &mut attn_cat[out_base..(out_base + t_len * d).min(total_t * d)],
-                                &mut kpack,
+                                &mut kpack, &mut qwords, &mut kwords, &mut vwords, &mut swords,
                             );
                         }
                     }
@@ -999,17 +1044,18 @@ impl PawnNet {
                 }
 
             }
+            prof.beat(5);
             matmul_block(&attn_cat, &blk.proj_w, &blk.proj_q, &mut proj_out, total_t, d, d, parallel,
                          self.use_int8, &mut aq, &mut ascales);
             for (dst, &p) in x.iter_mut().zip(proj_out.iter()) {
                 *dst += p;
             }
-
-            for ti in 0..total_t {
-                rms_norm_row(&x[ti * d..(ti + 1) * d], &blk.n2_w, &mut y[ti * d..(ti + 1) * d]);
-            }
+            prof.beat(6);
+            rms_norm_rows(&x, &blk.n2_w, &mut y, total_t, d, use512);
+            prof.beat(7);
             matmul_block(&y, &blk.up_w, &blk.up_q, &mut gu, total_t, 2 * self.hid, d, parallel,
                          self.use_int8, &mut aq, &mut ascales);
+            prof.beat(8);
             if avx512f_available() {
                 for ti in 0..total_t {
                     let row = &gu[ti * 2 * self.hid..(ti + 1) * 2 * self.hid];
@@ -1027,18 +1073,18 @@ impl PawnNet {
                     }
                 }
             }
+            prof.beat(9);
             matmul_block(&swiglu, &blk.down_w, &blk.down_q, &mut down_out, total_t, d, self.hid, parallel,
                          self.use_int8, &mut aq, &mut ascales);
             for (dst, &dv) in x.iter_mut().zip(down_out.iter()) {
                 *dst += dv;
             }
+            prof.beat(10);
         }
 
         // Final norm + fp32 heads
         let mut xn = vec![0.0f32; total_t * d];
-        for ti in 0..total_t {
-            rms_norm_row(&x[ti * d..(ti + 1) * d], &self.norm_w, &mut xn[ti * d..(ti + 1) * d]);
-        }
+        rms_norm_rows(&x, &self.norm_w, &mut xn, total_t, d, use512);
         // Pack only the 64 square tokens when think tokens exist so policy linears stay tight.
         let xn_sq: Vec<f32>;
         let sq_slice: &[f32] = if self.n_think == 0 {
@@ -1056,8 +1102,28 @@ impl PawnNet {
         let pd = self.policy_dim;
         let mut pq = vec![0.0f32; bs * SQ * pd];
         let mut pk = vec![0.0f32; bs * SQ * pd];
-        matmul_nt_ex(sq_slice, &self.pq_w, Some(&self.pq_b), &mut pq, bs * SQ, pd, d, parallel);
-        matmul_nt_ex(sq_slice, &self.pk_w, Some(&self.pk_b), &mut pk, bs * SQ, pd, d, parallel);
+        // INT8 heads: one activation quantize of the square-token rows
+        // (into the block-loop `aq` scratch) serves pq/pk and, below, the
+        // v3 action heads (all k == d, same row stride).
+        if self.pq_q.is_some() {
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                let k_pad = self.pq_q.as_ref().unwrap().k_pad;
+                quantize_rows_avx512(sq_slice, bs * SQ, d, k_pad, &mut aq, &mut ascales);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            unreachable!("pq_q only built when VNNI is available (x86_64)");
+        }
+        if let Some(q) = &self.pq_q {
+            matmul_quant_ex(&aq, &ascales, q, &mut pq, bs * SQ, pd, d, parallel, Some(&self.pq_b));
+        } else {
+            matmul_nt_ex(sq_slice, &self.pq_w, Some(&self.pq_b), &mut pq, bs * SQ, pd, d, parallel);
+        }
+        if let Some(q) = &self.pk_q {
+            matmul_quant_ex(&aq, &ascales, q, &mut pk, bs * SQ, pd, d, parallel, Some(&self.pk_b));
+        } else {
+            matmul_nt_ex(sq_slice, &self.pk_w, Some(&self.pk_b), &mut pk, bs * SQ, pd, d, parallel);
+        }
 
         let mut v_anchors = vec![0.0f32; bs];
         let mut wps_override: Option<Vec<f32>> = None;
@@ -1177,15 +1243,49 @@ impl PawnNet {
                 let mut out = vec![0.0f32; bs * 8 * 3 * pd];
                 matmul_nt_ex(&r8, pku_w, Some(pku_b), &mut out, bs * 8, 3 * pd, d, parallel);
                 Some(out)
+            } else if let (Some(pku_q), Some(pku_b)) = (&v3.pk_under_q, &v3.pk_under_b) {
+                let mut r8 = vec![0.0f32; bs * 8 * d];
+                for bi in 0..bs {
+                    r8[bi * 8 * d..(bi + 1) * 8 * d]
+                        .copy_from_slice(&sq_slice[bi * SQ * d + 56 * d..bi * SQ * d + 64 * d]);
+                }
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    quantize_rows_avx512(&r8, bs * 8, d, pku_q.k_pad, &mut aq, &mut ascales);
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                unreachable!("pk_under_q only built when VNNI is available (x86_64)");
+                let mut out = vec![0.0f32; bs * 8 * 3 * pd];
+                matmul_quant_ex(&aq, &ascales, pku_q, &mut out, bs * 8, 3 * pd, d, parallel, Some(pku_b));
+                Some(out)
             } else {
                 None
             };
+            // The pk_under quantize overwrote the shared `aq` scratch;
+            // redo the square-token quantize for the action heads.
+            if v3.aq_q.is_some() {
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    let k_pad = v3.aq_q.as_ref().unwrap().k_pad;
+                    quantize_rows_avx512(sq_slice, bs * SQ, d, k_pad, &mut aq, &mut ascales);
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                unreachable!("aq_q only built when VNNI is available (x86_64)");
+            }
             let qd = v3.q_dim;
-            let mut aq = vec![0.0f32; bs * SQ * qd];
-            let mut ak = vec![0.0f32; bs * SQ * qd];
-            matmul_nt_ex(sq_slice, &v3.aq_w, Some(&v3.aq_b), &mut aq, bs * SQ, qd, d, parallel);
-            matmul_nt_ex(sq_slice, &v3.ak_w, Some(&v3.ak_b), &mut ak, bs * SQ, qd, d, parallel);
-            (pku, Some(aq), Some(ak), qd)
+            let mut aq_out = vec![0.0f32; bs * SQ * qd];
+            let mut ak_out = vec![0.0f32; bs * SQ * qd];
+            if let Some(q) = &v3.aq_q {
+                matmul_quant_ex(&aq, &ascales, q, &mut aq_out, bs * SQ, qd, d, parallel, Some(&v3.aq_b));
+            } else {
+                matmul_nt_ex(sq_slice, &v3.aq_w, Some(&v3.aq_b), &mut aq_out, bs * SQ, qd, d, parallel);
+            }
+            if let Some(q) = &v3.ak_q {
+                matmul_quant_ex(&aq, &ascales, q, &mut ak_out, bs * SQ, qd, d, parallel, Some(&v3.ak_b));
+            } else {
+                matmul_nt_ex(sq_slice, &v3.ak_w, Some(&v3.ak_b), &mut ak_out, bs * SQ, qd, d, parallel);
+            }
+            (pku, Some(aq_out), Some(ak_out), qd)
         } else {
             (None, None, None, 0)
         };
@@ -1193,6 +1293,16 @@ impl PawnNet {
         let sq_pd = SQ * pd;
         let sq_pku = 8 * 3 * pd;
         let sq_qd = SQ * q_dim;
+        prof.beat(11);
+        if prof.on {
+            const NAMES: [&str; 12] = ["embed", "norm1", "qkv", "split", "gab", "attn",
+                                       "proj", "norm2", "up", "swiglu", "down", "heads"];
+            let tot: u64 = prof.acc.iter().sum();
+            let parts: Vec<String> = NAMES.iter().enumerate()
+                .map(|(i, n)| format!("{n}={:.1}us", prof.acc[i] as f64 / 1000.0))
+                .collect();
+            eprintln!("[sections bs={bs}] {} sum={:.1}us", parts.join(" "), tot as f64 / 1000.0);
+        }
         (0..bs)
             .map(|bi| {
                 let val_logit = val_logits[bi];
@@ -1337,9 +1447,9 @@ fn gelu(x: f32) -> f32 {
     0.5 * x * (1.0 + erf_approx(x * std::f32::consts::FRAC_1_SQRT_2))
 }
 
-fn rms_norm_row(x: &[f32], w: &[f32], out: &mut [f32]) {
+fn rms_norm_row(x: &[f32], w: &[f32], out: &mut [f32], _use512: bool) {
     #[cfg(target_arch = "x86_64")]
-    if avx512f_available() {
+    if _use512 {
         unsafe { rms_norm512(x, w, out) };
         return;
     }
@@ -1354,6 +1464,21 @@ fn rms_norm_row(x: &[f32], w: &[f32], out: &mut [f32]) {
     }
 }
 
+/// 1/sqrt(ss/n + EPS) via rsqrt14 + 2 Newton iterations (rel err ~1e-7,
+/// vs exact sqrt+div). ~7k norm rows/forward pay sqrt/div throughput
+/// otherwise. v > 0 always (EPS floor).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn inv_rms512(ss: f32, n: f32) -> f32 {
+    use std::arch::x86_64::*;
+    let v = ss / n + EPS;
+    let mut r = _mm_cvtss_f32(_mm_rsqrt14_ss(_mm_setzero_ps(), _mm_set_ss(v)));
+    r = r * (1.5 - 0.5 * v * r * r);
+    r = r * (1.5 - 0.5 * v * r * r);
+    r
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx2,fma")]
 unsafe fn rms_norm512(x: &[f32], w: &[f32], out: &mut [f32]) {
@@ -1365,7 +1490,7 @@ unsafe fn rms_norm512(x: &[f32], w: &[f32], out: &mut [f32]) {
         // reduction order as the generic path below (bit-identical).
         let v = _mm512_loadu_ps(x.as_ptr());
         let ss = hsum512(_mm512_fmadd_ps(v, v, _mm512_setzero_ps()));
-        let inv_v = _mm512_set1_ps(1.0 / (ss / 16.0 + EPS).sqrt());
+        let inv_v = _mm512_set1_ps(inv_rms512(ss, 16.0));
         let r = _mm512_mul_ps(_mm512_mul_ps(v, inv_v), _mm512_loadu_ps(w.as_ptr()));
         _mm512_storeu_ps(out.as_mut_ptr(), r);
         return;
@@ -1380,7 +1505,7 @@ unsafe fn rms_norm512(x: &[f32], w: &[f32], out: &mut [f32]) {
     for &v in xc.remainder() {
         ss += v * v;
     }
-    let inv = 1.0 / (ss / n as f32 + EPS).sqrt();
+    let inv = inv_rms512(ss, n as f32);
     let inv_v = _mm512_set1_ps(inv);
     let mut oc = out.chunks_exact_mut(16);
     let mut wc = w.chunks_exact(16);
@@ -1392,6 +1517,109 @@ unsafe fn rms_norm512(x: &[f32], w: &[f32], out: &mut [f32]) {
     let (xr, wr, orr) = (xc.remainder(), wc.remainder(), oc.into_remainder());
     for ((&xv, &wv), ov) in xr.iter().zip(wr.iter()).zip(orr.iter_mut()) {
         *ov = xv * inv * wv;
+    }
+}
+
+/// RMSNorm over many rows, AVX512 version (loop inside the target-feature
+/// fn so per-row calls inline; same reason as `split_qkv512`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma")]
+unsafe fn rms_norm_rows512(x: &[f32], w: &[f32], out: &mut [f32], rows: usize, d: usize) {
+    for r in 0..rows {
+        rms_norm512(&x[r * d..(r + 1) * d], w, &mut out[r * d..(r + 1) * d]);
+    }
+}
+
+fn rms_norm_rows(x: &[f32], w: &[f32], out: &mut [f32], rows: usize, d: usize, use512: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if use512 {
+        unsafe { rms_norm_rows512(x, w, out, rows, d) };
+        return;
+    }
+    for r in 0..rows {
+        rms_norm_row(&x[r * d..(r + 1) * d], w, &mut out[r * d..(r + 1) * d], use512);
+    }
+}
+
+/// Split qkv [B, T, 3Hhd] -> q/k/v [B, H, T, hd] with QK-RMSNorm, AVX512
+/// version. Whole loop inside one target-feature fn so the per-head
+/// `rms_norm512` calls inline (they cannot inline into generic callers,
+/// which cost a call per row: 2*heads*tokens per layer).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma")]
+unsafe fn split_qkv512(
+    qkv: &[f32], qn_w: &[f32], kn_w: &[f32],
+    q: &mut [f32], k: &mut [f32], v: &mut [f32],
+    bs: usize, t_len: usize, h: usize, hd: usize, d: usize,
+) {
+    for bi in 0..bs {
+        for ti in 0..t_len {
+            let row = &qkv[(bi * t_len + ti) * 3 * d..(bi * t_len + ti + 1) * 3 * d];
+            for hi in 0..h {
+                let dst = ((bi * h + hi) * t_len + ti) * hd;
+                rms_norm512(&row[hi * hd..(hi + 1) * hd], qn_w, &mut q[dst..dst + hd]);
+                rms_norm512(&row[d + hi * hd..d + (hi + 1) * hd], kn_w, &mut k[dst..dst + hd]);
+                v[dst..dst + hd].copy_from_slice(&row[2 * d + hi * hd..2 * d + (hi + 1) * hd]);
+            }
+        }
+    }
+}
+
+/// Generic split dispatch (scalar fallback keeps per-row dispatch).
+fn split_qkv(
+    qkv: &[f32], qn_w: &[f32], kn_w: &[f32],
+    q: &mut [f32], k: &mut [f32], v: &mut [f32],
+    bs: usize, t_len: usize, h: usize, hd: usize, d: usize, use512: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if use512 {
+        unsafe { split_qkv512(qkv, qn_w, kn_w, q, k, v, bs, t_len, h, hd, d) };
+        return;
+    }
+    for bi in 0..bs {
+        for ti in 0..t_len {
+            let row = &qkv[(bi * t_len + ti) * 3 * d..(bi * t_len + ti + 1) * 3 * d];
+            for hi in 0..h {
+                let dst = ((bi * h + hi) * t_len + ti) * hd;
+                rms_norm_row(&row[hi * hd..(hi + 1) * hd], qn_w, &mut q[dst..dst + hd], use512);
+                rms_norm_row(&row[d + hi * hd..d + (hi + 1) * hd], kn_w, &mut k[dst..dst + hd], use512);
+                v[dst..dst + hd].copy_from_slice(&row[2 * d + hi * hd..2 * d + (hi + 1) * hd]);
+            }
+        }
+    }
+}
+
+/// ValueResidual blend `v = (1-lam)*v + lam*v0`, AVX512 version
+/// (separate muls + add: bit-identical to the scalar loop).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma")]
+unsafe fn vr_blend512(v: &mut [f32], v0: &[f32], lam: f32, one_m: f32) {
+    use std::arch::x86_64::*;
+    let lam_v = _mm512_set1_ps(lam);
+    let om_v = _mm512_set1_ps(one_m);
+    let mut vc = v.chunks_exact_mut(16);
+    let mut sc = v0.chunks_exact(16);
+    for (dv, sv) in (&mut vc).zip(&mut sc) {
+        let d = _mm512_loadu_ps(dv.as_ptr());
+        let s = _mm512_loadu_ps(sv.as_ptr());
+        let r = _mm512_add_ps(_mm512_mul_ps(om_v, d), _mm512_mul_ps(lam_v, s));
+        _mm512_storeu_ps(dv.as_mut_ptr(), r);
+    }
+    let (dt, st) = (vc.into_remainder(), sc.remainder());
+    for (d, &s) in dt.iter_mut().zip(st.iter()) {
+        *d = one_m * *d + lam * s;
+    }
+}
+
+fn vr_blend(v: &mut [f32], v0: &[f32], lam: f32, use512: bool) {
+    let one_m = 1.0 - lam;
+    #[cfg(target_arch = "x86_64")]
+    if use512 {
+        unsafe { vr_blend512(v, v0, lam, one_m) };
+        return;
+    }
+    for (dst, &src0) in v.iter_mut().zip(v0.iter()) {
+        *dst = one_m * *dst + lam * src0;
     }
 }
 
@@ -1500,6 +1728,22 @@ unsafe fn hsum_avx2(v: std::arch::x86_64::__m256) -> f32 {
 #[cfg(test)]
 thread_local! {
     static FORCE_NO_AVX512: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FORCE_NO_BF16: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test-only BF16 disable (parity tests measure the fp32 kernels exactly);
+/// always false in production builds.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn bf16_force_off() -> bool {
+    #[cfg(test)]
+    {
+        FORCE_NO_BF16.with(|f| f.get())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 #[inline]
@@ -1543,7 +1787,8 @@ unsafe fn exp512(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
     use std::arch::x86_64::*;
     let xc = _mm512_min_ps(_mm512_max_ps(x, _mm512_set1_ps(-87.3365)), _mm512_set1_ps(87.3365));
     let y = _mm512_mul_ps(xc, _mm512_set1_ps(std::f32::consts::LOG2_E));
-    let kf = _mm512_cvtepi32_ps(_mm512_cvtps_epi32(y));
+    let ki = _mm512_cvtps_epi32(y);
+    let kf = _mm512_cvtepi32_ps(ki);
     let r = _mm512_sub_ps(y, kf);
     let mut p = _mm512_set1_ps(0.00015403530393381606f32);
     p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.0013333558146428441f32));
@@ -1552,7 +1797,13 @@ unsafe fn exp512(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
     p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.2402265069591007f32));
     p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.6931471805599453f32));
     p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0));
-    _mm512_scalef_ps(p, kf)
+    // 2^k via exponent-bit construction instead of vscalefps (low throughput
+    // on Zen4): ki in [-126, 126] after clamping, so (ki+127) is a valid
+    // exponent field; the product p*2^k is exact-scaled, identical bits to
+    // scalef (single rounding of the same exact product).
+    let two_k = _mm512_castsi512_ps(_mm512_slli_epi32(
+        _mm512_add_epi32(ki, _mm512_set1_epi32(127)), 23));
+    _mm512_mul_ps(p, two_k)
 }
 
 /// In-place softmax exp over `scores[..]` (already max-subtracted by the
@@ -1591,7 +1842,12 @@ unsafe fn swiglu512(g: &[f32], u: &[f32], dst: &mut [f32]) {
     for ((gv, uv), dv) in (&mut gc).zip(&mut uc).zip(&mut dc) {
         let g = _mm512_loadu_ps(gv.as_ptr());
         let e = exp512(_mm512_sub_ps(zero, g));
-        let sig = _mm512_div_ps(one, _mm512_add_ps(one, e));
+        // sigmoid via rcp14 + 2 Newton iterations instead of divps (very
+        // low throughput on Zen4): rel err ~1e-7, far below exp512's ~1e-5.
+        let denom = _mm512_add_ps(one, e);
+        let mut sig = _mm512_rcp14_ps(denom);
+        sig = _mm512_mul_ps(sig, _mm512_fnmadd_ps(sig, denom, _mm512_set1_ps(2.0)));
+        sig = _mm512_mul_ps(sig, _mm512_fnmadd_ps(sig, denom, _mm512_set1_ps(2.0)));
         let r = _mm512_mul_ps(_mm512_mul_ps(g, sig), _mm512_loadu_ps(uv.as_ptr()));
         _mm512_storeu_ps(dv.as_mut_ptr(), r);
     }
@@ -1701,9 +1957,10 @@ unsafe fn qk_block512_wide<const MT: usize>(
             }
         }
     }
-    for r in 0..MT {
-        smax[r] = f32::NEG_INFINITY;
-    }
+    // Vector-max epilogue: track per-row maxima in registers across chunks
+    // (pad lanes are -inf after the mask_mov), one horizontal reduce per row
+    // at the end instead of one per chunk. Max is exact — bit-identical.
+    let mut amax = [neg_inf; MT];
     for ch in 0..nch {
         let tj0 = ch * 16;
         let rem = t_len - tj0;
@@ -1719,12 +1976,112 @@ unsafe fn qk_block512_wide<const MT: usize>(
             }
             a = _mm512_mask_mov_ps(neg_inf, mask, a);
             _mm512_mask_storeu_ps(scores.as_mut_ptr().add(r * t_len + tj0), mask, a);
-            let m = _mm512_reduce_max_ps(a);
-            if m > smax[r] {
-                smax[r] = m;
+            amax[r] = _mm512_max_ps(amax[r], a);
+        }
+    }
+    for r in 0..MT {
+        smax[r] = _mm512_reduce_max_ps(amax[r]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn avx512bf16_available() -> bool {
+    std::arch::is_x86_feature_detected!("avx512bf16")
+}
+
+/// Wide BF16 QK^T (`t_len <= 80`, hd even): same loop shape and epilogue as
+/// [`qk_block512_wide`] but the inner product runs on `vpdpbf16ps` over
+/// pre-packed bf16 word pairs (qwords `[t, hd/2]`, kwords `[hd/2, tp]`).
+/// Scores differ from the fp32 kernel by bf16 rounding (~0.4% relative) —
+/// deliberate approximation, gated on puzzle suites. Set `LINN_NO_BF16=1`
+/// to disable. Padding keys are zero words → zero contributions, exactly
+/// as fp32 zero-padded kpack.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bf16,avx2,fma")]
+unsafe fn qk_block512_bf16_wide<const MT: usize>(
+    qwords: &[u32], kwords: &[u32], bias: &[f32], t_len: usize, hd: usize, tp: usize,
+    scale: f32, ti0: usize, scores: &mut [f32], smax: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    debug_assert!(t_len <= 80 && hd % 2 == 0);
+    let has_bias = !bias.is_empty();
+    let scale_v = _mm512_set1_ps(scale);
+    let neg_inf = _mm512_set1_ps(f32::NEG_INFINITY);
+    let nch = t_len.div_ceil(16);
+    let cps = hd / 2;
+    let mut acc = [[_mm512_setzero_ps(); 5]; MT];
+    for cp in 0..cps {
+        let mut av: [__m512bh; MT] =
+            [std::mem::transmute(_mm512_setzero_si512()); MT];
+        for r in 0..MT {
+            let w = qwords[(ti0 + r) * cps + cp];
+            av[r] = std::mem::transmute(_mm512_set1_epi32(w as i32));
+        }
+        for ch in 0..nch {
+            let kv: __m512bh =
+                std::mem::transmute(_mm512_loadu_si512(kwords.as_ptr().add(cp * tp + ch * 16) as *const __m512i));
+            for r in 0..MT {
+                acc[r][ch] = _mm512_dpbf16_ps(acc[r][ch], av[r], kv);
             }
         }
     }
+    let mut amax = [neg_inf; MT];
+    for ch in 0..nch {
+        let tj0 = ch * 16;
+        let rem = t_len - tj0;
+        let mask: __mmask16 = if rem >= 16 { u16::MAX } else { ((1u32 << rem) - 1) as u16 };
+        for r in 0..MT {
+            let mut a = _mm512_mul_ps(acc[r][ch], scale_v);
+            let ti = ti0 + r;
+            if has_bias && ti < SQ {
+                let brem = SQ.saturating_sub(tj0).min(rem).min(16);
+                let bmask: __mmask16 = ((1u32 << brem) - 1) as u16;
+                let bv = _mm512_maskz_loadu_ps(bmask, bias.as_ptr().add(ti * SQ + tj0));
+                a = _mm512_add_ps(a, bv);
+            }
+            a = _mm512_mask_mov_ps(neg_inf, mask, a);
+            _mm512_mask_storeu_ps(scores.as_mut_ptr().add(r * t_len + tj0), mask, a);
+            amax[r] = _mm512_max_ps(amax[r], a);
+        }
+    }
+    for r in 0..MT {
+        smax[r] = _mm512_reduce_max_ps(amax[r]);
+    }
+}
+
+/// BF16 P@V over key pairs: `out[r][c] += p[r][2j]*V[2j][c] + p[r][2j+1]*V[2j+1][c]`
+/// via `vpdpbf16ps` (32 MACs/instr). `vwords` is `[pairs, hd]` u32 with
+/// word(c) = (bf16(V[2j][c]) lo, bf16(V[2j+1][c]) hi); `swords` is
+/// `[MT, pairs]` with word = (bf16(p[2j]*inv) lo, bf16(p[2j+1]*inv) hi).
+/// Requires t_len even and hd a multiple of 16 (caller dispatch).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bf16,avx2,fma")]
+unsafe fn pv_block512_bf16<const MT: usize>(
+    vwords: &[u32], swords: &[u32], pairs: usize, t_len: usize, hd: usize, d: usize,
+    ti0: usize, out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(pairs * 2, t_len);
+    let mut c0 = 0usize;
+    while c0 + 16 <= hd {
+        let mut acc = [_mm512_setzero_ps(); MT];
+        for p in 0..pairs {
+            let vv: __m512bh = std::mem::transmute(
+                _mm512_loadu_si512(vwords.as_ptr().add(p * hd + c0) as *const __m512i));
+            for r in 0..MT {
+                let pw: __m512bh =
+                    std::mem::transmute(_mm512_set1_epi32(swords[r * pairs + p] as i32));
+                acc[r] = _mm512_dpbf16_ps(acc[r], pw, vv);
+            }
+        }
+        for r in 0..MT {
+            _mm512_storeu_ps(out.as_mut_ptr().add((ti0 + r) * d + c0), acc[r]);
+        }
+        c0 += 16;
+    }
+    // hd % 16 == 0 is a dispatch precondition; no tail.
+    debug_assert_eq!(c0, hd);
 }
 
 /// P@V for a block of `MT` query rows: V vectors shared across the block,
@@ -1788,23 +2145,147 @@ unsafe fn pv_block512<const MT: usize>(
 /// sub-blocks; P@V runs in 8-row blocks so each V load serves 8 rows);
 /// `kpack` is caller scratch of `align16(t_len) * hd` floats holding K
 /// transposed to [hd, align16(t_len)] (zero-padded keys), rebuilt once
-/// per head.
+/// per head. `qwords`/`kwords` are caller scratch for the BF16 QK path
+/// (`[t_len, hd/2]` / `[hd/2, align16(t_len)]` u32 pairs), rebuilt per
+/// head from `q`/`kpack` when the BF16 kernel is dispatched.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx2,fma")]
+#[target_feature(enable = "avx512f,avx512bf16,avx2,fma")]
 unsafe fn attn_head_avx512(
     q: &[f32], k: &[f32], v: &[f32], bias: &[f32], t_len: usize, hd: usize, d: usize,
     scale: f32, scores: &mut [f32], out: &mut [f32], kpack: &mut [f32],
+    qwords: &mut [u32], kwords: &mut [u32], vwords: &mut [u32], swords: &mut [u32],
 ) {
     let tp = t_len.next_multiple_of(16);
-    // Transpose K into packed layout (once per head).
-    for tj in 0..t_len {
-        for c in 0..hd {
-            kpack[c * tp + tj] = k[tj * hd + c];
+    // Transpose K into packed layout (once per head). hd==16 takes 8x8
+    // ymm tiles; other head dims keep the scalar loop.
+    if hd == 16 {
+        use std::arch::x86_64::*;
+        let mut tj0 = 0usize;
+        while tj0 + 8 <= t_len {
+            for half in 0..2 {
+                let src = |i: usize| _mm256_loadu_ps(k.as_ptr().add((tj0 + i) * 16 + half * 8));
+                let (r0, r1, r2, r3, r4, r5, r6, r7) =
+                    (src(0), src(1), src(2), src(3), src(4), src(5), src(6), src(7));
+                let t0 = _mm256_unpacklo_ps(r0, r1);
+                let t1 = _mm256_unpackhi_ps(r0, r1);
+                let t2 = _mm256_unpacklo_ps(r2, r3);
+                let t3 = _mm256_unpackhi_ps(r2, r3);
+                let t4 = _mm256_unpacklo_ps(r4, r5);
+                let t5 = _mm256_unpackhi_ps(r4, r5);
+                let t6 = _mm256_unpacklo_ps(r6, r7);
+                let t7 = _mm256_unpackhi_ps(r6, r7);
+                let u0 = _mm256_shuffle_ps(t0, t2, 0x44);
+                let u1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+                let u2 = _mm256_shuffle_ps(t1, t3, 0x44);
+                let u3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+                let u4 = _mm256_shuffle_ps(t4, t6, 0x44);
+                let u5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+                let u6 = _mm256_shuffle_ps(t5, t7, 0x44);
+                let u7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+                let outs = [
+                    _mm256_permute2f128_ps(u0, u4, 0x20),
+                    _mm256_permute2f128_ps(u1, u5, 0x20),
+                    _mm256_permute2f128_ps(u2, u6, 0x20),
+                    _mm256_permute2f128_ps(u3, u7, 0x20),
+                    _mm256_permute2f128_ps(u0, u4, 0x31),
+                    _mm256_permute2f128_ps(u1, u5, 0x31),
+                    _mm256_permute2f128_ps(u2, u6, 0x31),
+                    _mm256_permute2f128_ps(u3, u7, 0x31),
+                ];
+                for (j, o) in outs.into_iter().enumerate() {
+                    _mm256_storeu_ps(kpack.as_mut_ptr().add((half * 8 + j) * tp + tj0), o);
+                }
+            }
+            tj0 += 8;
+        }
+        for tj in tj0..t_len {
+            for c in 0..hd {
+                kpack[c * tp + tj] = k[tj * hd + c];
+            }
+        }
+    } else {
+        for tj in 0..t_len {
+            for c in 0..hd {
+                kpack[c * tp + tj] = k[tj * hd + c];
+            }
         }
     }
     for tj in t_len..tp {
         for c in 0..hd {
             kpack[c * tp + tj] = 0.0;
+        }
+    }
+    // BF16 QK dispatch: requires even hd (word pairs), multiple-of-16 hd
+    // for the vectorized word builds, t_len<=80 (wide kernel), AVX512BF16,
+    // and no test-force-disable. Builds qwords from q rows and kwords from
+    // the fp32 kpack just built (convert + epi16 interleave per 16 keys).
+    static BF16_ENV_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let bf16_use = hd % 16 == 0 && t_len <= 80 && avx512bf16_available()
+        && !*BF16_ENV_OFF.get_or_init(|| std::env::var_os("LINN_NO_BF16").is_some())
+        && !bf16_force_off();
+    if bf16_use {
+        use std::arch::x86_64::*;
+        let cps = hd / 2;
+        for t in 0..t_len {
+            let mut c0 = 0usize;
+            while c0 + 16 <= hd {
+                let v = _mm512_loadu_ps(q.as_ptr().add(t * hd + c0));
+                let w: __m256i = std::mem::transmute(_mm512_cvtneps_pbh(v));
+                _mm256_storeu_si256(
+                    qwords.as_mut_ptr().add(t * cps + c0 / 2) as *mut __m256i, w);
+                c0 += 16;
+            }
+        }
+        for cp in 0..cps {
+            let mut tj0 = 0usize;
+            while tj0 + 16 <= tp {
+                let a: __m256i = std::mem::transmute(
+                    _mm512_cvtneps_pbh(_mm512_loadu_ps(kpack.as_ptr().add((2 * cp) * tp + tj0))));
+                let b: __m256i = std::mem::transmute(
+                    _mm512_cvtneps_pbh(_mm512_loadu_ps(kpack.as_ptr().add((2 * cp + 1) * tp + tj0))));
+                // Full epi16 interleave into 16 u32 words (64B = two stores):
+                // unpacklo/hi lanes hold [tj0..4 | tj8..12] / [tj4..8 | tj12..16];
+                // recombine per store as (lo_lane, hi_lane) pairs.
+                let lo = _mm256_unpacklo_epi16(a, b);
+                let hi = _mm256_unpackhi_epi16(a, b);
+                let w0 = _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(_mm256_castsi256_si128(lo)),
+                    _mm256_castsi256_si128(hi), 1);
+                let w1 = _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(_mm256_extracti128_si256(lo, 1)),
+                    _mm256_extracti128_si256(hi, 1), 1);
+                _mm256_storeu_si256(kwords.as_mut_ptr().add(cp * tp + tj0) as *mut __m256i, w0);
+                _mm256_storeu_si256(kwords.as_mut_ptr().add(cp * tp + tj0 + 8) as *mut __m256i, w1);
+                tj0 += 16;
+            }
+        }
+    }
+    // BF16 PV additionally needs even t_len (key pairs).
+    let bf16_pv = bf16_use && t_len % 2 == 0;
+    if bf16_pv {
+        // vwords[p][c] = word(bf16(V[2p][c]), bf16(V[2p+1][c])) — same
+        // convert+interleave as kwords, over c-chunks of 16.
+        use std::arch::x86_64::*;
+        let pairs = t_len / 2;
+        for p in 0..pairs {
+            let mut c0 = 0usize;
+            while c0 + 16 <= hd {
+                let a: __m256i = std::mem::transmute(
+                    _mm512_cvtneps_pbh(_mm512_loadu_ps(v.as_ptr().add((2 * p) * hd + c0))));
+                let b: __m256i = std::mem::transmute(
+                    _mm512_cvtneps_pbh(_mm512_loadu_ps(v.as_ptr().add((2 * p + 1) * hd + c0))));
+                let lo = _mm256_unpacklo_epi16(a, b);
+                let hi = _mm256_unpackhi_epi16(a, b);
+                let w0 = _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(_mm256_castsi256_si128(lo)),
+                    _mm256_castsi256_si128(hi), 1);
+                let w1 = _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(_mm256_extracti128_si256(lo, 1)),
+                    _mm256_extracti128_si256(hi, 1), 1);
+                _mm256_storeu_si256(vwords.as_mut_ptr().add(p * hd + c0) as *mut __m256i, w0);
+                _mm256_storeu_si256(vwords.as_mut_ptr().add(p * hd + c0 + 8) as *mut __m256i, w1);
+                c0 += 16;
+            }
         }
     }
     let mut ti0 = 0usize;
@@ -1819,7 +2300,14 @@ unsafe fn attn_head_avx512(
                 &mut scores[off * t_len..(off + 4) * t_len],
                 &mut smax[off..off + 4],
             );
-            if t_len <= 80 {
+            if bf16_use {
+                match sub {
+                    4 => qk_block512_bf16_wide::<4>(qwords, kwords, bias, t_len, hd, tp, scale, ti0 + off, sc_sub, sm_sub),
+                    3 => qk_block512_bf16_wide::<3>(qwords, kwords, bias, t_len, hd, tp, scale, ti0 + off, sc_sub, sm_sub),
+                    2 => qk_block512_bf16_wide::<2>(qwords, kwords, bias, t_len, hd, tp, scale, ti0 + off, sc_sub, sm_sub),
+                    _ => qk_block512_bf16_wide::<1>(qwords, kwords, bias, t_len, hd, tp, scale, ti0 + off, sc_sub, sm_sub),
+                }
+            } else if t_len <= 80 {
                 match sub {
                     4 => qk_block512_wide::<4>(q, kpack, bias, t_len, hd, tp, scale, ti0 + off, sc_sub, sm_sub),
                     3 => qk_block512_wide::<3>(q, kpack, bias, t_len, hd, tp, scale, ti0 + off, sc_sub, sm_sub),
@@ -1841,15 +2329,54 @@ unsafe fn attn_head_avx512(
             let sum = softmax_exp512(&mut scores[r * t_len..(r + 1) * t_len], smax[r]);
             inv[r] = 1.0 / sum;
         }
-        match mt {
-            8 => pv_block512::<8>(v, scores, &inv, t_len, hd, d, ti0, out),
-            7 => pv_block512::<7>(v, scores, &inv, t_len, hd, d, ti0, out),
-            6 => pv_block512::<6>(v, scores, &inv, t_len, hd, d, ti0, out),
-            5 => pv_block512::<5>(v, scores, &inv, t_len, hd, d, ti0, out),
-            4 => pv_block512::<4>(v, scores, &inv, t_len, hd, d, ti0, out),
-            3 => pv_block512::<3>(v, scores, &inv, t_len, hd, d, ti0, out),
-            2 => pv_block512::<2>(v, scores, &inv, t_len, hd, d, ti0, out),
-            _ => pv_block512::<1>(v, scores, &inv, t_len, hd, d, ti0, out),
+        if bf16_pv {
+            // Vectorized swords build: scaled scores -> bf16 pairs per row
+            // (16 scores = 8 pair-words per chunk; masked tail for t_len%16).
+            use std::arch::x86_64::*;
+            let pairs = t_len / 2;
+            for r in 0..mt {
+                let inv_v = _mm512_set1_ps(inv[r]);
+                let srow = &scores[r * t_len..(r + 1) * t_len];
+                let mut tj0 = 0usize;
+                while tj0 + 16 <= t_len {
+                    let v = _mm512_mul_ps(_mm512_loadu_ps(srow.as_ptr().add(tj0)), inv_v);
+                    let w: __m256i = std::mem::transmute(_mm512_cvtneps_pbh(v));
+                    _mm256_storeu_si256(
+                        swords.as_mut_ptr().add(r * pairs + tj0 / 2) as *mut __m256i, w);
+                    tj0 += 16;
+                }
+                if tj0 < t_len {
+                    let rem = t_len - tj0;
+                    let mask: __mmask16 = ((1u32 << rem) - 1) as u16;
+                    let v = _mm512_mul_ps(_mm512_maskz_loadu_ps(mask, srow.as_ptr().add(tj0)), inv_v);
+                    let w: __m256i = std::mem::transmute(_mm512_cvtneps_pbh(v));
+                    debug_assert_eq!(rem % 2, 0);
+                    let wmask: __mmask8 = ((1u32 << (rem / 2)) - 1) as u8;
+                    _mm256_mask_storeu_epi32(
+                        swords.as_mut_ptr().add(r * pairs + tj0 / 2) as *mut i32, wmask, w);
+                }
+            }
+            match mt {
+                8 => pv_block512_bf16::<8>(vwords, swords, pairs, t_len, hd, d, ti0, out),
+                7 => pv_block512_bf16::<7>(vwords, swords, pairs, t_len, hd, d, ti0, out),
+                6 => pv_block512_bf16::<6>(vwords, swords, pairs, t_len, hd, d, ti0, out),
+                5 => pv_block512_bf16::<5>(vwords, swords, pairs, t_len, hd, d, ti0, out),
+                4 => pv_block512_bf16::<4>(vwords, swords, pairs, t_len, hd, d, ti0, out),
+                3 => pv_block512_bf16::<3>(vwords, swords, pairs, t_len, hd, d, ti0, out),
+                2 => pv_block512_bf16::<2>(vwords, swords, pairs, t_len, hd, d, ti0, out),
+                _ => pv_block512_bf16::<1>(vwords, swords, pairs, t_len, hd, d, ti0, out),
+            }
+        } else {
+            match mt {
+                8 => pv_block512::<8>(v, scores, &inv, t_len, hd, d, ti0, out),
+                7 => pv_block512::<7>(v, scores, &inv, t_len, hd, d, ti0, out),
+                6 => pv_block512::<6>(v, scores, &inv, t_len, hd, d, ti0, out),
+                5 => pv_block512::<5>(v, scores, &inv, t_len, hd, d, ti0, out),
+                4 => pv_block512::<4>(v, scores, &inv, t_len, hd, d, ti0, out),
+                3 => pv_block512::<3>(v, scores, &inv, t_len, hd, d, ti0, out),
+                2 => pv_block512::<2>(v, scores, &inv, t_len, hd, d, ti0, out),
+                _ => pv_block512::<1>(v, scores, &inv, t_len, hd, d, ti0, out),
+            }
         }
         ti0 += mt;
     }
@@ -2430,6 +2957,9 @@ mod tests {
         if !avx512f_available() {
             return;
         }
+        // Exact-parity test: force the fp32 QK kernel (BF16 path has its
+        // own loose-tolerance test below).
+        FORCE_NO_BF16.with(|f| f.set(true));
         for &(t_len, hd) in &[(68usize, 32usize), (13, 20), (1, 16), (37, 48)] {
             let d = hd * 2;
             let mk = |seed: usize, n: usize| -> Vec<f32> {
@@ -2466,10 +2996,15 @@ mod tests {
                 }
                 let mut got = vec![0.0f32; t_len * d];
                 let mut kpack = vec![0.0f32; t_len.next_multiple_of(16) * hd];
+                let mut qwords = vec![0u32; t_len * (hd / 2).max(1)];
+                let mut kwords = vec![0u32; (hd / 2).max(1) * t_len.next_multiple_of(16)];
+                let mut vwords = vec![0u32; (t_len / 2).max(1) * hd];
+                let mut swords = vec![0u32; 8 * (t_len / 2).max(1)];
                 let mut scores = vec![0.0f32; 8 * t_len];
                 unsafe {
                     attn_head_avx512(&q, &k, &v, if use_bias { &bias } else { &[] },
-                                     t_len, hd, d, scale, &mut scores, &mut got, &mut kpack);
+                                     t_len, hd, d, scale, &mut scores, &mut got, &mut kpack,
+                                     &mut qwords, &mut kwords, &mut vwords, &mut swords);
                 }
                 for ti in 0..t_len {
                     for c in 0..hd {
@@ -2480,6 +3015,75 @@ mod tests {
                 }
             }
         }
+        FORCE_NO_BF16.with(|f| f.set(false));
+    }
+
+    /// BF16 QK path: loose tolerance vs scalar fp32 reference (bf16 rounding
+    /// is ~0.4% per element; attention outputs must stay within a few %).
+    #[test]
+    fn attn_head_bf16_close_to_scalar() {
+        if !avx512f_available() || !avx512bf16_available() {
+            return;
+        }
+        FORCE_NO_BF16.with(|f| f.set(false));
+        let (t_len, hd) = (68usize, 16usize);
+        let d = hd * 2;
+        let mk = |seed: usize, n: usize| -> Vec<f32> {
+            (0..n).map(|i| (((i * 11 + seed * 7) % 13) as f32) * 0.09 - 0.55).collect()
+        };
+        // q/k scaled ×3 so the softmax is sharp and score errors visible
+        // (near-uniform softmax would hide pairing bugs).
+        let (q, k, v) = (
+            mk(1, t_len * hd).iter().map(|x| x * 3.0).collect::<Vec<f32>>(),
+            mk(2, t_len * hd).iter().map(|x| x * 3.0).collect::<Vec<f32>>(),
+            mk(3, t_len * hd),
+        );
+        let bias: Vec<f32> = (0..SQ * SQ).map(|i| ((i * 3) % 7) as f32 * 0.05 - 0.15).collect();
+        let scale = (hd as f32).powf(-0.5);
+        let mut want = vec![0.0f32; t_len * d];
+        let mut sc = vec![0.0f32; t_len];
+        for ti in 0..t_len {
+            let mut smax = f32::NEG_INFINITY;
+            for tj in 0..t_len {
+                let mut s = dot_scalar(&q[ti * hd..(ti + 1) * hd], &k[tj * hd..(tj + 1) * hd]) * scale;
+                if ti < SQ && tj < SQ {
+                    s += bias[ti * SQ + tj];
+                }
+                sc[tj] = s;
+                smax = smax.max(s);
+            }
+            let mut sum = 0.0f32;
+            for s in &mut sc {
+                *s = (*s - smax).exp();
+                sum += *s;
+            }
+            for tj in 0..t_len {
+                let p = sc[tj] / sum;
+                for c in 0..hd {
+                    want[ti * d + c] += p * v[tj * hd + c];
+                }
+            }
+        }
+        let mut got = vec![0.0f32; t_len * d];
+        let mut kpack = vec![0.0f32; t_len.next_multiple_of(16) * hd];
+        let mut qwords = vec![0u32; t_len * (hd / 2)];
+        let mut kwords = vec![0u32; (hd / 2) * t_len.next_multiple_of(16)];
+        let mut vwords = vec![0u32; (t_len / 2) * hd];
+        let mut swords = vec![0u32; 8 * (t_len / 2)];
+        let mut scores = vec![0.0f32; 8 * t_len];
+        unsafe {
+            attn_head_avx512(&q, &k, &v, &bias, t_len, hd, d, scale,
+                             &mut scores, &mut got, &mut kpack, &mut qwords, &mut kwords,
+                             &mut vwords, &mut swords);
+        }
+        let mut maxdiff = 0.0f32;
+        for (g2, w2) in got.iter().zip(want.iter()) {
+            maxdiff = maxdiff.max((g2 - w2).abs() / (1.0 + w2.abs()));
+        }
+        // Synthetic uniform inputs + sharpish softmax amplify bf16 rounding
+        // to ~5%; a lane-pairing bug would be ~100%. Guard is for gross
+        // errors only — real-net drift is gated on puzzle suites.
+        assert!(maxdiff < 0.08, "bf16 attn max rel diff {maxdiff}");
     }
 
     fn pawn1_test_file(tag: &str, tensors: &[(&str, &[usize], &[f32])]) -> String {

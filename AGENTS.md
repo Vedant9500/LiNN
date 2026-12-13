@@ -50,9 +50,12 @@
   `LINN_D_NODES` caps student nodes. Mode C remains the default/champion.
 - PAWN forward is AVX512-heavy with measured gates
   (`docs/v4-flash-opt-2026-12-13.md`): wide-QK attention + PV-8 blocks,
-  exp2-poly exp512 (~1e-5 rel, not bit-exact), GAB templates/compress on
-  INT8 VNNI (fp32 copies freed at load when VNNI path runs;
-  `LINN_NO_INT8=1` = full fp32 fallback). v4 seq B=1 ~0.65 ms/eval.
+  BF16 QK/PV via dpbf16 (`LINN_NO_BF16=1` disables; hd%16==0, t_len≤80),
+  exp2-poly exp512 (~1e-5 rel, not bit-exact), GAB templates/compress +
+  pq/pk/aq/ak heads on INT8 VNNI (fp32 copies freed at load when VNNI
+  path runs; `LINN_NO_INT8=1` = full fp32 fallback). v4 seq B=1
+  ~0.52 ms/eval (~1920/s), v3/v2 ~1.42 ms. Section timers:
+  `LINN_SECTIONS=1` prints per-section µs per forward.
   Mode C is **single-threaded** (no `Threads` UCI option) — parallel
   search would need attn/norm sections parallelized for batched forwards
   first (B=8 par ≈ seq today).

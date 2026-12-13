@@ -79,7 +79,8 @@ const LINE: [&str; 21] = [
 fn main() {
     let only = std::env::args().nth(1);
     let want = |s: &str| only.as_deref().map_or(true, |o| o == s);
-    let net = match Model::load("nets/lily_v2.bin").expect("load net") {
+    let net_path = std::env::var("LINN_PROBE_NET").unwrap_or_else(|_| "nets/lily_v2.bin".to_string());
+    let net = match Model::load(&net_path).expect("load net") {
         Model::Pawn(p) => p,
         _ => panic!("pawn only"),
     };

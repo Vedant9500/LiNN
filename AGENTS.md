@@ -48,6 +48,14 @@
   `/mnt/games/lily_v3/runs/mini96-l6`, log `runs-mini96.log`) drops in via
   `LINN_D_STUDENT=1` with the mini net loaded as the engine net.
   `LINN_D_NODES` caps student nodes. Mode C remains the default/champion.
+- PAWN forward is AVX512-heavy with measured gates
+  (`docs/v4-flash-opt-2026-12-13.md`): wide-QK attention + PV-8 blocks,
+  exp2-poly exp512 (~1e-5 rel, not bit-exact), GAB templates/compress on
+  INT8 VNNI (fp32 copies freed at load when VNNI path runs;
+  `LINN_NO_INT8=1` = full fp32 fallback). v4 seq B=1 ~0.65 ms/eval.
+  Mode C is **single-threaded** (no `Threads` UCI option) — parallel
+  search would need attn/norm sections parallelized for batched forwards
+  first (B=8 par ≈ seq today).
 - Stockfish-vs-Lily watchable match (10-min rapid etc.):
   `scripts/stockfish_vs_lily.py` (stdlib web UI + UCI runner, see its
   `--help`). Defaults: Lily White, Stockfish 19 at the path above,

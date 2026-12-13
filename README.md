@@ -1,40 +1,30 @@
 # Lily
 
-A 3.16M-parameter transformer chess engine. Searchless, it solves 80.6% of the DeepMind 10,000 puzzles. With its own search, it solves 97.4%, and beats Blunder 8.5.5 by 65.1% at 10+0.1.
-
-Built from scratch in Rust and PyTorch, on one RTX 4060 laptop.
+A transformer chess engine built from scratch in Rust and PyTorch, on one RTX 4060 laptop. The champion net (v2, 3.16M parameters) solves 80.6% of the DeepMind 10,000 puzzles searchless and 97.4% with its own search, and beats Blunder 8.5.5 by 65.1% at 10+0.1. A 0.74M-parameter model (Flash, v4) gets most of the way there — 74.6% searchless, ~2,680 Elo — at half the eval cost.
 
 ![DeepMind puzzle results](assets/puzzle-results.svg)
 
 ## Results
 
-| Test | Result |
-| --- | --- |
-| DeepMind puzzles, searchless | 80.6% (8,056 / 10,000) |
-| DeepMind puzzles, Mode C, 400 evals | 97.4% (9,737 / 10,000) |
-| Blunder 8.5.5, 10+0.1, 86 games | 65.1% (48W / 22L / 16D), about 2,800 CCRL Blitz ballpark |
+| Net | Params | Puzzles, searchless | Puzzles, Mode C @400 | Hard-miss set (263) | Games |
+| --- | --- | --- | --- | --- | --- |
+| v2 — champion | 3.16M | 80.6% (8,056 / 10,000) | 97.4% (9,737 / 10,000) | 110 | ~2,800 ballpark: 65.1% vs Blunder 8.5.5 at 10+0.1 (86 games) |
+| v3 — experimental | 3.16M | 77.8% (7,776 / 10,000) | 97.6% (976 / 1,000) | 25 | ≈2,770 (anchored estimate) |
+| Flash v4 | 0.74M | 74.6% (7,456 / 10,000) | 96.5% (965 / 1,000) | 92 | ≈2,680 ±85 (anchored estimate) |
 
-Against a real engine, that Blunder match is the headline game result, not just the puzzle numbers above.
+Mode C counts for v3 and Flash are 1,000-puzzle subsets; v2's is the full 10,000. The hard-miss set is a held-out regression set of puzzles the champion originally missed. v3/Flash Elo comes from a fixed-node Stockfish ladder anchored to the Blunder match — see `docs/v4-flashlite-2026-12-13.md`. Against a real engine, that Blunder match is the headline game result, not just the puzzle numbers above.
 
-## Flash: the 0.74M-parameter model (2026-12-13)
+## The nets
 
-`nets/lily_v4_flash.bin` is a much smaller net — 742,795 parameters, 917K on disk — trained on 150M positions (Stockfish MultiPV plus an action-value slice, decontaminated puzzles and self-play). It is not the champion, but it gets most of the way there at a quarter of the size:
-
-| Test | Flash |
-| --- | --- |
-| DeepMind puzzles, searchless | 74.6% (7,456 / 10,000) |
-| DeepMind puzzles, Mode C, 400 evals | 96.5% (965 / 1,000 subset) |
-| Hard-miss regression set, Mode C, 400 evals | 92 / 263 (v2: 110, v3: 25) |
-| Inference, sequential batch 1 | ~0.9 ms/eval |
-| Games, equal clock vs v3 | ~2,680 Elo (±85, anchored estimate) |
-
-That Elo is ~90 below v3 at equal clock (fixed-node Stockfish ladder, flash at double the evals to match move time), so V2 stays champion — Flash wins on speed, size, and hard tactics. Full audit, gates, and method: `docs/v4-flashlite-2026-12-13.md`. Try it: `./target/release/uci --net=nets/lily_v4_flash.bin`
+- **v2 — champion (UCI default).** An 8-layer transformer over the 64 squares, with geometric attention bias and a bilinear policy head scoring all 4,096 from-to move pairs. Trained in one pass on Stockfish MultiPV evaluations, with win-probability targets. Still the strongest known Lily net in games.
+- **v3 — experimental.** Same size class as v2, with Dueling-Q and error heads built for Mode C. It solves fewer puzzles searchless than v2 and far fewer of the hard-miss set, and was never promoted — kept as the reference point the smaller models are measured against.
+- **Flash v4 — the small model.** 742,795 parameters (dim 96 × 7 layers), 917K on disk. Trained on 150M positions: Stockfish MultiPV plus an action-value slice, decontaminated puzzles and self-play, after a full audit fixed legality, contamination, and loss bugs in the pipeline. At ~0.9 ms/eval it searches fast, solves hard tactics better than v3 (92 vs 25 on the hard-miss set), and plays ~90 Elo below v3 at equal clock. Try it: `./target/release/uci --net=nets/lily_v4_flash.bin`
 
 ## What is unique
 
-- **A net that is already strong with no search.** An 8-layer transformer over the 64 squares, with geometric attention bias and a bilinear policy head scoring all 4,096 from-to move pairs. Trained in one pass on Stockfish MultiPV evaluations, with win-probability targets.
+- **A net that is already strong with no search.** Even the 0.74M Flash model picks the right move in 74.6% of puzzles from a single forward pass.
 - **Mode C search.** A persistent, batch-of-one PUCT search. The tree survives across moves, transpositions are linked, and solver proofs propagate with mate distance. The root move is picked by robust-Q. Its recursive-mean backup flipped the long-standing Nf6+ sacrifice blind spot.
-- **Guarded, and fast.** `cozy-chess` is ground truth for legality, with explicit repetition and fifty-move handling. Eval is about 1.73 ms at batch 1, with AVX-512 VNNI INT8 kernels.
+- **Guarded, and fast.** `cozy-chess` is ground truth for legality, with explicit repetition and fifty-move handling. Eval is ~1.9 ms at batch 1 for v2/v3 and ~0.9 ms for Flash, with AVX-512 VNNI INT8 kernels.
 
 ![How Lily picks a move](assets/how-it-works.svg)
 
@@ -55,6 +45,7 @@ Measure it yourself:
 
 ```sh
 ./target/release/infer nets/lily_v2.bin --bench
+./target/release/infer nets/lily_v4_flash.bin --bench
 ./target/release/puzzles_fast nets/lily_v2.bin <puzzles.csv> --mode=c --fast-budget=400
 scripts/fastchess-match.sh <opponent> <name> 50 10+0.1
 ```

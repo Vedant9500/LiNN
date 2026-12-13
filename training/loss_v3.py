@@ -232,6 +232,18 @@ def blend_wdl_targets(wdl_sf: torch.Tensor, wdl_game: torch.Tensor, sf_weight: f
     )
 
 
+def aux_mask_targets(masks_u8: torch.Tensor) -> torch.Tensor:
+    """(B, 4, 8) raw mask bytes -> (B, 64, 4) float bit targets.
+
+    View as u64 (LE) then shift by square index. Shifting the raw BYTES by
+    8*byte+j instead zeroes squares 8-63 (byte >> >=8 == 0) — that was a
+    shipped bug: aux targets were identically 0 above rank 1.
+    """
+    masks_i64 = masks_u8.contiguous().view(torch.int64).squeeze(-1)  # (B, 4)
+    shifts = torch.arange(64, device=masks_u8.device)
+    return ((masks_i64.unsqueeze(-1) >> shifts) & 1).transpose(1, 2).float()  # (B, 64, 4)
+
+
 def compute_losses_v3(
     model,
     raw_batch: torch.Tensor,
@@ -271,7 +283,9 @@ def compute_losses_v3(
     B = boards.shape[0]
     slots = tables.slot_range
     pv_mask = slots < num_pvs.to(torch.int32).unsqueeze(1)
-    scored_mask = (slots < num_scored.to(torch.int32).unsqueeze(1)) & (q_idx != IDX_PAD) & (q_cp > CP_PAD)
+    # q_cp > UNSCORED_NON_PV excludes both PAD (-32768) and unscored hinge slots (-32767);
+    # builders place unscored at >= num_scored today, but never trust the invariant.
+    scored_mask = (slots < num_scored.to(torch.int32).unsqueeze(1)) & (q_idx != IDX_PAD) & (q_cp > UNSCORED_NON_PV)
     hinge_mask = (q_cp == UNSCORED_NON_PV) & (q_idx != IDX_PAD) & (num_pvs.to(torch.int32).unsqueeze(1) >= 2)
 
     # Continuous regret weighting (strictly num_pvs >= 2; neutral 1.0 otherwise)
@@ -352,8 +366,7 @@ def compute_losses_v3(
     l_aux = torch.zeros((), device=pol.device, dtype=torch.float32)
     l_rep = torch.zeros((), device=pol.device, dtype=torch.float32)
     if want_aux and "aux_sq" in out:
-        sq_t = ((masks_u8.to(torch.int32).unsqueeze(-1) >> tables.bit_shifts) & 1) \
-            .reshape(B, 4, 64).transpose(1, 2).float()
+        sq_t = aux_mask_targets(masks_u8)  # (B, 64, 4)
         flag_t = ((flags_u8.to(torch.int32).unsqueeze(-1) >> tables.flag_shifts) & 1).float()
         al_sq = F.binary_cross_entropy_with_logits(out["aux_sq"].float(), sq_t)
         al_fl = F.binary_cross_entropy_with_logits(out["aux_flag"].float(), flag_t)

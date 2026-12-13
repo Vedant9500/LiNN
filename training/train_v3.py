@@ -117,6 +117,7 @@ class AsyncGPURingLoaderV2:
         self.cur_buf = 0
         self._buf_meta = [(0, 0, 0), (0, 0, 0)]
         self._prefetch_th: threading.Thread | None = None
+        self._fill_error: BaseException | None = None
 
         self.active_pass = self.pass_idx
         self.active_cursor = self.chunk_cursor
@@ -144,11 +145,24 @@ class AsyncGPURingLoaderV2:
             fi = int(self.pass_chunks[self.chunk_cursor, 0])
             off = int(self.pass_chunks[self.chunk_cursor, 1])
             self.chunk_cursor += 1
-            mv[j * cb:(j + 1) * cb] = os.pread(self.fds[fi], cb, off)
+            data = os.pread(self.fds[fi], cb, off)
+            if len(data) != cb:
+                raise IOError(f"short pread on chunk fi={fi} off={off}: {len(data)} != {cb}")
+            mv[j * cb:(j + 1) * cb] = data
+
+    def _fill_thread(self, buf_slot: int):
+        # Capture prefetch exceptions: join() alone would swallow them and
+        # training would silently continue on stale buffer contents.
+        try:
+            self._fill_buf(buf_slot)
+        except BaseException as e:  # noqa: BLE001 - re-raised in _swap_in
+            self._fill_error = e
 
     def _swap_in(self):
         if self._prefetch_th is not None:
             self._prefetch_th.join()
+            if self._fill_error is not None:
+                raise RuntimeError("ring-loader prefetch failed") from self._fill_error
         slot = self.cur_buf
         self.active_pass, self.active_cursor, self.active_ring_idx = self._buf_meta[slot]
         with torch.cuda.stream(self.copy_stream):
@@ -162,7 +176,8 @@ class AsyncGPURingLoaderV2:
 
         next_slot = 1 - slot
         self.cur_buf = next_slot
-        th = threading.Thread(target=self._fill_buf, args=(next_slot,), daemon=True)
+        self._fill_error = None
+        th = threading.Thread(target=self._fill_thread, args=(next_slot,), daemon=True)
         th.start()
         self._prefetch_th = th
 
@@ -457,6 +472,7 @@ def main():
                 epuz = puzzle_accuracy(ema_model, device=dev, path=args.puzzles, limit=None, batch=512)
                 res["ema_puzzles_acc"] = epuz["acc"]
                 ema_str += f" ema_puz={epuz['acc']*100:.2f}%"
+                ema_model.cfg.use_v3_heads = True  # restore before save (cfg is persisted)
             save_v3_checkpoint(ema_model, os.path.join(args.out, "ema_final.pt"), {"step": step, **res})
 
         print(

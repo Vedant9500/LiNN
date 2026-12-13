@@ -10,7 +10,8 @@
 
 use linn::prep_v2::{
     arg_flag, build_game_record_v2, exclusion_from_bag, exclusion_from_epd,
-    exclusion_from_puzzles, PvIn, RecordWriterV2,
+    exclusion_from_epd_canonical, exclusion_from_puzzles_canonical, exclusion_from_puzzles_list,
+    PvIn, RecordWriterV2,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -48,7 +49,7 @@ fn main() {
 
     let mut exclude = HashSet::new();
     if let Some(p) = arg_flag(&args, "--puzzles") {
-        exclude.extend(exclusion_from_puzzles(&p));
+        exclude.extend(exclusion_from_puzzles_list(&p));
     }
     if let Some(list) = arg_flag(&args, "--exclude-epd") {
         for p in list.split(',') {
@@ -66,6 +67,27 @@ fn main() {
     }
 
     let mut writer = RecordWriterV2::with_val_stride(&out_dir, val_pos, shard_pos, max_pos, exclude, 0);
+    {
+        let mut bk: HashSet<[u8; 66]> = HashSet::new();
+        if let Some(p) = arg_flag(&args, "--exclude-eval-canonical") {
+            for c in p.split(',') {
+                if !c.trim().is_empty() {
+                    bk.extend(exclusion_from_puzzles_canonical(c.trim()));
+                }
+            }
+        }
+        if let Some(p) = arg_flag(&args, "--exclude-epd-canonical") {
+            for c in p.split(',') {
+                if !c.trim().is_empty() {
+                    bk.extend(exclusion_from_epd_canonical(c.trim()));
+                }
+            }
+        }
+        if !bk.is_empty() {
+            println!("prep_v2_jsonl: board-key exclusions = {}", bk.len());
+            writer.set_exclude_boards(bk);
+        }
+    }
     let t0 = Instant::now();
     let mut read = 0u64;
     let mut bad = 0u64;
@@ -107,10 +129,10 @@ fn main() {
                     }
                 }
             }
-            let wdl_game = v.get("wdl_game").and_then(|x| x.as_u64()).unwrap_or(255) as u8;
-            let plies_left = v.get("plies_left").and_then(|x| x.as_u64()).unwrap_or(255) as u8;
-            let rep_state = v.get("rep_state").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
-            let source_id = v.get("source_id").and_then(|x| x.as_u64()).unwrap_or(2) as u8;
+            let wdl_game = v.get("wdl_game").and_then(|x| x.as_u64()).unwrap_or(255).min(255) as u8;
+            let plies_left = v.get("plies_left").and_then(|x| x.as_u64()).unwrap_or(255).min(255) as u8;
+            let rep_state = v.get("rep_state").and_then(|x| x.as_u64()).unwrap_or(0).min(255) as u8;
+            let source_id = v.get("source_id").and_then(|x| x.as_u64()).unwrap_or(2).min(255) as u8;
 
             match build_game_record_v2(fen, &pvs, &negs, wdl_game, plies_left, rep_state, source_id) {
                 Some((key, rec)) => {

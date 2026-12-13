@@ -342,7 +342,14 @@ def save_v3_checkpoint(m: PawnV3Transformer, path: str, extra: dict | None = Non
 
 def load_v3_checkpoint(path: str, device="cpu", stripped: bool = False) -> PawnV3Transformer:
     payload = torch.load(path, map_location=device, weights_only=True)
-    m = PawnV3Transformer(PawnV3Config(**payload["cfg"]))
+    cfg_d = dict(payload["cfg"])
+    # Older ema_final.pt saves persisted use_v3_heads=False (toggled for puzzle
+    # eval, never restored). The state dict is ground truth for head presence.
+    if "v_sf_bins.weight" in payload["sd"]:
+        cfg_d["use_v3_heads"] = True
+    if "aux_sq.weight" in payload["sd"]:
+        cfg_d["use_aux"] = True
+    m = PawnV3Transformer(PawnV3Config(**cfg_d))
     m.load_state_dict(payload["sd"], strict=False)
     if stripped:
         m.strip_aux_heads()

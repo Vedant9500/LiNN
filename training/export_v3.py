@@ -46,8 +46,15 @@ def main():
             "checkpoint does not contain Stage-1 v3 heads"
         )
         cfg_d["use_v3_heads"] = True
+        # Rust hard-codes EPS_ADV_V3 = 0.05 (pawn_net.rs); the binary carries no
+        # cfg, so a different training eps_adv would silently shift all Q wps.
+        assert abs(float(cfg_d.get("eps_adv", 0.05)) - 0.05) < 1e-9, (
+            f"eps_adv={cfg_d.get('eps_adv')} != 0.05 hard-coded in Rust loader"
+        )
     model = PawnV3Transformer(PawnV3Config(**cfg_d))
-    model.load_state_dict(payload["sd"], strict=False)
+    # strict: a missing tensor must fail loudly here, not export random weights
+    # that Rust then loads silently (truncated stack / dead underpromo head).
+    model.load_state_dict(payload["sd"], strict=True)
     if args.stage1:
         model.aux_sq = None
         model.aux_flag = None

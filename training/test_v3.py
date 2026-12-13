@@ -121,6 +121,8 @@ def test_underpromotion_and_dueling_bound():
 
 
 def test_loss_hinge_and_overfit_smoke():
+    # Seeded: unseeded init occasionally stalls above the 0.4x threshold.
+    torch.manual_seed(0)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     cfg = PawnV3Config(dim=64, layers=2, heads=2, gab=False, policy_dim=16, q_dim=16, backbone_bf16=False)
     model = PawnV3Transformer(cfg, use_triton_attn=False).to(dev)
@@ -230,6 +232,55 @@ def test_stage_a_split_vh_grad_scale_and_neg_pol():
     assert model.v_sf_bins.weight.grad is not None and model.v_sf_bins.weight.grad.abs().sum() > 0
 
 
+def test_aux_mask_targets_all_ranks():
+    # Regression: byte-shift extraction zeroed squares 8..63.
+    from loss_v3 import aux_mask_targets
+    m = torch.zeros((1, 4, 8), dtype=torch.uint8)
+    # mask0 bit40 (byte5 bit0), mask2 bit9 (byte1 bit1), mask3 bit63 (byte7 bit7), mask1 bit0
+    m[0, 0, 5] = 0b00000001
+    m[0, 2, 1] = 0b00000010
+    m[0, 3, 7] = 0b10000000
+    m[0, 1, 0] = 0b00000001
+    t = aux_mask_targets(m)
+    assert t.shape == (1, 64, 4)
+    assert float(t[0, 40, 0]) == 1.0 and float(t[0, 9, 2]) == 1.0
+    assert float(t[0, 63, 3]) == 1.0 and float(t[0, 0, 1]) == 1.0
+    assert float(t.sum()) == 4.0
+
+
+def test_unscored_slot_inside_num_scored_excluded():
+    # Regression: scored_mask used q_cp > CP_PAD (-32768), admitting UNSCORED (-32767)
+    # slots that sit inside num_scored (corrupt/legacy shards). They must be excluded.
+    torch.manual_seed(0)
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    cfg = PawnV3Config(dim=64, layers=2, heads=2, gab=False, policy_dim=16, q_dim=16, backbone_bf16=False)
+    model = PawnV3Transformer(cfg, use_triton_attn=False).to(dev)
+    loss_cfg = LossV3Config(mirror_aug=False, pol_include_negs=True, w_neg_pol=0.35)
+    tables = LossHelperTables(dev, cfg.n_hl_bins, cfg.hl_sigma_bins)
+
+    def make(num_scored, slot2_cp):
+        arr = np.zeros(8, dtype=REC_DT_V2)
+        arr["boards"][:, 12] = 1; arr["boards"][:, 4] = 6; arr["boards"][:, 60] = 12
+        arr["q_idx"][:] = IDX_PAD; arr["q_cp"][:] = CP_PAD
+        arr["q_idx"][:, 0] = 12 * 64 + 28; arr["q_cp"][:, 0] = 100
+        arr["q_idx"][:, 1] = 12 * 64 + 20; arr["q_cp"][:, 1] = 20
+        arr["q_idx"][:, 2] = 12 * 64 + 36; arr["q_cp"][:, 2] = slot2_cp
+        arr["v_cp"][:] = 100
+        arr["reply_idx"][:] = IDX_PAD
+        arr["wdl_game"][:] = 255
+        arr["num_pvs"][:] = 2
+        arr["num_scored"][:] = num_scored
+        arr["plies_left"][:] = 255
+        return torch.from_numpy(arr.view(np.uint8).reshape(8, 160)).to(dev)
+
+    with torch.no_grad():
+        _, m_bad = compute_losses_v3(model, make(3, -32767), loss_cfg, tables, aux_w=0.0, want_aux=False)
+        _, m_ok = compute_losses_v3(model, make(2, -32767), loss_cfg, tables, aux_w=0.0, want_aux=False)
+    # UNSCORED slot inside num_scored must not change q/pol losses vs excluding it by range.
+    assert abs(float(m_bad["q"]) - float(m_ok["q"])) < 1e-6
+    assert abs(float(m_bad["pol"]) - float(m_ok["pol"])) < 1e-6
+
+
 if __name__ == "__main__":
     test_rec_dt_v2_layout()
     test_game_result_order_and_missing_label()
@@ -239,4 +290,6 @@ if __name__ == "__main__":
     test_loss_hinge_and_overfit_smoke()
     test_chessbench_cp_pad_and_mlh_masking()
     test_stage_a_split_vh_grad_scale_and_neg_pol()
+    test_aux_mask_targets_all_ranks()
+    test_unscored_slot_inside_num_scored_excluded()
     print("ALL v3 TESTS PASSED")

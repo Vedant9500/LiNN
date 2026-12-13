@@ -219,16 +219,23 @@ pub fn uci_to_q_idx(uci: &str, flip: bool) -> Option<u16> {
     Some(((fi * 64 + ti) as u16) | (promo_code << 12))
 }
 
-pub fn move_to_q_idx(mv: &Move, board: &Board, flip: bool) -> u16 {
-    let mut fi = sq_idx(mv.from);
-    let mut ti = sq_idx(mv.to);
+/// King destination square for a cozy move: castling moves encode `to` as the
+/// rook square (king-takes-rook); normalize to the g/c-file destination.
+pub fn castle_dest_sq(mv: &Move, board: &Board) -> Square {
     if board.piece_on(mv.from) == Some(Piece::King)
         && board.piece_on(mv.to) == Some(Piece::Rook)
         && board.color_on(mv.to) == Some(board.side_to_move())
     {
-        let dest = if ti % 8 > fi % 8 { 6 } else { 2 };
-        ti = (fi / 8) * 8 + dest;
+        let dest_file = if (mv.to as u8) % 8 > (mv.from as u8) % 8 { 6 } else { 2 };
+        Square::index((((mv.from as u8) / 8) * 8 + dest_file) as usize)
+    } else {
+        mv.to
     }
+}
+
+pub fn move_to_q_idx(mv: &Move, board: &Board, flip: bool) -> u16 {
+    let mut fi = sq_idx(mv.from);
+    let mut ti = sq_idx(castle_dest_sq(mv, board));
     if flip {
         fi ^= 56;
         ti ^= 56;
@@ -278,13 +285,16 @@ pub fn encode_stm_score(cp: Option<i64>, mate: Option<i64>, flip: bool) -> Optio
     Some((clamped, cp_stm as f64, None))
 }
 
-fn fnv1a(s: &str) -> u64 {
-    let mut h: u64 = 0xCBF29CE484222325;
-    for b in s.bytes() {
+fn fnv1a_bytes(data: &[u8], mut h: u64) -> u64 {
+    for &b in data {
         h ^= b as u64;
         h = h.wrapping_mul(0x100000001B3);
     }
     h
+}
+
+fn fnv1a(s: &str) -> u64 {
+    fnv1a_bytes(s.as_bytes(), 0xCBF29CE484222325)
 }
 
 // ---------- attack tables / bitboard geometry (on raw u64 boards) ----------
@@ -470,6 +480,16 @@ fn legal_moves(board: &Board) -> Vec<Move> {
     out
 }
 
+/// Canonical q_idx set of all legal moves on `board` (STM-flipped if `flip`).
+/// Used to drop illegal PV/label moves instead of storing phantom targets
+/// (e.g. Chess960 king-takes-rook castling lines in the Lichess dump).
+fn legal_qidx_set(board: &Board, flip: bool) -> HashSet<u16> {
+    legal_moves(board)
+        .iter()
+        .map(|mv| move_to_q_idx(mv, board, flip))
+        .collect()
+}
+
 /// Build one 160-byte `REC_DT_V2` record from a FEN + its MultiPV list.
 pub fn build_record_v2(
     fen: &str,
@@ -530,6 +550,15 @@ pub fn build_record_v2(
             true
         }
     });
+    // Drop PV moves that are not legal here (corrupt lines, Chess960 castle
+    // encodings). Phantom targets silently poison policy/Q losses.
+    {
+        let legal_q = legal_qidx_set(&board, flip);
+        cands.retain(|c| legal_q.contains(&c.q_idx));
+        if cands.is_empty() {
+            return None;
+        }
+    }
     cands.truncate(MAX_PV_SLOTS);
     let num_pvs = cands.len();
     let all_legal = legal_moves(&board);
@@ -595,7 +624,7 @@ pub fn build_record_v2(
             gives_check |= 1u64 << sq_idx(mv.from);
             checking_moves.push(mv);
             let after_pieces = board_pieces(&after);
-            if attack_map(&after_pieces, opp_color) >> sq_idx(mv.to) & 1 == 1 {
+            if attack_map(&after_pieces, opp_color) >> sq_idx(castle_dest_sq(&mv, &board)) & 1 == 1 {
                 unsafe_check |= 1u64 << sq_idx(mv.from);
             }
         }
@@ -770,7 +799,7 @@ fn fill_board_aux_and_masks(
             gives_check |= 1u64 << sq_idx(mv.from);
             checking_moves.push(mv);
             let after_pieces = board_pieces(&after);
-            if attack_map(&after_pieces, opp_color) >> sq_idx(mv.to) & 1 == 1 {
+            if attack_map(&after_pieces, opp_color) >> sq_idx(castle_dest_sq(&mv, &board)) & 1 == 1 {
                 unsafe_check |= 1u64 << sq_idx(mv.from);
             }
         }
@@ -840,10 +869,10 @@ fn fill_board_aux_and_masks(
 }
 
 /// Build a `REC_DT_V2` record from ChessBench `(uci, win_prob)` pairs.
-/// - When `moves_wps.len() == 1` (shuffled single-pair shard): `v_cp = CP_PAD`,
-///   `num_pvs = 0`, `num_scored = 1`, `q_mask = 1`, `source_id = 1`.
-/// - When `moves_wps.len() >= 2` (grouped FEN): packs top-8 PVs (`0..num_pvs`)
-///   plus up to 4 worst/losing moves into `8..12` (`q_mask` bits set).
+/// Illegal moves are dropped; fewer than 2 distinct legal moves yields `None`
+/// (singleton rows carry no policy/value supervision — the v3 dead-row class).
+/// Otherwise packs top-8 PVs (`0..num_pvs`) plus up to 4 worst/losing moves
+/// into `8..12` (`q_mask` bits set).
 pub fn build_chessbench_record_v2(
     fen: &str,
     moves_wps: &[(String, f64)],
@@ -864,31 +893,34 @@ pub fn build_chessbench_record_v2(
         return None;
     }
     parsed.sort_by(|a, b| b.2.total_cmp(&a.2));
+    // Deduplicate same-move entries (keep highest win prob, first after sort).
+    // Reorganized per-position sources (e.g. chess-av-mates) can repeat a move.
+    {
+        let mut seen_qi: Vec<u16> = Vec::with_capacity(parsed.len());
+        parsed.retain(|p| {
+            if seen_qi.contains(&p.0) {
+                false
+            } else {
+                seen_qi.push(p.0);
+                true
+            }
+        });
+    }
+    // Drop illegal moves (never store phantom targets), then require >= 2
+    // distinct legal moves: a singleton row carries no policy/value
+    // supervision (the v3 dead-row class) and must not be emitted.
+    {
+        let legal_q = legal_qidx_set(&board, flip);
+        parsed.retain(|p| legal_q.contains(&p.0));
+    }
+    if parsed.len() < 2 {
+        return None;
+    }
 
     let mut rec = [0u8; REC_V2];
     let mut q_idx = [IDX_PAD; MAX_SLOTS];
     let mut q_cp = [CP_PAD; MAX_SLOTS];
     let mut q_mask: u16 = 0;
-
-    if parsed.len() == 1 {
-        let _ = fill_board_aux_and_masks(&board, None, "", 0, &mut rec);
-        q_idx[0] = parsed[0].0;
-        q_cp[0] = parsed[0].1;
-        q_mask = 1;
-        for i in 0..MAX_SLOTS {
-            rec[96 + 2 * i..98 + 2 * i].copy_from_slice(&q_idx[i].to_le_bytes());
-            rec[120 + 2 * i..122 + 2 * i].copy_from_slice(&q_cp[i].to_le_bytes());
-        }
-        rec[144..146].copy_from_slice(&CP_PAD.to_le_bytes());
-        rec[146..148].copy_from_slice(&q_mask.to_le_bytes());
-        rec[148..150].copy_from_slice(&IDX_PAD.to_le_bytes());
-        rec[154] = 255; // wdl_game unavailable
-        rec[156] = 0;   // num_pvs = 0 (no root policy)
-        rec[157] = 1;   // num_scored = 1
-        rec[158] = 1;   // source_id = 1 (ChessBench)
-        rec[159] = 255; // plies_left unavailable
-        return Some((pos_key(&board), rec));
-    }
 
     let best_mv = uci_to_cozy_move(&parsed[0].3, &board);
     let (_, _, reply_idx) = fill_board_aux_and_masks(&board, best_mv, "", 0, &mut rec);
@@ -975,6 +1007,14 @@ pub fn build_game_record_v2(
     cands.retain(|c| {
         if seen_qidx.contains(&c.q_idx) { false } else { seen_qidx.push(c.q_idx); true }
     });
+    // Drop illegal PV moves (phantom targets); legal set reused for hard_negs below.
+    let legal_q = legal_qidx_set(&board, flip);
+    cands.retain(|c| legal_q.contains(&c.q_idx));
+    if cands.is_empty() {
+        return None;
+    }
+    // seen_qidx must only contain kept PVs for the neg/hinge exclusion checks.
+    seen_qidx.retain(|q| legal_q.contains(q));
     cands.truncate(MAX_PV_SLOTS);
     let num_pvs = cands.len();
 
@@ -998,7 +1038,7 @@ pub fn build_game_record_v2(
         }
         let mv_norm = normalize_castle(uci, &board);
         if let Some(qi) = uci_to_q_idx(&mv_norm, flip) {
-            if !seen_qidx.contains(&qi) {
+            if legal_q.contains(&qi) && !seen_qidx.contains(&qi) {
                 seen_qidx.push(qi);
                 q_idx[slot] = qi;
                 q_cp[slot] = *neg_cp;
@@ -1009,17 +1049,27 @@ pub fn build_game_record_v2(
     }
     let num_scored = slot;
     if num_pvs >= 2 && slot < MAX_SLOTS {
+        // Deterministic Fisher-Yates over legal non-PV moves (same sampler as
+        // build_record_v2) — movegen-order fill biases hinge slots to early
+        // from-squares.
+        let mut non_pv: Vec<u16> = Vec::with_capacity(all_legal.len());
         for &mv in &all_legal {
-            if slot >= MAX_SLOTS {
-                break;
-            }
             let qi = move_to_q_idx(&mv, &board, flip);
-            if !seen_qidx.contains(&qi) {
-                seen_qidx.push(qi);
-                q_idx[slot] = qi;
-                q_cp[slot] = UNSCORED_NON_PV;
-                slot += 1;
+            if !seen_qidx.contains(&qi) && !non_pv.contains(&qi) {
+                non_pv.push(qi);
             }
+        }
+        let mut rng = fnv1a(fen) | 1;
+        let take = (MAX_SLOTS - slot).min(non_pv.len());
+        for i in 0..take {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let j = i + (rng as usize % (non_pv.len() - i));
+            non_pv.swap(i, j);
+            q_idx[slot] = non_pv[i];
+            q_cp[slot] = UNSCORED_NON_PV;
+            slot += 1;
         }
     }
     for i in 0..MAX_SLOTS {
@@ -1091,15 +1141,11 @@ pub fn bag_record_ranges(bytes: &[u8]) -> Result<Vec<(usize, usize)>, String> {
 }
 
 pub fn exclusion_from_bag(path: &str) -> HashSet<String> {
+    // Fail closed: a typo'd exclusion path must abort, never silently train
+    // on the eval set (the exact v3 contamination class).
     let mut set = HashSet::new();
-    let Ok(bytes) = std::fs::read(path) else {
-        eprintln!("prep_v2: cannot read bag {path}");
-        return set;
-    };
-    let Ok(ranges) = bag_record_ranges(&bytes) else {
-        eprintln!("prep_v2: bad bag index {path}");
-        return set;
-    };
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("prep_v2: cannot read bag {path}: {e}"));
+    let ranges = bag_record_ranges(&bytes).unwrap_or_else(|e| panic!("prep_v2: bad bag index {path}: {e}"));
     for (s, e) in ranges {
         if let Some((fen, _, _)) = decode_bag_action_value(&bytes[s..e]) {
             if let Some(b) = parse_board(fen) {
@@ -1120,18 +1166,17 @@ fn uci_play(b: &mut Board, uci: &str) -> bool {
 
 pub fn exclusion_from_puzzles(path: &str) -> HashSet<String> {
     let mut set = HashSet::new();
-    let Ok(f) = File::open(path) else {
-        eprintln!("prep_v2: cannot open puzzles {path}");
-        return set;
-    };
+    let f = File::open(path).unwrap_or_else(|e| panic!("prep_v2: cannot open puzzles {path}: {e}"));
     let mut lines = BufReader::new(f).lines();
-    let Some(Ok(header)) = lines.next() else { return set };
+    let header = lines
+        .next()
+        .and_then(|r| r.ok())
+        .unwrap_or_else(|| panic!("prep_v2: puzzles csv {path} has no readable header"));
     let cols: Vec<&str> = header.trim().split(',').collect();
     let fen_i = cols.iter().position(|c| *c == "FEN");
     let mv_i = cols.iter().position(|c| *c == "Moves");
     let (Some(fi), Some(mi)) = (fen_i, mv_i) else {
-        eprintln!("prep_v2: puzzles csv lacks FEN/Moves columns");
-        return set;
+        panic!("prep_v2: puzzles csv {path} lacks FEN/Moves columns (header: {header})");
     };
     for line in lines.flatten() {
         let parts: Vec<&str> = line.split(',').collect();
@@ -1150,12 +1195,105 @@ pub fn exclusion_from_puzzles(path: &str) -> HashSet<String> {
     set
 }
 
+/// Comma-separated list of puzzle CSVs (each with FEN/Moves columns).
+pub fn exclusion_from_puzzles_list(list: &str) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for p in list.split(',') {
+        let p = p.trim();
+        if !p.is_empty() {
+            set.extend(exclusion_from_puzzles(p));
+        }
+    }
+    set
+}
+
+/// Canonical 66-byte model-input key (boards + castle byte + ep byte) exactly
+/// as builders pack it into a record. Two absolute positions that differ only
+/// by color-swap + rank flip (canonical twins) share this key while their
+/// `pos_key`s differ — exclusion by canonical key closes that leak, which
+/// matters because the model only ever sees the canonical form.
+/// Duplicates builder logic on purpose; guarded by unit test
+/// `canonical_key_matches_builder_key`.
+pub fn canonical_key(b: &Board) -> [u8; 66] {
+    let flip = b.side_to_move() == Color::Black;
+    let stm = if flip { 1usize } else { 0usize };
+    let pieces = board_pieces(b);
+    let mut k = [0u8; 66];
+    for color in 0..2usize {
+        for piece in 0..6usize {
+            let token = (piece + 1 + if color == stm { 0 } else { 6 }) as u8;
+            let mut bb = pieces[color][piece];
+            while bb != 0 {
+                let s = bb.trailing_zeros() as usize;
+                k[s ^ if flip { 56 } else { 0 }] = token;
+                bb &= bb - 1;
+            }
+        }
+    }
+    let rights = |c: Color, short: bool| -> bool {
+        let r = b.castle_rights(c);
+        if short { r.short.is_some() } else { r.long.is_some() }
+    };
+    let opp = if flip { Color::White } else { Color::Black };
+    k[64] = (rights(b.side_to_move(), true) as u8)
+        | ((rights(b.side_to_move(), false) as u8) << 1)
+        | ((rights(opp, true) as u8) << 2)
+        | ((rights(opp, false) as u8) << 3);
+    k[65] = b.en_passant().map(|f| f as u8 + 1).unwrap_or(0);
+    k
+}
+
+/// Canonical-key exclusion set from a puzzles CSV (FEN + every solution ply).
+pub fn exclusion_from_puzzles_canonical(path: &str) -> HashSet<[u8; 66]> {
+    let mut set = HashSet::new();
+    let f = File::open(path).unwrap_or_else(|e| panic!("prep_v2: cannot open puzzles {path}: {e}"));
+    let mut lines = BufReader::new(f).lines();
+    let header = lines
+        .next()
+        .and_then(|r| r.ok())
+        .unwrap_or_else(|| panic!("prep_v2: puzzles csv {path} has no readable header"));
+    let cols: Vec<&str> = header.trim().split(',').collect();
+    let fen_i = cols.iter().position(|c| *c == "FEN");
+    let mv_i = cols.iter().position(|c| *c == "Moves");
+    let (Some(fi), Some(mi)) = (fen_i, mv_i) else {
+        panic!("prep_v2: puzzles csv {path} lacks FEN/Moves columns (header: {header})");
+    };
+    for line in lines.flatten() {
+        let parts: Vec<&str> = line.split(',').collect();
+        if parts.len() <= fi.max(mi) {
+            continue;
+        }
+        let Some(mut b) = parse_board(parts[fi]) else { continue };
+        set.insert(canonical_key(&b));
+        for mv in parts[mi].split_whitespace() {
+            if !uci_play(&mut b, mv) {
+                break;
+            }
+            set.insert(canonical_key(&b));
+        }
+    }
+    set
+}
+
+/// Canonical-key exclusion set from an EPD file (first 4 fields per line).
+pub fn exclusion_from_epd_canonical(path: &str) -> HashSet<[u8; 66]> {
+    let mut set = HashSet::new();
+    let f = File::open(path).unwrap_or_else(|e| panic!("prep_v2: cannot open epd {path}: {e}"));
+    for line in BufReader::new(f).lines().flatten() {
+        let t: Vec<&str> = line.split_whitespace().collect();
+        if t.len() < 4 {
+            continue;
+        }
+        if let Some(b) = parse_board(&t[..4].join(" ")) {
+            set.insert(canonical_key(&b));
+        }
+    }
+    set
+}
+
 pub fn exclusion_from_epd(path: &str) -> HashSet<String> {
     let mut set = HashSet::new();
-    let Ok(f) = File::open(path) else {
-        eprintln!("prep_v2: cannot open epd {path}");
-        return set;
-    };
+    let f = File::open(path).unwrap_or_else(|e| panic!("prep_v2: cannot open epd {path}: {e}"));
     for line in BufReader::new(f).lines().flatten() {
         let t: Vec<&str> = line.split_whitespace().collect();
         if t.len() < 4 {
@@ -1182,10 +1320,7 @@ pub fn arg_flag(args: &[String], name: &str) -> Option<String> {
 pub fn exclusion_from_v2_boards(path: &str) -> HashSet<[u8; 66]> {
     use std::io::Read;
     let mut set = HashSet::new();
-    let Ok(mut f) = File::open(path) else {
-        eprintln!("prep_v2: cannot open v2 bin {path}");
-        return set;
-    };
+    let mut f = File::open(path).unwrap_or_else(|e| panic!("prep_v2: cannot open v2 bin {path}: {e}"));
     let mut buf = [0u8; REC_V2];
     while f.read_exact(&mut buf).is_ok() {
         let mut k = [0u8; 66];
@@ -1206,6 +1341,7 @@ pub struct RecordWriterV2 {
     exclude: HashSet<String>,
     exclude_boards: HashSet<[u8; 66]>,
     val_keys: HashSet<String>,
+    train_hashes: HashSet<u64>,
     val_writer: Option<BufWriter<File>>,
     train_writer: Option<BufWriter<File>>,
     shard_idx: u64,
@@ -1243,6 +1379,7 @@ impl RecordWriterV2 {
             exclude,
             exclude_boards: HashSet::new(),
             val_keys: HashSet::new(),
+            train_hashes: HashSet::new(),
             val_writer: None,
             train_writer: None,
             shard_idx: 0,
@@ -1272,6 +1409,16 @@ impl RecordWriterV2 {
                 return false;
             }
         }
+        // Dedup on the canonical hash (boards, castle, ep), checked BEFORE
+        // val routing and inserted for BOTH branches: a canonical twin of a
+        // val row (color-swap + rank flip, different pos_key) must not land
+        // in train, and vice versa. Same pos_key always routes identically
+        // (fnv stride is per-key; the val quota only fills).
+        let th = fnv1a_bytes(&rec[150..152], fnv1a_bytes(&rec[..64], 0xCBF29CE484222325));
+        if self.train_hashes.contains(&th) {
+            self.skipped += 1;
+            return false;
+        }
         if self.val_written < self.val_pos && (fnv1a(key) % self.val_stride == 0) {
             if self.val_writer.is_none() {
                 self.val_writer = Some(BufWriter::with_capacity(
@@ -1281,9 +1428,11 @@ impl RecordWriterV2 {
             }
             self.val_writer.as_mut().unwrap().write_all(rec).unwrap();
             self.val_keys.insert(key.to_string());
+            self.train_hashes.insert(th);
             self.val_written += 1;
             return false;
         }
+        self.train_hashes.insert(th);
         if self.train_writer.is_none() || self.in_shard >= self.shard_pos {
             self.train_writer = Some(BufWriter::with_capacity(
                 1 << 20,
@@ -1376,13 +1525,14 @@ mod tests {
     #[test]
     fn chessbench_single_and_grouped_records() {
         let fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
-        let (_, r1) = build_chessbench_record_v2(fen, &[("e2e4".to_string(), 0.54)]).unwrap();
-        assert_eq!(rd_i16(&r1, 144), CP_PAD);
-        assert_eq!(r1[156], 0); // num_pvs
-        assert_eq!(r1[157], 1); // num_scored
-        assert_eq!(r1[158], 1); // source_id = ChessBench
-        assert_eq!(rd_u16(&r1, 146), 1); // q_mask bit 0 set
-        assert!(rd_i16(&r1, 120) > 0);
+        // Single distinct legal move -> None (dead-row class must not be emitted,
+        // including when dedup collapses a 2-identical-move group to one).
+        assert!(build_chessbench_record_v2(fen, &[("e2e4".to_string(), 0.54)]).is_none());
+        assert!(build_chessbench_record_v2(
+            fen,
+            &[("e2e4".to_string(), 0.54), ("e2e4".to_string(), 0.54)]
+        )
+        .is_none());
 
         // Grouped 10-move position -> top-8 PVs + 2 worst blunders in slots 8..10
         let moves: Vec<(String, f64)> = [
@@ -1428,5 +1578,82 @@ mod tests {
         opts.forced_max_legal = 2;
         let (_, rec) = build_record_v2(fen, 20, &pvs, &opts).unwrap();
         assert_eq!(rec[156], 1);
+    }
+
+    #[test]
+    fn chessbench_duplicate_moves_deduped() {
+        // Per-position reorganized sources can repeat a move with identical wp.
+        let fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        let moves: Vec<(String, f64)> = [
+            ("e2e4", 0.55), ("e2e4", 0.55), ("d2d4", 0.54), ("d2d4", 0.40),
+        ]
+        .iter()
+        .map(|(m, w)| (m.to_string(), *w))
+        .collect();
+        let (_, rec) = build_chessbench_record_v2(fen, &moves).unwrap();
+        assert_eq!(rec[156], 2); // num_pvs: e2e4 + d2d4 only
+        assert_eq!(rec[157], 2); // num_scored
+        assert_eq!(rd_i16(&rec, 120), rd_i16(&rec, 144)); // best cp == v_cp
+        assert!(rd_i16(&rec, 122) < rd_i16(&rec, 120));
+    }
+
+    #[test]
+    fn illegal_pv_moves_filtered() {
+        // e1h1 is not legal here (king e1, rook a1, no h1 rook): must be dropped,
+        // not stored as a phantom policy/Q target. (Chess960 castle lines in the
+        // Lichess dump hit exactly this path.)
+        let fen = "4k3/8/8/8/8/8/8/R3K3 w Q - 0 1";
+        let pvs = vec![
+            pv(Some(900), None, "e1h1", "e8d7"),
+            pv(Some(100), None, "a1a2", "e8d7"),
+            pv(Some(50), None, "e1e2", "e8d7"),
+        ];
+        let (_, rec) = build_record_v2(fen, 20, &pvs, &PrepOpts::default()).unwrap();
+        assert_eq!(rec[156], 2); // num_pvs after filtering
+        assert_eq!(rd_i16(&rec, 144), 100); // v_cp = best LEGAL move
+        assert_eq!(rd_u16(&rec, 96), 0 * 64 + 8); // a1a2 in slot 0
+    }
+
+    #[test]
+    fn canonical_key_matches_builder_key() {
+        for (fen, first, second) in [
+            ("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", "e2e4", "e7e5"),
+            ("r3k2r/8/8/8/8/8/8/4K3 b kq - 0 1", "e8h8", "e1d1"),
+            ("rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3", "e5d6", "e8e7"),
+        ] {
+            let board = parse_board(fen).unwrap();
+            let key = canonical_key(&board);
+            let pvs = vec![pv(Some(100), None, first, second)];
+            let (_, rec) = build_record_v2(fen, 20, &pvs, &PrepOpts::default()).unwrap();
+            assert_eq!(&rec[..64], &key[..64], "tokens differ for {fen}");
+            assert_eq!(rec[150], key[64], "castle differs for {fen}");
+            assert_eq!(rec[151], key[65], "ep differs for {fen}");
+        }
+    }
+
+    #[test]
+    fn canonical_twins_share_key() {
+        // Color-swap + rank-flip twins: different absolute positions, identical
+        // canonical model input. Canonical exclusion must catch both.
+        let a = parse_board("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1").unwrap();
+        let b = parse_board("4k3/4p3/8/8/8/8/8/4K3 b - - 0 1").unwrap();
+        assert_eq!(canonical_key(&a), canonical_key(&b));
+        assert_ne!(pos_key(&a), pos_key(&b)); // absolute keys differ: pos_key exclusion misses the twin
+    }
+
+    #[test]
+    fn writer_dedups_train_rows() {
+        let dir = std::env::temp_dir().join(format!("linn-writer-dedup-test-{}", std::process::id()));
+        let dir_s = dir.to_string_lossy().to_string();
+        let mut w = RecordWriterV2::with_val_stride(&dir_s, 0, 1000, 0, HashSet::new(), 0);
+        let fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1";
+        let pvs = vec![pv(Some(20), None, "e7e5", "g1f3")];
+        let (key, rec) = build_record_v2(fen, 20, &pvs, &PrepOpts::default()).unwrap();
+        w.write(&key, &rec);
+        w.write(&key, &rec);
+        assert_eq!(w.train_written, 1);
+        assert_eq!(w.skipped, 1);
+        w.finish();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

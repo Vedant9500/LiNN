@@ -4,7 +4,8 @@
 //!
 //! Usage:
 //!   prep_v2_parquet FILE.parquet [FILE.parquet ...] OUT_DIR
-//!                   [--puzzles puzzles.csv] [--exclude-epd a.epd,b.epd]
+//!                   [--puzzles puzzles.csv[,puzzles2.csv]] [--exclude-epd a.epd,b.epd]
+//!                   [--exclude-bag test_action_value.bag]
 //!                   [--max-pos 10000000] [--val-pos 200000] [--val-stride 0]
 //!                   [--shard-pos 2000000] [--min-depth 16] [--min-pvs 2]
 //!                   [--max-lines 0]
@@ -14,7 +15,8 @@ use arrow::array::{
     UInt8Array,
 };
 use linn::prep_v2::{
-    arg_flag, build_record_v2, exclusion_from_epd, exclusion_from_puzzles, exclusion_from_v2_boards,
+    arg_flag, build_record_v2, exclusion_from_bag, exclusion_from_epd, exclusion_from_epd_canonical,
+    exclusion_from_puzzles_canonical, exclusion_from_puzzles_list, exclusion_from_v2_boards,
     PrepOpts, PvIn, RecordWriterV2, REC_V2,
 };
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -66,11 +68,13 @@ impl FenAcc {
         let fen = std::mem::take(&mut self.fen);
         // Prefer MultiPV groups meeting `min_pvs` before deep single-PV entries;
         // `build_record_v2` enforces `min_pvs || forced_max_legal || low_pv_keep`.
+        // Among equal PV counts prefer MORE KNODES over nominal depth (a
+        // depth-30/1k-node line is weaker than depth-28/100M-nodes).
         let want_pvs = min_pvs.max(1);
         let (depth, _, pvs) = groups
             .into_iter()
             .filter(|(d, _, pvs)| *d >= min_depth && !pvs.is_empty())
-            .max_by_key(|(d, _, pvs)| (pvs.len() >= want_pvs, pvs.len().min(8), *d))?;
+            .max_by_key(|(d, k, pvs)| (pvs.len() >= want_pvs, pvs.len().min(8), *k, *d))?;
         Some((fen, depth, pvs))
     }
 
@@ -145,12 +149,19 @@ fn main() {
 
     let mut exclude = HashSet::new();
     if let Some(p) = arg_flag(&args, "--puzzles") {
-        exclude.extend(exclusion_from_puzzles(&p));
+        exclude.extend(exclusion_from_puzzles_list(&p));
     }
     if let Some(list) = arg_flag(&args, "--exclude-epd") {
         for p in list.split(',') {
             if !p.is_empty() {
                 exclude.extend(exclusion_from_epd(p.trim()));
+            }
+        }
+    }
+    if let Some(list) = arg_flag(&args, "--exclude-bag") {
+        for p in list.split(',') {
+            if !p.is_empty() {
+                exclude.extend(exclusion_from_bag(p.trim()));
             }
         }
     }
@@ -164,15 +175,36 @@ fn main() {
         exclude,
         val_stride,
     );
-    if let Some(v2p) = arg_flag(&args, "--exclude-v2") {
-        let mut bk = HashSet::new();
-        for p in v2p.split(',') {
-            if !p.trim().is_empty() {
-                bk.extend(exclusion_from_v2_boards(p.trim()));
+    {
+        // Board-key exclusions (canonical boards+castle+ep): legacy v2 boards,
+        // eval puzzle lines and EPD positions — canonical form, so color-swap
+        // twins of eval positions are excluded too.
+        let mut bk: HashSet<[u8; 66]> = HashSet::new();
+        if let Some(v2p) = arg_flag(&args, "--exclude-v2") {
+            for p in v2p.split(',') {
+                if !p.trim().is_empty() {
+                    bk.extend(exclusion_from_v2_boards(p.trim()));
+                }
             }
         }
-        println!("prep_v2_parquet: excluded v2 boards = {}", bk.len());
-        writer.set_exclude_boards(bk);
+        if let Some(p) = arg_flag(&args, "--exclude-eval-canonical") {
+            for c in p.split(',') {
+                if !c.trim().is_empty() {
+                    bk.extend(exclusion_from_puzzles_canonical(c.trim()));
+                }
+            }
+        }
+        if let Some(p) = arg_flag(&args, "--exclude-epd-canonical") {
+            for c in p.split(',') {
+                if !c.trim().is_empty() {
+                    bk.extend(exclusion_from_epd_canonical(c.trim()));
+                }
+            }
+        }
+        if !bk.is_empty() {
+            println!("prep_v2_parquet: board-key exclusions = {}", bk.len());
+            writer.set_exclude_boards(bk);
+        }
     }
     let t0 = Instant::now();
     let mut rows_read = 0u64;
@@ -285,4 +317,45 @@ fn main() {
         parse_none + writer.skipped
     );
     writer.finish();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pv() -> PvIn {
+        PvIn {
+            knodes: 0,
+            cp: Some(10),
+            mate: None,
+            first: "e2e4".to_string(),
+            second: String::new(),
+        }
+    }
+
+    #[test]
+    fn take_prefers_knodes_over_depth() {
+        let mut acc = FenAcc::default();
+        acc.fen = "FEN".to_string();
+        acc.groups = vec![
+            (30, 1_000, (0..8).map(|_| pv()).collect()),
+            (28, 100_000_000, (0..8).map(|_| pv()).collect()),
+        ];
+        let (fen, depth, pvs) = acc.take(16, 3).unwrap();
+        assert_eq!(fen, "FEN");
+        assert_eq!(depth, 28);
+        assert_eq!(pvs.len(), 8);
+    }
+
+    #[test]
+    fn take_prefers_meeting_min_pvs() {
+        let mut acc = FenAcc::default();
+        acc.fen = "FEN".to_string();
+        acc.groups = vec![
+            (40, 999_999_999, (0..5).map(|_| pv()).collect()),
+            (16, 1_000, (0..8).map(|_| pv()).collect()),
+        ];
+        let (_, depth, _) = acc.take(16, 8).unwrap();
+        assert_eq!(depth, 16);
+    }
 }

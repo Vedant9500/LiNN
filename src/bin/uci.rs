@@ -170,7 +170,7 @@ fn budget_for(p: &GoParams, stm_white: bool, ms_per_eval: f64) -> (usize, Option
         let remaining = if stm_white { p.wtime.unwrap_or(0) } else { p.btime.unwrap_or(0) };
         if p.movetime.is_some() || remaining > 0 {
             let budget_ms = clock_budget_ms(p, stm_white).max(5);
-            let nodes = (((budget_ms as f64 / ms_per_eval) as usize).max(8)).min(1 << 20);
+            let nodes = ((((budget_ms as f64 / ms_per_eval) * 4.0) as usize).max(8)).min(1 << 20);
             let deadline = Instant::now() + Duration::from_millis((budget_ms as f64 * 0.92) as u64).max(Duration::from_millis(5));
             return (nodes, Some(deadline));
         }
@@ -180,7 +180,14 @@ fn budget_for(p: &GoParams, stm_white: bool, ms_per_eval: f64) -> (usize, Option
         return (1usize << 62, None);
     }
     let budget_ms = clock_budget_ms(p, stm_white).max(5);
-    let nodes = ((budget_ms as f64 / ms_per_eval) as usize).max(8);
+    // Node budget is a soft estimate only — keep it generous so the
+    // deadline (92% of the allocation) is the binding stop. A tight
+    // budget silently undershoots the intended think time whenever
+    // the rolling ms/eval estimate lags reality (fast net and/or
+    // Threads>1: Flash T=4 runs ~0.14ms/eval, far below the initial
+    // 1.0ms/eval guess — `go movetime 1000` stopped at ~0.25s on
+    // budget alone instead of thinking ~0.92s).
+    let nodes = (((budget_ms as f64 / ms_per_eval) * 4.0) as usize).max(8);
     let deadline = Instant::now() + Duration::from_millis((budget_ms as f64 * 0.92) as u64).max(Duration::from_millis(5));
     (nodes, Some(deadline))
 }
@@ -205,7 +212,7 @@ fn main() {
     let mut always_esc_opt: Option<bool> = None;
     let mut search_mode: String = std::env::var("LINN_SEARCH").unwrap_or_else(|_| "c".to_string());
     let mut threads: usize = std::env::var("LINN_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-    let mut ms_per_eval: f64 = 2.6;
+    let mut ms_per_eval: f64 = 1.0; // initial guess; EMA below converges fast, deadline caps clock play regardless
     let stats_on = std::env::var_os("LINN_UCI_STATS").is_some();
     let mut net_ref: Option<&'static PawnNet> = None;
     let mut ctx: Option<EvalCtx<'static>> = None;
@@ -506,7 +513,9 @@ fn main() {
                 };
                 if outcome.evals_delta > 0 {
                     let inst = outcome.elapsed_ms / outcome.evals_delta as f64;
-                    ms_per_eval = (0.7 * ms_per_eval + 0.3 * inst).clamp(0.6, 12.0);
+                    // Floor must stay below fast-net/threaded rates
+                    // (Flash T=4 ~0.14ms/eval) or budgets undershoot.
+                    ms_per_eval = (0.7 * ms_per_eval + 0.3 * inst).clamp(0.05, 12.0);
                 }
                 if stats_on {
                     let (tn, trv, pvd) = outcome.ctx.c_tree.as_ref()
@@ -595,7 +604,7 @@ mod tests {
         let p = parse_go(&["mate", "3", "wtime", "60000", "btime", "60000"]);
         let (nodes, deadline) = budget_for(&p, true, 2.0);
         assert!(deadline.is_some(), "mate+clock must carry a deadline");
-        assert!(nodes <= 2000, "mate+clock nodes should follow the clock allocation, got {nodes}");
+        assert!(nodes >= 4000 && nodes <= 1 << 20, "mate+clock nodes generous overestimate (deadline binds), got {nodes}");
 
         let p2 = parse_go(&["mate", "3"]);
         let (nodes2, deadline2) = budget_for(&p2, true, 2.0);
@@ -617,5 +626,20 @@ mod tests {
         assert_eq!(p.searchmoves, vec!["a2a3".to_string(), "e2e4".to_string()]);
         assert_eq!(p.wtime, Some(1000));
         assert_eq!(p.btime, Some(2000));
+    }
+
+    #[test]
+    fn movetime_budget_is_deadline_bound() {
+        // `go movetime 1000` at the old 0.6ms/eval learning floor gave
+        // 1666 evals (~0.25s of Flash T=4 search). The node budget must
+        // be a generous overestimate so the 92% deadline binds instead.
+        let p = parse_go(&["movetime", "1000"]);
+        let (nodes, deadline) = budget_for(&p, true, 0.6);
+        assert!(nodes >= 6000, "nodes={nodes}");
+        let d = deadline.expect("movetime must set a deadline");
+        let remain = d.duration_since(std::time::Instant::now());
+        assert!(remain <= std::time::Duration::from_millis(920)
+            && remain > std::time::Duration::from_millis(800),
+            "deadline ~920ms out, got {remain:?}");
     }
 }

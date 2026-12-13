@@ -1,0 +1,18 @@
+lily_v4_flash.bin — LiNN v4 FlashLite, Stage-1 PAWN2 INT8 export (742,795 params, 917K)
+Source: /mnt/games/lily_v4flash/runs/full1-tail/ema_final.pt (150M-pos main run +
+10k-step LR 0.05->0 cooldown tail; tail EMA beat pre-tail main by a nose).
+Config: dim96 L7 H6 mlp1.5 gab16/think4/policy32/q32, split_vh=False, eps_adv=0.05.
+Export: training/export_v3.py --stage1 --int8 (strict load + eps_adv assert).
+Data: HF-110M + chess-av-mates 40.7M + puzzles-clean x6 + selfplay-clean x2
+(151M eff. rows; audits for legality/contamination in docs/v4-flashlite-2026-12-13.md).
+Pre-tail main checkpoint preserved at /mnt/games/lily_v4flash/runs/full1-backup-main/.
+SHA256 in lily_v4_flash.bin.sha256. nets/*.bin is gitignored: local-only file.
+Select via UCI `Net` option / LINN_NET / --net=nets/lily_v4_flash.bin.
+
+Rust gates (2026-12-13): infer seq B=1 0.88 ms (v3/v2 1.89-1.90 ms);
+searchless s1 full-10k 74.56% (v3 77.76%, v2 80.65%); puzzles-1000 ModeC@400 965
+(v3 976); hard-misses263 ModeC@400 92/263 (v3 25, v2 110).
+Elo (match_fast ModeC vs SF19 fixed nodes, equal-clock: flash@800 vs v3@400):
+delta -89 +-43 pooled over SF2500/SF5000 tiers => ~2680 +-85 Blitz-equiv
+anchored on v3~=2770 (Blunder n=86). Below v3 at equal clock; wins on speed,
+size and hard tactics. NOT the UCI default (v2 remains champion).

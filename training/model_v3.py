@@ -41,6 +41,9 @@ class PawnV3Config:
     hl_sigma_bins: float = 0.75
     eps_adv: float = 0.05
     use_v3_heads: bool = True
+    # Stage A / v4 bottleneck & anchoring options (default off for v3 parity)
+    split_vh: bool = False
+    q_anchor_grad_scale: float = 0.0
 
 
 class RMSNorm(nn.Module):
@@ -157,6 +160,14 @@ class PawnV3Transformer(nn.Module):
 
         if cfg.use_v3_heads:
             self.pk_under = nn.Linear(d, 3 * cfg.policy_dim)
+            if cfg.split_vh:
+                self.v_wdl_in = nn.Linear(d, 64)
+                self.v_err_in = nn.Linear(d, 64)
+                self.v_mlh_in = nn.Linear(d, 64)
+            else:
+                self.v_wdl_in = None
+                self.v_err_in = None
+                self.v_mlh_in = None
             self.v_sf_bins = nn.Linear(64, cfg.n_hl_bins)
             self.v_wdl = nn.Linear(64, 3)
             self.err_head = nn.Linear(64, 1)
@@ -171,6 +182,9 @@ class PawnV3Transformer(nn.Module):
             )
         else:
             self.pk_under = None
+            self.v_wdl_in = None
+            self.v_err_in = None
+            self.v_mlh_in = None
             self.v_sf_bins = None
             self.v_wdl = None
             self.err_head = None
@@ -197,6 +211,9 @@ class PawnV3Transformer(nn.Module):
         self.rep_q = None
         self.rep_k = None
         self.pk_under = None
+        self.v_wdl_in = None
+        self.v_err_in = None
+        self.v_mlh_in = None
         self.v_sf_bins = None
         self.v_wdl = None
         self.err_head = None
@@ -206,6 +223,7 @@ class PawnV3Transformer(nn.Module):
         self.promo_q = None
         self.cfg.use_aux = False
         self.cfg.use_v3_heads = False
+        self.cfg.split_vh = False
 
     def forward_backbone(self, boards, aux):
         B = boards.shape[0]
@@ -227,7 +245,14 @@ class PawnV3Transformer(nn.Module):
         qd = self.cfg.q_dim
         v_sf_probs = F.softmax(v_sf_logits.float(), dim=-1)
         wp_sf_hat = (v_sf_probs * self.hl_centers.to(v_sf_probs.dtype)).sum(-1)
-        v_anchor = torch.logit(wp_sf_hat.clamp(1e-4, 1.0 - 1e-4)).detach().unsqueeze(-1)
+        v_anchor_raw = torch.logit(wp_sf_hat.clamp(1e-4, 1.0 - 1e-4)).unsqueeze(-1)
+        gs = getattr(self.cfg, "q_anchor_grad_scale", 0.0)
+        if gs <= 0.0:
+            v_anchor = v_anchor_raw.detach()
+        elif gs >= 1.0:
+            v_anchor = v_anchor_raw
+        else:
+            v_anchor = gs * v_anchor_raw + (1.0 - gs) * v_anchor_raw.detach()
 
         safe_idx = q_idx.masked_fill(q_idx == 65535, 0)
         sq_pair = safe_idx & 0x0FFF
@@ -278,12 +303,15 @@ class PawnV3Transformer(nn.Module):
 
             out = {"pol": pol, "val": val}
             if self.v_sf_bins is not None:
+                vh_wdl = F.gelu(self.v_wdl_in(xn_th)) if getattr(self, "v_wdl_in", None) is not None else vh
+                vh_err = F.gelu(self.v_err_in(xn_th)) if getattr(self, "v_err_in", None) is not None else vh
+                vh_mlh = F.gelu(self.v_mlh_in(xn_th)) if getattr(self, "v_mlh_in", None) is not None else vh
                 v_sf_logits = self.v_sf_bins(vh)
                 out["v_sf_bins"] = v_sf_logits
-                out["v_wdl"] = self.v_wdl(vh)
-                out["err"] = self.err_head(vh).squeeze(-1)
+                out["v_wdl"] = self.v_wdl(vh_wdl)
+                out["err"] = self.err_head(vh_err).squeeze(-1)
                 if self.mlh_head is not None:
-                    out["mlh"] = F.softplus(self.mlh_head(vh).squeeze(-1))
+                    out["mlh"] = F.softplus(self.mlh_head(vh_mlh).squeeze(-1))
                 if q_idx is not None and self.aq is not None:
                     q_logits, wp_sf_hat = self.forward_q_slots(xn_sq, v_sf_logits, q_idx)
                     out["q_logits"] = q_logits

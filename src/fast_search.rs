@@ -1250,15 +1250,20 @@ struct NodeC {
     // the classic visit-mean. See `recompute_q_backed_c`.
     q_backed: f32,
     q_backed_valid: bool,
+    /// Two-slot neural killer cache (Stage B0 Sibling Refutation Transfer):
+    /// opponent reply moves that refuted a child subtree under this node
+    /// (`Q` surge >= 0.12 over raw leaf eval at N >= 8) so newly expanded
+    /// sibling children give those legal replies a prior floor immediately.
+    refute_mvs: [Option<Move>; 2],
     edges: Vec<EdgeC>,
 }
 
 impl NodeC {
     fn new(board: Board) -> Self {
-        // Node identity hash ignores the EP file (Bug 6a): positions link
-        // when `same_position` holds (placement/side/castling + effective
-        // EP), regardless of halfmove/fullmove clocks or uncapturable EP.
-        let hash = board.hash_without_ep();
+        // Node identity hash uses effective EP (Stage B0 fix): positions
+        // link when `same_position` holds (placement/side/castling + legal
+        // EP), preventing aliasing and false DAG cycles on legal EP squares.
+        let hash = crate::board::effective_ep_hash(&board);
         let legal = legal_moves(&board);
         let mut terminal_wp01 = terminal_wp_stm(&board, &legal);
         // Pure fifty-move is NOT intrinsic to the node: with clock-insensitive
@@ -1277,7 +1282,8 @@ impl NodeC {
         let q_backed_init = solver.wp01().or(terminal_wp01).unwrap_or(0.5);
         Self { board, hash, legal, expanded: false, eval_wp: None, err_hat: 0.0, terminal_wp01,
                mate1: false, solver, visits: 0, value_sum: 0.0,
-               q_backed: q_backed_init, q_backed_valid: false, edges: Vec::new() }
+               q_backed: q_backed_init, q_backed_valid: false,
+               refute_mvs: [None, None], edges: Vec::new() }
     }
     /// Current stm win-prob estimate: backed-up mean if visited, else the
     /// raw NN value (or exact terminal/solver value).
@@ -1586,6 +1592,12 @@ pub struct SearchCOptions {
     /// principal opponent nodes are where forcing dilutes values most).
     /// Env `LINN_C_OPP_TACT_MINDEPTH`.
     pub opp_tact_min_depth: usize,
+    /// Stage B0 Sibling Refutation Transfer ("neural killers"): prior floor
+    /// granted on newly expanded sibling children for surprise refutations
+    /// discovered under another sibling of the same parent (0.0 disables).
+    pub sibling_refute_floor: f32,
+    /// Stage B0 subtree-wide BFS visit decay on tree reuse (false = root only).
+    pub subtree_decay: bool,
 }
 
 impl Default for SearchCOptions {
@@ -1600,7 +1612,8 @@ impl Default for SearchCOptions {
                recursive_backup: true, backup_beta: 0.0,
                pv_inject: false, pv_inject_cp: 100, pv_inject_ab_nodes: 200_000, pv_inject_pst_pct: 25,
                policy_temp: 1.0, cpuct_log_factor: 0.0,
-               opp_tact_floor_k: 0, opp_tact_min_node_visits: 64, opp_tact_min_depth: 2 }
+               opp_tact_floor_k: 0, opp_tact_min_node_visits: 64, opp_tact_min_depth: 2,
+               sibling_refute_floor: 0.0, subtree_decay: false }
     }
 }
 
@@ -1653,7 +1666,7 @@ fn expand_node_c(
     }
     if tree.nodes[idx].legal.len() == 1 {
         let mv = tree.nodes[idx].legal[0];
-        let ch = play(&tree.nodes[idx].board, mv).hash_without_ep();
+        let ch = crate::board::effective_ep_hash(&play(&tree.nodes[idx].board, mv));
         tree.nodes[idx].edges = vec![EdgeC { mv, prior: 1.0, q_init: None, visits: 0, w: 0.0, w2: 0.0, child: None, rank: 0, child_hash: ch, tactical: false }];
         tree.nodes[idx].expanded = true;
         stats.expansions += 1;
@@ -1697,7 +1710,7 @@ fn expand_node_c(
                 mv, prior: p,
                 q_init: ev.q_wps.as_ref().map(|qs| qs[i]),
                 visits: 0, w: 0.0, w2: 0.0, child: None,
-                rank: ranks[i], child_hash: cb.hash_without_ep(),
+                rank: ranks[i], child_hash: crate::board::effective_ep_hash(&cb),
                 tactical: in_check(&cb) || queen_adj_king,
             }
         })
@@ -2056,14 +2069,14 @@ fn recompute_solver_c(tree: &mut CTree, idx: usize, opts: &SearchCOptions) {
 fn create_child_c(tree: &mut CTree, parent: usize, ei: usize) -> usize {
     let mv = tree.nodes[parent].edges[ei].mv;
     let board = play(&tree.nodes[parent].board, mv);
-    if let Some(&ci) = tree.table.get(&board.hash_without_ep()) {
+    let hash = crate::board::effective_ep_hash(&board);
+    if let Some(&ci) = tree.table.get(&hash) {
         if tree.nodes[ci].board.same_position(&board) {
             tree.nodes[parent].edges[ei].child = Some(ci);
             return ci;
         }
     }
     let ci = tree.nodes.len();
-    let hash = board.hash_without_ep();
     tree.nodes.push(NodeC::new(board));
     tree.table.insert(hash, ci);
     tree.nodes[parent].edges[ei].child = Some(ci);
@@ -2236,12 +2249,41 @@ fn decay_counter(count: &mut u32, sum: &mut f64, decay: f32) {
     *count = new;
 }
 
-/// Scale a re-rooted node's visit counters by `decay` (means preserved
-/// via `decay_counter`). Inherited counts from when the node was a
-/// mid-tree frontier otherwise skew the robust-Q gate and UCB at the
-/// new root.
+const CTREE_COMPACT_TRIGGER: usize = 200_000;
+const CTREE_COMPACT_KEEP: usize = 160_000;
+
+/// Scale visit counters across the reachable DAG rooted at `root` by
+/// `decay` (means preserved via `decay_counter`, cycle-safe via `seen`).
+fn decay_subtree_visits(tree: &mut CTree, root: usize, decay: f32) {
+    if !(decay > 0.0 && decay < 1.0) || root >= tree.nodes.len() {
+        return;
+    }
+    let mut seen = vec![false; tree.nodes.len()];
+    let mut queue = std::collections::VecDeque::new();
+    seen[root] = true;
+    queue.push_back(root);
+    while let Some(ni) = queue.pop_front() {
+        let node = &mut tree.nodes[ni];
+        decay_counter(&mut node.visits, &mut node.value_sum, decay);
+        for e in &mut node.edges {
+            let vb = e.visits;
+            decay_counter(&mut e.visits, &mut e.w, decay);
+            if vb > 0 {
+                e.w2 *= e.visits as f64 / vb as f64;
+            }
+            if let Some(ci) = e.child {
+                if ci < seen.len() && !seen[ci] {
+                    seen[ci] = true;
+                    queue.push_back(ci);
+                }
+            }
+        }
+    }
+}
+
+/// Root-only visit decay helper.
 fn decay_root_visits(tree: &mut CTree, root: usize, decay: f32) {
-    if !(decay > 0.0 && decay < 1.0) {
+    if !(decay > 0.0 && decay < 1.0) || root >= tree.nodes.len() {
         return;
     }
     let node = &mut tree.nodes[root];
@@ -2250,8 +2292,126 @@ fn decay_root_visits(tree: &mut CTree, root: usize, decay: f32) {
         let vb = e.visits;
         decay_counter(&mut e.visits, &mut e.w, decay);
         if vb > 0 {
-            e.w2 *= e.visits as f64 / vb as f64; // same scale factor as w
+            e.w2 *= e.visits as f64 / vb as f64;
         }
+    }
+}
+
+/// BFS-compact `tree` onto nodes reachable from `root`, capped at
+/// `max_keep` nodes. Remaps child indices and rebuilds `tree.table`;
+/// returns the compacted root index (`0`).
+fn compact_ctree(tree: &mut CTree, root: usize, max_keep: usize) -> usize {
+    let cap = max_keep.max(1);
+    let n = tree.nodes.len();
+    if n == 0 || root >= n {
+        return 0;
+    }
+    let mut remap: Vec<Option<usize>> = vec![None; n];
+    let mut order: Vec<usize> = Vec::with_capacity(n.min(cap));
+    remap[root] = Some(0);
+    order.push(root);
+    let mut head = 0usize;
+    while head < order.len() {
+        let ni = order[head];
+        head += 1;
+        for e in &tree.nodes[ni].edges {
+            if order.len() >= cap {
+                break;
+            }
+            if let Some(ci) = e.child {
+                if ci < n && remap[ci].is_none() {
+                    remap[ci] = Some(order.len());
+                    order.push(ci);
+                }
+            }
+        }
+    }
+    let mut old_nodes: Vec<Option<NodeC>> = std::mem::take(&mut tree.nodes).into_iter().map(Some).collect();
+    let mut new_nodes: Vec<NodeC> = Vec::with_capacity(order.len());
+    let mut new_table = std::collections::HashMap::with_capacity(order.len());
+    for (new_i, &old_i) in order.iter().enumerate() {
+        let mut node = old_nodes[old_i].take().expect("bfs unique");
+        for e in &mut node.edges {
+            e.child = e.child.and_then(|ci| remap.get(ci).copied().flatten());
+        }
+        new_table.insert(node.hash, new_i);
+        new_nodes.push(node);
+    }
+    tree.nodes = new_nodes;
+    tree.table = new_table;
+    tree.root = 0;
+    0
+}
+
+/// Record opponent refutation moves along the backed-up path onto their
+/// parent node's neural-killer slots (`refute_mvs`) whenever an expanded
+/// child (`visits >= 16`) uncovers a genuine winning/equalizing reply
+/// (`v >= 0.55`, `>= +0.20` over raw leaf eval, `>= 6` edge visits).
+fn record_parent_refutes(tree: &mut CTree, path: &[(usize, usize)]) {
+    for &(ni, ei) in path.iter().rev() {
+        let Some(ci) = tree.nodes[ni].edges[ei].child else { continue };
+        let cnode = &tree.nodes[ci];
+        if !cnode.expanded || cnode.visits < 16 {
+            continue;
+        }
+        let Some(raw_opp) = cnode.eval_wp else { continue };
+        let mut best_mv: Option<Move> = None;
+        let mut best_v = (raw_opp + 0.20).max(0.55);
+        for opp_e in &cnode.edges {
+            if opp_e.visits >= 6 {
+                let v = child_edge_value_c(tree, opp_e);
+                if v >= best_v {
+                    best_v = v;
+                    best_mv = Some(opp_e.mv);
+                }
+            }
+        }
+        if let Some(rmv) = best_mv {
+            let slots = &mut tree.nodes[ni].refute_mvs;
+            if slots[0] != Some(rmv) {
+                slots[1] = slots[0];
+                slots[0] = Some(rmv);
+            }
+        }
+    }
+}
+
+/// Boost legal killer moves inherited from `parent_idx` onto a freshly
+/// expanded `child_idx` node when `floor > 0.0`, renormalizing priors and
+/// refreshing `rank` order for progressive widening.
+fn apply_sibling_refutes(tree: &mut CTree, child_idx: usize, parent_idx: usize, floor: f32) {
+    if !(floor > 0.0) {
+        return;
+    }
+    let refutes = tree.nodes[parent_idx].refute_mvs;
+    if refutes[0].is_none() && refutes[1].is_none() {
+        return;
+    }
+    let node = &mut tree.nodes[child_idx];
+    if !node.expanded || node.edges.len() <= 1 {
+        return;
+    }
+    let mut boosted = false;
+    for e in &mut node.edges {
+        if (Some(e.mv) == refutes[0] || Some(e.mv) == refutes[1]) && e.prior < floor {
+            e.prior = floor;
+            boosted = true;
+        }
+    }
+    if !boosted {
+        return;
+    }
+    let sum: f32 = node.edges.iter().map(|e| e.prior).sum();
+    if sum > 0.0 {
+        let inv = 1.0 / sum;
+        for e in &mut node.edges {
+            e.prior *= inv;
+        }
+    }
+    let mut order: Vec<usize> = (0..node.edges.len()).collect();
+    order.sort_by(|&a, &b| node.edges[b].prior.total_cmp(&node.edges[a].prior));
+    for (r, &i) in order.iter().enumerate() {
+        node.edges[i].rank = r.min(u16::MAX as usize) as u16;
     }
 }
 
@@ -3148,19 +3308,24 @@ pub fn search_c(
 
     // Take the persistent tree out so node borrows and ctx NN evals can
     // be held simultaneously; it is put back on every exit path below.
-    let mut tree_owned = if opts.use_reuse {
-        ctx.c_tree.take().filter(|t| t.nodes.len() <= 200_000)
-    } else {
-        None
-    };
+    let mut tree_owned = if opts.use_reuse { ctx.c_tree.take() } else { None };
     let root = match &mut tree_owned {
         Some(t) => {
-            let bh = board.hash_without_ep();
+            let bh = crate::board::effective_ep_hash(board);
             match t.table.get(&bh).copied().filter(|&i| t.nodes[i].board.same_position(board)) {
                 Some(i) => {
-                    decay_root_visits(t, i, opts.reuse_decay);
-                    t.root = i;
-                    i
+                    let root = if t.nodes.len() > CTREE_COMPACT_TRIGGER {
+                        compact_ctree(t, i, CTREE_COMPACT_KEEP)
+                    } else {
+                        i
+                    };
+                    if opts.subtree_decay {
+                        decay_subtree_visits(t, root, opts.reuse_decay);
+                    } else {
+                        decay_root_visits(t, root, opts.reuse_decay);
+                    }
+                    t.root = root;
+                    root
                 }
                 None => { *t = CTree::new(board.clone()); 0 }
             }
@@ -3313,7 +3478,11 @@ pub fn search_c(
                 }
             }
             if !node.expanded {
-                match expand_node_c(ctx, tree, cur, history, opts, &mut stats) {
+                let res = expand_node_c(ctx, tree, cur, history, opts, &mut stats);
+                if let Some(&(parent_idx, _)) = path.last() {
+                    apply_sibling_refutes(tree, cur, parent_idx, opts.sibling_refute_floor);
+                }
+                match res {
                     ExpandC::Value(w) => {
                         leaf_wp = w;
                         leaf_node = Some(cur);
@@ -3437,6 +3606,9 @@ pub fn search_c(
             for &(ni, _) in path.iter().rev() {
                 recompute_q_backed_c(tree, ni, opts.backup_beta);
             }
+        }
+        if opts.sibling_refute_floor > 0.0 {
+            record_parent_refutes(tree, &path);
         }
         if ctx.nn_evals > nn_before_sim || tree.nodes.len() > nodes_before_sim {
             productive_sims += 1;
@@ -4505,7 +4677,7 @@ mod tests {
         assert_ne!(variant, child_plain, "setup: clocks must actually differ");
         let preset = tree.nodes.len();
         tree.nodes.push(NodeC::new(variant.clone()));
-        tree.table.insert(variant.hash_without_ep(), preset);
+        tree.table.insert(crate::board::effective_ep_hash(&variant), preset);
         let len_before = tree.nodes.len();
 
         let ci = create_child_c(&mut tree, 0, ei);
@@ -4635,7 +4807,7 @@ mod tests {
         assert!(ctx.nn_evals - ev_before <= 32);
         let tree = ctx.c_tree.as_ref().unwrap();
         assert!(tree.nodes.len() >= nodes_after_first, "tree was rebuilt, not reused");
-        assert_eq!(tree.nodes[tree.root].hash, b2.hash_without_ep());
+        assert_eq!(tree.nodes[tree.root].hash, crate::board::effective_ep_hash(&b2));
 
         // Mate-in-1 short-circuits at the root before any NN eval.
         let b3: Board = "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4".parse().unwrap();
@@ -4679,7 +4851,7 @@ mod tests {
         let mk_edge = |parent: &Board, m: Move, child: usize, visits: u32| EdgeC {
             mv: m, prior: 1.0, q_init: None, visits, w: 0.0, w2: 0.0,
             child: Some(child), rank: 0,
-            child_hash: play(parent, m).hash_without_ep(), tactical: false,
+            child_hash: crate::board::effective_ep_hash(&play(parent, m)), tactical: false,
         };
         let mut nodes: Vec<NodeC> = [b0.clone(), b1.clone(), b2.clone(), b3]
             .iter().cloned().map(NodeC::new).collect();
@@ -5020,5 +5192,139 @@ mod tests {
         // With use_q_fpu=false, uniform FPU picks higher-prior edge 1.
         let opts_off = SearchCOptions { use_q_fpu: false, ..Default::default() };
         assert_eq!(select_edge_c(&tree, 0, &opts_off, &[], 0, 0), 1);
+    }
+
+    #[test]
+    fn ctree_effective_ep_prevents_aliasing_and_false_cycle() {
+        // Position after 1.e4 e6 2.e5 d5: White has a legal EP capture e5xd6.
+        // Same placement/side/castling with no EP square must NOT alias it in CTree.
+        let ep_board: Board = "rnbqkbnr/ppp2ppp/4p3/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3".parse().unwrap();
+        let no_ep: Board = "rnbqkbnr/ppp2ppp/4p3/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq - 0 3".parse().unwrap();
+        assert!(!ep_board.same_position(&no_ep));
+        assert_ne!(
+            crate::board::effective_ep_hash(&ep_board),
+            crate::board::effective_ep_hash(&no_ep),
+            "legal EP capture position must get distinct CTree hash"
+        );
+        // Double push with no adjacent enemy pawn (1.e4): uncapturable EP still links.
+        let e4_ep: Board = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1".parse().unwrap();
+        let e4_no: Board = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1".parse().unwrap();
+        assert!(e4_ep.same_position(&e4_no));
+        assert_eq!(
+            crate::board::effective_ep_hash(&e4_ep),
+            crate::board::effective_ep_hash(&e4_no),
+        );
+    }
+
+    #[test]
+    fn decay_subtree_visits_decays_dag_and_handles_cycle() {
+        let b0 = Board::default();
+        let b1 = play(&b0, mv("e2e4"));
+        let b2 = play(&b1, mv("e7e5"));
+        let mut tree = CTree::new(b0.clone());
+        let e0 = EdgeC {
+            mv: mv("e2e4"), prior: 0.5, q_init: None, visits: 20, w: 12.0, w2: 7.2,
+            child: Some(1), rank: 0, child_hash: crate::board::effective_ep_hash(&b1), tactical: false,
+        };
+        let e1 = EdgeC {
+            mv: mv("e7e5"), prior: 0.5, q_init: None, visits: 12, w: 4.8, w2: 1.92,
+            child: Some(2), rank: 0, child_hash: crate::board::effective_ep_hash(&b2), tactical: false,
+        };
+        // Cyclic edge back to node 0 to ensure BFS never infinite-loops.
+        let e2 = EdgeC {
+            mv: mv("b1c3"), prior: 0.5, q_init: None, visits: 8, w: 4.0, w2: 2.0,
+            child: Some(0), rank: 0, child_hash: crate::board::effective_ep_hash(&b0), tactical: false,
+        };
+        let mut n1 = NodeC::new(b1);
+        n1.visits = 12;
+        n1.value_sum = 4.8;
+        n1.edges = vec![e1];
+        let mut n2 = NodeC::new(b2);
+        n2.visits = 8;
+        n2.value_sum = 4.0;
+        n2.edges = vec![e2];
+        tree.nodes[0].visits = 20;
+        tree.nodes[0].value_sum = 12.0;
+        tree.nodes[0].edges = vec![e0];
+        tree.nodes.push(n1);
+        tree.nodes.push(n2);
+        decay_subtree_visits(&mut tree, 0, 0.5);
+        assert_eq!(tree.nodes[0].visits, 10);
+        assert_eq!(tree.nodes[1].visits, 6);
+        assert_eq!(tree.nodes[2].visits, 4);
+        assert_eq!(tree.nodes[1].edges[0].visits, 6);
+        assert!((tree.nodes[1].edges[0].w - 2.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn compact_ctree_preserves_reachable_and_remaps_table() {
+        let b0 = Board::default();
+        let b_dead = play(&b0, mv("a2a3"));
+        let b1 = play(&b0, mv("e2e4"));
+        let b2 = play(&b1, mv("e7e5"));
+        let mut tree = CTree::new(b0);
+        let mut n_dead = NodeC::new(b_dead.clone());
+        n_dead.visits = 5;
+        let mut n1 = NodeC::new(b1.clone());
+        n1.visits = 10;
+        n1.edges = vec![EdgeC {
+            mv: mv("e7e5"), prior: 0.8, q_init: None, visits: 10, w: 5.0, w2: 2.5,
+            child: Some(3), rank: 0, child_hash: crate::board::effective_ep_hash(&b2), tactical: false,
+        }];
+        let mut n2 = NodeC::new(b2.clone());
+        n2.visits = 10;
+        tree.nodes.push(n_dead); // idx 1 (unreachable from idx 2)
+        tree.nodes.push(n1);     // idx 2 (new root)
+        tree.nodes.push(n2);     // idx 3
+        let new_root = compact_ctree(&mut tree, 2, 100);
+        assert_eq!(new_root, 0);
+        assert_eq!(tree.nodes.len(), 2);
+        assert_eq!(tree.nodes[0].hash, crate::board::effective_ep_hash(&b1));
+        assert_eq!(tree.nodes[0].edges[0].child, Some(1));
+        assert_eq!(tree.table.get(&crate::board::effective_ep_hash(&b1)), Some(&0));
+        assert_eq!(tree.table.get(&crate::board::effective_ep_hash(&b2)), Some(&1));
+        assert!(tree.table.get(&crate::board::effective_ep_hash(&b_dead)).is_none());
+    }
+
+    #[test]
+    fn sibling_refute_transfer_boosts_killer_prior() {
+        let b0 = Board::default();
+        let b1 = play(&b0, mv("e2e4"));
+        let b2 = play(&b0, mv("d2d4"));
+        let killer = mv("g8f6");
+        let mut tree = CTree::new(b0);
+        tree.nodes[0].expanded = true;
+        tree.nodes[0].edges = vec![
+            EdgeC {
+                mv: mv("e2e4"), prior: 0.5, q_init: None, visits: 10, w: 3.0, w2: 0.9,
+                child: Some(1), rank: 0, child_hash: crate::board::effective_ep_hash(&b1), tactical: false,
+            },
+            EdgeC {
+                mv: mv("d2d4"), prior: 0.5, q_init: None, visits: 0, w: 0.0, w2: 0.0,
+                child: Some(2), rank: 1, child_hash: crate::board::effective_ep_hash(&b2), tactical: false,
+            },
+        ];
+        // Child 1 discovers `g8f6` jumps opp WP from eval 0.40 to 0.70 (+0.30 >= 0.20, >= 0.55).
+        let mut c1 = NodeC::new(b1);
+        c1.expanded = true;
+        c1.visits = 16;
+        c1.eval_wp = Some(0.40);
+        c1.edges = vec![EdgeC {
+            mv: killer, prior: 0.01, q_init: None, visits: 6, w: 4.2, w2: 2.94,
+            child: None, rank: 0, child_hash: 1, tactical: false,
+        }];
+        let mut c2 = NodeC::new(b2);
+        c2.expanded = true;
+        c2.edges = vec![
+            EdgeC { mv: mv("d7d5"), prior: 0.995, q_init: None, visits: 0, w: 0.0, w2: 0.0, child: None, rank: 0, child_hash: 2, tactical: false },
+            EdgeC { mv: killer, prior: 0.005, q_init: None, visits: 0, w: 0.0, w2: 0.0, child: None, rank: 1, child_hash: 3, tactical: false },
+        ];
+        tree.nodes.push(c1);
+        tree.nodes.push(c2);
+        record_parent_refutes(&mut tree, &[(0, 0)]);
+        assert_eq!(tree.nodes[0].refute_mvs[0], Some(killer));
+        apply_sibling_refutes(&mut tree, 2, 0, 0.08);
+        let k_edge = tree.nodes[2].edges.iter().find(|e| e.mv == killer).unwrap();
+        assert!(k_edge.prior >= 0.07, "boosted normalized prior should reflect 0.08 floor, got {}", k_edge.prior);
     }
 }

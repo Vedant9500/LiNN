@@ -65,6 +65,13 @@ fn hash_board(b: &Board) -> u64 {
     }
 }
 
+/// Effective-EP Zobrist key for transposition DAGs (`CTree`) and repetition
+/// tracking: preserves EP file when a legal en-passant capture exists, and
+/// strips it otherwise.
+pub fn effective_ep_hash(b: &Board) -> u64 {
+    hash_board(b)
+}
+
 impl HistoryBoard {
     pub fn startpos() -> Self {
         Self::from_board(Board::default())

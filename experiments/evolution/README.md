@@ -4,7 +4,30 @@ Read the [experiment history and proposed next steps](../../docs/lily-evolution.
 
 This standalone experiment evolves a Lily PAWN2 policy through head-to-head chess. The engine, its default net and the supplied ancestor stay untouched. The Rust arena links to the repository's search as a library. Python handles mutation, rounds and records.
 
-## Recommended runner
+## V4 behavioral evolution
+
+Run from `experiments/evolution/` with Cargo, Python 3.10+, NumPy and python-chess. The example uses the [balanced opening sampler](#balanced-starts-after-1012-full-moves) with local Stockfish 19. Give each run a fresh output directory.
+
+```sh
+python3 v4.py --out out/v4-next --balanced --generations 12 --interval 3 \
+  --pairs 2 --probes 192 --openings 8 --promotion 128 --guard 32 --holdout 100 \
+  --budget 0 --transfer 8 --seed 842
+python3 v4.py --verify out/v4-next
+```
+
+Use `python3 v4.py --resume out/v4-next` after an interruption. Verification regenerates the tournament book, probe positions, move choices and weights, then checks saved fixtures and replays the games into `games.pgn`. Resume reuses completed stages. Use the same runner for creation, resume and verification. Run `python3 -m unittest test_robust test_v4` for the tests.
+
+**Admission.** Each of three populations draws `--pairs` directions per generation, with two signs per direction. The frozen base samples a separate set of positions after 16–64 plies, excluding forced moves, repeated hashes and tournament starts. Every child and its own parent choose moves on these positions at the selection budget. The default range of `--min-change .02 --max-change .05` requires 4–9 different moves on 192 probes.
+
+**Mutation size.** Each sign starts at `--sigma .01` per projection. Too few changes double the size up to `--max-sigma .08`. Too many changes or exceeding `--max-drift .12` from the ancestor shrink it. Once both bounds are known, retries bisect the interval along the same direction. After `--retries 4` additional attempts, a child outside the limits skips the tournament. A population with no eligible child keeps its parent.
+
+**Local selection.** All admitted children face the same fixed anchor (v2 by default) on the same openings with colors reversed. The score population keeps its top scorer. Among children within `--style-slack .05` of the local best score, the forcing population prefers the most checks or captures on the probes and the quiet population prefers the fewest. A checking capture counts once. Score breaks style ties, then candidate order breaks remaining ties. The chosen child reproduces even after a losing match. Each population keeps its own lineage through successful and failed champion challenges.
+
+**Champion selection.** Every `--interval` generations, distinct non-champion leaders play a paired round robin on fresh openings. The highest scorer challenges the champion on a new set. Ties follow population order (score, forcing, quiet). A single eligible leader advances directly. The [promotion and guard rules](#how-selection-works) apply, with alpha divided by the number of scheduled challenges, rounded down from generations / interval. Any remaining generations only breed locally. The final holdout stays unused unless a promotion occurs. Style has no weight in these matches.
+
+**Records.** See `probes.json`, `*-moves.json` and `g*-decision.json` for each try, admission, score and lineage. The final population parents are `score.bin`, `forcing.bin` and `quiet.bin`. Only a successful promotion changes `champion.bin`. The [pilot results](../../docs/lily-evolution.md#v4-behavioral-evolution) include an independent style check.
+
+## Earlier runner for comparison
 
 Run from `experiments/evolution/`. Requires Cargo, Python 3 and NumPy. Verification additionally requires python-chess. The runner builds its own arena. Use a fresh output path for each experiment.
 
@@ -19,7 +42,7 @@ After interruption use `python3 robust.py --resume out/next`. Resume reads the s
 
 ### Balanced starts after 10–12 full moves
 
-Add `--balanced` to a new `robust.py` run. This requires python-chess and Stockfish. The example uses the local Stockfish 19 build at `/home/vedant/sf-src/src/stockfish`. Use `--stockfish PATH` for another installation. Keep its NNUE files accessible from the binary's directory.
+Add `--balanced` to a new `v4.py` or `robust.py` run. This requires python-chess and Stockfish. The example uses the local Stockfish 19 build at `/home/vedant/sf-src/src/stockfish`. Use `--stockfish PATH` for another installation. Keep its NNUE files accessible from the binary's directory.
 
 ```sh
 python3 robust.py --out out/balanced-next --balanced --max-cp 30 --sf-nodes 20000 \

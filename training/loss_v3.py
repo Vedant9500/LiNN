@@ -57,6 +57,12 @@ class LossV3Config:
     hl_bins: int = 64
     hl_sigma_bins: float = 0.75
     mirror_aug: bool = True
+    # Stage A negative-policy supervision options (default off for v3 parity)
+    pol_include_negs: bool = False
+    w_neg_pol: float = 0.0
+    neg_pol_min_gap: float = 0.12
+    neg_pol_max_margin: float = 2.8
+    neg_pol_beta: float = 0.5
 
 
 def unpack_raw_records_v2_gpu(raw: torch.Tensor):
@@ -237,7 +243,7 @@ def compute_losses_v3(
 ):
     """Compute total v3 loss + component metrics from a `(B, 160)` uint8 batch."""
     (
-        boards, masks_u8, q_idx, q_cp, v_cp, _q_mask, reply_idx,
+        boards, masks_u8, q_idx, q_cp, v_cp, q_mask, reply_idx,
         aux, wdl_game, flags_u8, num_pvs, num_scored, _source_id, plies_left,
     ) = unpack_raw_records_v2_gpu(raw_batch)
 
@@ -273,15 +279,34 @@ def compute_losses_v3(
     gap = (wp_q[:, 0] - wp_q[:, 1]).clamp(0.0, 0.5)
     w_sharp = torch.where(has_two_pvs, 1.0 + cfg.sharp_alpha * gap, torch.ones_like(gap))
 
-    # 1. Policy loss strictly over 0..num_pvs in unified logit space
-    s_pv = s_q.masked_fill(~pv_mask, -1e9)
-    pol_p = F.softmax(s_pv / cfg.tau_pol, dim=1) * pv_mask.float()
+    # 1. Policy loss over 0..num_pvs (or 0..num_scored when pol_include_negs=True)
+    pol_mask = scored_mask if cfg.pol_include_negs else pv_mask
+    s_pv = s_q.masked_fill(~pol_mask, -1e9)
+    pol_p = F.softmax(s_pv / cfg.tau_pol, dim=1) * pol_mask.float()
     pol_slots = q_idx_to_policy_slot(q_idx.masked_fill(q_idx == IDX_PAD, 0)).long()
     logp = F.log_softmax(pol.float(), dim=-1)
     per_pol = -(logp.gather(1, pol_slots) * pol_p).sum(1)
     has_pol = (num_pvs >= 1).float()
     pol_w = w_sharp * has_pol
     l_pol = (per_pol * pol_w).sum() / pol_w.sum().clamp_min(1.0)
+
+    # 1b. Smooth-L1 negative-policy margin loss on verified hard negatives (wp_gap >= min_gap)
+    # Normalize over the full batch (not sparse neg_w.sum()) and keep both sides
+    # un-detached so pq/pk dot-product norms stay balanced instead of exploding.
+    l_neg_pol = torch.zeros((), device=pol.device, dtype=torch.float32)
+    if cfg.w_neg_pol > 0.0:
+        is_neg_slot = (slots >= num_pvs.to(torch.int32).unsqueeze(1)) | (((q_mask.unsqueeze(1) >> slots) & 1) != 0)
+        wp_best = wp_q[:, :1]
+        wp_gap = (wp_best - wp_q).clamp_min(0.0)
+        neg_active = is_neg_slot & scored_mask & (num_pvs.unsqueeze(1) >= 1) & (wp_gap >= cfg.neg_pol_min_gap)
+        pol_f = pol.float()
+        pol_best_l = pol_f.gather(1, pol_slots[:, :1])
+        pol_neg_l = pol_f.gather(1, pol_slots)
+        margin = (4.0 * wp_gap).clamp(1.0, cfg.neg_pol_max_margin)
+        viol = F.relu(pol_neg_l - pol_best_l + margin)
+        per_neg = F.smooth_l1_loss(viol, torch.zeros_like(viol), beta=cfg.neg_pol_beta, reduction="none")
+        neg_w = neg_active.float()
+        l_neg_pol = (per_neg * neg_w).sum() / float(B)
 
     # 2. Value losses: HL-Gauss V_sf + 3-way V_wdl + PAWN2 scalar v2 (masked to v_cp > CP_PAD)
     has_v = (v_cp > CP_PAD).float()
@@ -293,8 +318,10 @@ def compute_losses_v3(
     wdl_t = blend_wdl_targets(wdl_sf, wdl_game, cfg.lambda_sf_blend)
     l_v_wdl = (-(F.log_softmax(v_wdl.float(), dim=-1) * wdl_t).sum(dim=-1) * has_v).sum() / v_denom
 
-    wp_wdl_target = (wdl_t[:, 0] + 0.5 * wdl_t[:, 1]).clamp(0.0, 1.0)
-    l_v_scalar = (F.binary_cross_entropy_with_logits(val.float(), wp_wdl_target, reduction="none") * has_v).sum() / v_denom
+    l_v_scalar = torch.zeros((), device=pol.device, dtype=torch.float32)
+    if cfg.w_v_scalar > 0.0:
+        wp_wdl_target = (wdl_t[:, 0] + 0.5 * wdl_t[:, 1]).clamp(0.0, 1.0)
+        l_v_scalar = (F.binary_cross_entropy_with_logits(val.float(), wp_wdl_target, reduction="none") * has_v).sum() / v_denom
 
     # 3. Masked Dueling Q loss over all scored slots (0..num_scored)
     q_bce = F.binary_cross_entropy_with_logits(q_logits.float(), wp_q, reduction="none")
@@ -340,6 +367,7 @@ def compute_losses_v3(
 
     total = (
         l_pol
+        + cfg.w_neg_pol * l_neg_pol
         + cfg.w_v_scalar * l_v_scalar
         + cfg.w_v_sf * l_v_sf
         + cfg.w_v_wdl * l_v_wdl
@@ -360,6 +388,7 @@ def compute_losses_v3(
     metrics = {
         "total": total.detach(),
         "pol": l_pol.detach(),
+        "neg_pol": l_neg_pol.detach(),
         "v_sc": l_v_scalar.detach(),
         "v_sf": l_v_sf.detach(),
         "v_wdl": l_v_wdl.detach(),

@@ -206,6 +206,13 @@ def main():
     ap.add_argument("--tau-pol", type=float, default=0.25)
     ap.add_argument("--sharp-alpha", type=float, default=1.0)
     ap.add_argument("--w-mlh", type=float, default=0.05)
+    ap.add_argument("--w-v-scalar", type=float, default=0.50)
+    ap.add_argument("--split-vh", action="store_true")
+    ap.add_argument("--q-anchor-grad-scale", type=float, default=0.0)
+    ap.add_argument("--pol-include-negs", action="store_true")
+    ap.add_argument("--w-neg-pol", type=float, default=0.0)
+    ap.add_argument("--neg-pol-min-gap", type=float, default=0.12)
+    ap.add_argument("--neg-pol-max-margin", type=float, default=2.8)
     ap.add_argument("--no-mirror", action="store_true")
     ap.add_argument("--no-triton", action="store_true")
     ap.add_argument("--compile", action="store_true")
@@ -265,14 +272,21 @@ def main():
         mlp_mult=args.mlp_mult,
         use_aux=True,
         use_v3_heads=True,
+        split_vh=args.split_vh,
+        q_anchor_grad_scale=args.q_anchor_grad_scale,
     )
     model = PawnV3Transformer(cfg, use_triton_attn=not args.no_triton).to(dev)
-    print(f"model_v3: params={count_params(model):,} (stripped={sum(p.numel() for n, p in model.named_parameters() if not any(n.startswith(k) for k in ('aux_', 'rep_', 'pk_under', 'v_sf_bins', 'v_wdl', 'err_head', 'mlh_head', 'aq', 'ak', 'promo_q'))):,})")
+    print(f"model_v3: params={count_params(model):,} (stripped={sum(p.numel() for n, p in model.named_parameters() if not any(n.startswith(k) for k in ('aux_', 'rep_', 'pk_under', 'v_sf_bins', 'v_wdl', 'err_head', 'mlh_head', 'v_err_in', 'v_mlh_in', 'aq', 'ak', 'promo_q'))):,})")
 
     loss_cfg = LossV3Config(
         tau_pol=args.tau_pol,
         sharp_alpha=args.sharp_alpha,
         w_mlh=args.w_mlh,
+        w_v_scalar=args.w_v_scalar,
+        pol_include_negs=args.pol_include_negs,
+        w_neg_pol=args.w_neg_pol,
+        neg_pol_min_gap=args.neg_pol_min_gap,
+        neg_pol_max_margin=args.neg_pol_max_margin,
         mirror_aug=not args.no_mirror,
     )
     tables = LossHelperTables(dev, cfg.n_hl_bins, cfg.hl_sigma_bins)
@@ -346,6 +360,11 @@ def main():
     val_loss_cfg = LossV3Config(
         tau_pol=args.tau_pol,
         sharp_alpha=args.sharp_alpha,
+        w_v_scalar=args.w_v_scalar,
+        pol_include_negs=args.pol_include_negs,
+        w_neg_pol=args.w_neg_pol,
+        neg_pol_min_gap=args.neg_pol_min_gap,
+        neg_pol_max_margin=args.neg_pol_max_margin,
         mirror_aug=False,  # deterministic validation
     )
 

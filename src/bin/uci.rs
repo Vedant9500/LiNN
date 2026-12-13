@@ -395,6 +395,8 @@ fn main() {
                                 opp_tact_floor_k: std::env::var("LINN_C_OPP_TACT_K").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
                                 opp_tact_min_node_visits: std::env::var("LINN_C_OPP_TACT_MINV").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
                                 opp_tact_min_depth: std::env::var("LINN_C_OPP_TACT_MINDEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(2),
+                                sibling_refute_floor: std::env::var("LINN_C_SIBLING_REFUTE_FLOOR").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                                subtree_decay: std::env::var("LINN_C_SUBTREE_DECAY").map_or(false, |v| v != "0"),
                                 ..Default::default() };
                             search_c(&mut c, Some(&hist_clone), &board_clone, &o)
                         } else if mode_d {

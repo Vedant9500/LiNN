@@ -186,6 +186,50 @@ def test_chessbench_cp_pad_and_mlh_masking():
     assert float(m["q"]) > 0.0 and float(m["mlh"]) > 0.0
 
 
+def test_stage_a_split_vh_grad_scale_and_neg_pol():
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    cfg = PawnV3Config(
+        dim=64, layers=2, heads=2, gab=False, policy_dim=16, q_dim=16,
+        backbone_bf16=False, split_vh=True, q_anchor_grad_scale=0.2,
+    )
+    model = PawnV3Transformer(cfg, use_triton_attn=False).to(dev)
+    loss_cfg = LossV3Config(
+        w_v_scalar=0.0, pol_include_negs=True, w_neg_pol=0.35, mirror_aug=False,
+    )
+    tables = LossHelperTables(dev, cfg.n_hl_bins, cfg.hl_sigma_bins)
+
+    arr = np.zeros(8, dtype=REC_DT_V2)
+    arr["boards"][:, 12] = 1; arr["boards"][:, 4] = 6; arr["boards"][:, 60] = 12
+    arr["q_idx"][:] = IDX_PAD; arr["q_cp"][:] = CP_PAD
+    arr["q_idx"][:, 0] = 12 * 64 + 28; arr["q_cp"][:, 0] = 100
+    arr["q_idx"][:, 1] = 12 * 64 + 20; arr["q_cp"][:, 1] = -450  # hard_neg outside num_pvs
+    arr["v_cp"][:] = 100
+    arr["q_mask"][:] = 1 << 1
+    arr["reply_idx"][:] = IDX_PAD
+    arr["wdl_game"][:] = 255
+    arr["num_pvs"][:] = 1
+    arr["num_scored"][:] = 2
+    arr["plies_left"][:] = 255
+
+    raw = torch.from_numpy(arr.view(np.uint8).reshape(8, 160)).to(dev)
+    tot, m = compute_losses_v3(model, raw, loss_cfg, tables, aux_w=0.0, want_aux=False)
+    tot.backward()
+    assert float(m["v_sc"]) == 0.0
+    assert float(m["neg_pol"]) > 0.0
+    assert model.v_wdl_in.weight.grad is not None
+    assert model.v_err_in.weight.grad is not None
+    assert model.v2.weight.grad is None
+    # Verify q_anchor_grad_scale=0.2 sends gradient from Q loss into v_sf_bins
+    model.zero_grad()
+    boards = torch.zeros((4, 64), dtype=torch.long, device=dev)
+    boards[:, 12] = 1; boards[:, 4] = 6; boards[:, 60] = 12
+    aux = torch.zeros((4, 2), dtype=torch.long, device=dev)
+    q_in = torch.full((4, 12), 100, dtype=torch.long, device=dev)
+    out = model(boards, aux, return_aux=False, q_idx=q_in)
+    out["q_logits"].sum().backward()
+    assert model.v_sf_bins.weight.grad is not None and model.v_sf_bins.weight.grad.abs().sum() > 0
+
+
 if __name__ == "__main__":
     test_rec_dt_v2_layout()
     test_game_result_order_and_missing_label()
@@ -194,4 +238,5 @@ if __name__ == "__main__":
     test_underpromotion_and_dueling_bound()
     test_loss_hinge_and_overfit_smoke()
     test_chessbench_cp_pad_and_mlh_masking()
+    test_stage_a_split_vh_grad_scale_and_neg_pol()
     print("ALL v3 TESTS PASSED")

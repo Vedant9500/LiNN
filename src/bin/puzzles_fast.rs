@@ -114,6 +114,8 @@ fn solve_one(
     opts_c.opp_tact_floor_k = std::env::var("LINN_C_OPP_TACT_K").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.opp_tact_floor_k);
     opts_c.opp_tact_min_node_visits = std::env::var("LINN_C_OPP_TACT_MINV").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.opp_tact_min_node_visits);
     opts_c.opp_tact_min_depth = std::env::var("LINN_C_OPP_TACT_MINDEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.opp_tact_min_depth);
+    opts_c.sibling_refute_floor = std::env::var("LINN_C_SIBLING_REFUTE_FLOOR").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.sibling_refute_floor);
+    if let Ok(v) = std::env::var("LINN_C_SUBTREE_DECAY") { opts_c.subtree_decay = v != "0"; }
     // Mode D (brainstorm §3): student-node cap decoupled from the PAWN
     // budget; LINN_D_NODES overrides, else 500 student nodes per eval slot.
     let mut opts_d = fast_search::SearchDOptions::default();

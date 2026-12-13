@@ -4,7 +4,7 @@ Research log · 2026-12-12 · [Runner instructions](../experiments/evolution/REA
 
 **Can Lily improve through competitive play alone?** We tested whether small changes to Lily v3’s move probabilities could improve searchless play and carry over when we restored search. So far, we have **no reliable evidence of a strength gain**. We did learn how to spot a misleading tournament win. Across 43 parent replacements, the winners scored **60.85% against their parents on selection openings and 49.61% on fresh openings**.
 
-I would test behavioral diversity first, then a staged increase in search budget. One challenger passed the searchless promotion match and then scored only 9/24 with search restored. Testing at intermediate budgets would tell us where that advantage disappears.
+The [V4 pilot](#v4-behavioral-evolution) tested behavioral diversity and independent populations. Just over half the promotion pairs produced a winner. Both challengers fell short. A larger comparison with fixed mutation sizes would help isolate the effect of adapting the size to each child.
 
 ## What evolves
 
@@ -106,9 +106,28 @@ The later starts were closer to equal on the deeper check. With this challenger,
 
 A separate one-generation pilot using the new book played 256 games with seed 418, two directions, eight screen openings and 64 promotion pairs. The proposal scored 51.56% with ten unequal pairs (p = 0.2666). The ancestor stayed. Verification regenerated the book and replayed all games.
 
-## Three proposed experiments
+## V4 behavioral evolution
 
-These are research options. The current runner supports fixed selection and transfer budgets. The extensions below still need implementation.
+[The V4 runner](../experiments/evolution/v4.py) measures actual move changes, adjusts mutation size and maintains three separate populations. This lets a locally selected child reproduce even when its population is temporarily weaker than the champion. Each population can also drift away from useful play. The global champion still has to pass the paired match and regression checks.
+
+The pilot used `python3 v4.py --out out/v4-pilot --balanced --generations 6 --interval 3 --pairs 2 --probes 192 --openings 5 --promotion 48 --guard 12 --holdout 24 --seed 841 --workers 8`. All games were searchless. Stockfish screened the opening book. The 192 fixed probe positions were separate from the match starts, with 103 positions for White and 89 for Black.
+
+At the initial 1% step, only 20 of 72 mutations changed the required 4–9 decisions relative to their own parent. **52 needed resizing.** All 72 eventually qualified at sizes between 1% and 8%. Across 151 measurements, 74 changed too few moves and five changed too many. Each selected parent reproduced within its population. The pilot played 720 screening games against v2, 60 games between population leaders and 192 promotion games against the champion.
+
+| Generation | Nominee | Score | Pairs with a winner | Identical continuations | One-sided paired p |
+|---|---|---:|---:|---:|---:|
+| 3 | Score | 51.56% | 22/48 | 10/48 | 0.3817 |
+| 6 | Forcing | 47.40% | 27/48 | 1/48 | 0.7733 |
+
+Both failed the 52% and p ≤ 0.025 requirements. Generation 4 still used the three generation 3 leaders as parents. The eight-evaluation guard and final holdout never ran. The champion matched the original v3 checksum.
+
+**49 of 96 pairs (51.0%) produced a winner**, compared with 282 of 2,560 (11.0%) in the earlier 20-generation run. This comparison spans different opening books, opponents, step sizes, selection methods and numbers of generations. It cannot establish which change mattered or whether the models became stronger.
+
+The forcing and quiet preferences changed three of twelve specialist selections relative to picking the top scorer from the same children. A separate check used 512 new positions (seed 5841, excluding both books). The original v3 chose a check or capture 162 times, the score leader 166 times and each specialist 161 times. The forcing and quiet leaders differed from v3 on 31 and 27 moves respectively. The two specialists showed no separation on this measure outside the selection probes.
+
+## Further experiments
+
+The runner supports fixed selection and transfer budgets. V4 tests some of the ideas below. A staged search curriculum, a diversity archive and training on specialized position sets remain open.
 
 ### 1. Curriculum evolution — does intuition survive search?
 
@@ -139,5 +158,6 @@ See the [experiment README](../experiments/evolution/README.md) for commands, de
 - `evolution_v2/` — completed 20-generation run, including the promotion game logs and summary.
 - `balanced-comparison/` — comparison script, paired match logs, PGNs and 100,000-node rechecks. The weights are in `robust-wide/audit/candidate.bin`.
 - `balanced-pilot/` — one generation with Stockfish-screened openings.
+- `v4-pilot/` — six generations, move probes, population weights, verified PGN and `style-audit.json`.
 
 The experiment has left the original nets and production engine defaults unchanged.

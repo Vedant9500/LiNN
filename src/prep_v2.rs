@@ -54,6 +54,8 @@ pub struct PrepOpts {
     pub min_knodes: i64,
     pub decided_drop: f64,
     pub opening_drop: f64,
+    pub low_pv_keep: f64,
+    pub forced_max_legal: usize,
     pub source_id: u8,
 }
 
@@ -65,6 +67,8 @@ impl Default for PrepOpts {
             min_knodes: 0,
             decided_drop: 0.0,
             opening_drop: 0.0,
+            low_pv_keep: 0.0,
+            forced_max_legal: 0,
             source_id: 0,
         }
     }
@@ -528,8 +532,14 @@ pub fn build_record_v2(
     });
     cands.truncate(MAX_PV_SLOTS);
     let num_pvs = cands.len();
-    if num_pvs < opts.min_pvs {
-        return None;
+    let all_legal = legal_moves(&board);
+    let is_forced = opts.forced_max_legal > 0 && all_legal.len() <= opts.forced_max_legal;
+    if num_pvs < opts.min_pvs && !is_forced {
+        let keep_low = opts.low_pv_keep > 0.0
+            && (fnv1a(fen) ^ 0xA5A5_5A5A_1234_5678) % 1000 < (opts.low_pv_keep * 1000.0) as u64;
+        if !keep_low {
+            return None;
+        }
     }
 
     let best_cp = cands[0].cp_i16;
@@ -578,7 +588,6 @@ pub fn build_record_v2(
     let mut unsafe_check = 0u64;
     let mut checking_moves: Vec<Move> = Vec::new();
     let opp_color = 1 - stm;
-    let all_legal = legal_moves(&board);
     for &mv in &all_legal {
         let mut after = board.clone();
         after.play_unchecked(mv);
@@ -1170,6 +1179,24 @@ pub fn arg_flag(args: &[String], name: &str) -> Option<String> {
         })
 }
 
+pub fn exclusion_from_v2_boards(path: &str) -> HashSet<[u8; 66]> {
+    use std::io::Read;
+    let mut set = HashSet::new();
+    let Ok(mut f) = File::open(path) else {
+        eprintln!("prep_v2: cannot open v2 bin {path}");
+        return set;
+    };
+    let mut buf = [0u8; REC_V2];
+    while f.read_exact(&mut buf).is_ok() {
+        let mut k = [0u8; 66];
+        k[..64].copy_from_slice(&buf[..64]);
+        k[64] = buf[150];
+        k[65] = buf[151];
+        set.insert(k);
+    }
+    set
+}
+
 pub struct RecordWriterV2 {
     out_dir: String,
     val_pos: u64,
@@ -1177,6 +1204,7 @@ pub struct RecordWriterV2 {
     shard_pos: u64,
     max_pos: u64,
     exclude: HashSet<String>,
+    exclude_boards: HashSet<[u8; 66]>,
     val_keys: HashSet<String>,
     val_writer: Option<BufWriter<File>>,
     train_writer: Option<BufWriter<File>>,
@@ -1213,6 +1241,7 @@ impl RecordWriterV2 {
             shard_pos,
             max_pos,
             exclude,
+            exclude_boards: HashSet::new(),
             val_keys: HashSet::new(),
             val_writer: None,
             train_writer: None,
@@ -1224,10 +1253,24 @@ impl RecordWriterV2 {
         }
     }
 
+    pub fn set_exclude_boards(&mut self, boards: HashSet<[u8; 66]>) {
+        self.exclude_boards = boards;
+    }
+
     pub fn write(&mut self, key: &str, rec: &[u8; REC_V2]) -> bool {
         if self.exclude.contains(key) || self.val_keys.contains(key) {
             self.skipped += 1;
             return false;
+        }
+        if !self.exclude_boards.is_empty() {
+            let mut bk = [0u8; 66];
+            bk[..64].copy_from_slice(&rec[..64]);
+            bk[64] = rec[150];
+            bk[65] = rec[151];
+            if self.exclude_boards.contains(&bk) {
+                self.skipped += 1;
+                return false;
+            }
         }
         if self.val_written < self.val_pos && (fnv1a(key) % self.val_stride == 0) {
             if self.val_writer.is_none() {
@@ -1371,5 +1414,19 @@ mod tests {
         assert_eq!(rd_u16(&rec, 146), 1 << 1); // q_mask bit 1
         assert_eq!(rec[158], 2); // source_id = selfplay
         assert_eq!(rec[159], 42); // plies_left
+    }
+
+    #[test]
+    fn forced_moves_bypass_min_pvs_guardrail() {
+        // Position where White has only 2 legal moves (king moves g1h1 or g1f1)
+        let fen = "6k1/8/8/8/8/8/5r2/6K1 w - - 0 1";
+        let pvs = vec![pv(Some(-900), None, "g1h1", "f2g2")];
+        let mut opts = PrepOpts::default();
+        opts.min_pvs = 3;
+        opts.forced_max_legal = 0;
+        assert!(build_record_v2(fen, 20, &pvs, &opts).is_none());
+        opts.forced_max_legal = 2;
+        let (_, rec) = build_record_v2(fen, 20, &pvs, &opts).unwrap();
+        assert_eq!(rec[156], 1);
     }
 }

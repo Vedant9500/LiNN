@@ -64,8 +64,10 @@ def paired_test(games):
     }
 
 
-def passes(result, cfg):
-    return result["score"] >= cfg.margin + 0.5 and result["p"] <= cfg.alpha / cfg.generations
+def passes(result, cfg, attempts=None):
+    return result["score"] >= cfg.margin + 0.5 and result["p"] <= cfg.alpha / (
+        attempts or cfg.generations
+    )
 
 
 def propose(parent, children, points, strategy, step_fraction=1.0):
@@ -160,14 +162,12 @@ class Run:
         self.stages.append(tag)
         return games
 
-    def execute(self):
+    def inputs(self, count):
         c = self.cfg
         base, anchor = Path(c.base).read_bytes(), Path(c.anchor).read_bytes()
         if (digest(base), digest(anchor)) != (c.base_sha256, c.anchor_sha256):
             raise ValueError("base or anchor changed")
         heads(base)
-        width = c.openings + c.promotion + c.guard
-        count = c.generations * width + c.holdout
         path = self.out / "book.json"
         if not self.verify and not path.exists():
             save(path, json.dumps(book(c, count)).encode())
@@ -176,6 +176,38 @@ class Run:
             raise ValueError("bad opening split")
         if self.verify and lines != book(c, count):
             raise ValueError("opening book does not match seed")
+        return base, anchor, lines
+
+    def challenge(self, tag, history, pool, challenger, gate, guard, row, attempts=None):
+        c = self.cfg
+        trial = [pool[0], challenger]
+        direct = self.match(tag + "-promotion", trial, [(0, 1)], gate, c.budget)
+        result = row["promotion"] = paired_test(direct)
+        decision = "promotion failed"
+        if passes(result, c, attempts):
+            # Test the challenger and incumbent on identical historical opponents.
+            fixtures = [(i, j + 2) for i in (0, 1) for j in range(len(pool) - 1)]
+            safe = True
+            if fixtures:
+                cross = self.match(tag + "-history", trial + pool[1:], fixtures, guard, c.budget)
+                table = standings(cross, len(pool) + 1)
+                row["history_points"] = [r["points"] for r in table[:2]]
+                safe = table[1]["points"] >= table[0]["points"]
+            if c.transfer != c.budget:
+                deeper = self.match(tag + "-transfer", trial, [(0, 1)], guard, c.transfer)
+                row["transfer"] = paired_test(deeper)
+                safe &= row["transfer"]["score"] >= 0.5
+            decision = "promoted" if safe else "guard failed"
+        if decision == "promoted":
+            history.append(challenger)
+            self.artifact(tag + ".bin", challenger[1])
+        return decision
+
+    def execute(self):
+        c = self.cfg
+        width = c.openings + c.promotion + c.guard
+        count = c.generations * width + c.holdout
+        base, anchor, lines = self.inputs(count)
         history = [("ancestor", base)]
         results = []
         rng = np.random.default_rng(c.seed)
@@ -203,34 +235,12 @@ class Run:
                 "candidate": digest(child),
                 "drift": delta,
             }
-            trial = [pool[0], (tag, child)]
             if child == parent:
                 decision = "no signal"
             elif delta > c.max_drift:
                 decision = "drift cap"
             else:
-                direct = self.match(tag + "-promotion", trial, [(0, 1)], gate, c.budget)
-                result = row["promotion"] = paired_test(direct)
-                decision = "promotion failed"
-                if passes(result, c):
-                    # Test the challenger and incumbent on identical historical opponents.
-                    fixtures = [(i, j + 2) for i in (0, 1) for j in range(len(pool) - 1)]
-                    safe = True
-                    if fixtures:
-                        cross = self.match(
-                            tag + "-history", trial + pool[1:], fixtures, guard, c.budget
-                        )
-                        table = standings(cross, len(pool) + 1)
-                        row["history_points"] = [r["points"] for r in table[:2]]
-                        safe = table[1]["points"] >= table[0]["points"]
-                    if c.transfer != c.budget:
-                        deeper = self.match(tag + "-transfer", trial, [(0, 1)], guard, c.transfer)
-                        row["transfer"] = paired_test(deeper)
-                        safe &= row["transfer"]["score"] >= 0.5
-                    decision = "promoted" if safe else "guard failed"
-            if decision == "promoted":
-                history.append((tag, child))
-                self.artifact(tag + ".bin", child)
+                decision = self.challenge(tag, history, pool, (tag, child), gate, guard, row)
             row.update(decision=decision, champion=history[-1][0])
             results.append(row)
             self.artifact(tag + "-decision.json", json.dumps(row, indent=2).encode())
@@ -249,6 +259,11 @@ class Run:
                     msg += f" transfer={row['transfer']['score']:.1%}"
                 print(tag, msg, decision, "parent", history[-1][0], flush=True)
 
+        self.finish(history, lines, results)
+
+    def finish(self, history, lines, results):
+        c = self.cfg
+        base = history[0][1]
         self.artifact("champion.bin", history[-1][1])
         tests = {}
         if history[-1][1] != base:
@@ -278,10 +293,12 @@ class Run:
         )
 
 
-def restore(path, verify):
+def restore(path, verify, runner=Run):
     c = argparse.Namespace(**json.loads((path / "config.json").read_text()))
     c.out = path
-    run = Run(c, verify)
+    if getattr(c, "version", None) != getattr(runner, "version", None):
+        raise ValueError("use the same runner that created this run")
+    run = runner(c, verify)
     if verify:
         if not __debug__:
             raise RuntimeError("verification requires assertions")
@@ -292,14 +309,13 @@ def restore(path, verify):
         run.execute()
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
+def parser(description, sigma_help="maximum relative step per head"):
+    p = argparse.ArgumentParser(description=description)
     action = p.add_mutually_exclusive_group(required=True)
     for opt in ("out", "resume", "verify"):
         action.add_argument("--" + opt, type=Path)
     p.add_argument("--base", type=Path, default=BASE)
     p.add_argument("--anchor", type=Path, default=BASE.with_name("lily_v2.bin"))
-    p.add_argument("--strategy", choices=["es", "winner"], default="es")
     p.add_argument(
         "--balanced", action="store_true", help="screen random 10–12 full-move starts with Stockfish"
     )
@@ -320,19 +336,21 @@ def main():
         "seed": 418,
     }.items():
         p.add_argument("--" + key, type=int, default=default)
-    p.add_argument("--sigma", type=float, default=0.005, help="maximum relative step per head")
-    p.add_argument("--probe-sigma", type=float, help="ES sampling radius (default: sigma)")
+    p.add_argument("--sigma", type=float, default=0.005, help=sigma_help)
     p.add_argument("--margin", type=float, default=0.02)
     p.add_argument("--alpha", type=float, default=0.05)
     p.add_argument("--max-drift", type=float, default=0.05)
-    c = p.parse_args()
+    return p
+
+
+def launch(p, c, runner=Run, attempts=None):
     subprocess.run(
         ["cargo", "build", "--release", "--locked", "--target-dir", HERE / "target"],
         cwd=HERE,
         check=True,
     )
     if c.verify or c.resume:
-        restore(c.verify or c.resume, bool(c.verify))
+        restore(c.verify or c.resume, bool(c.verify), runner)
         return
     if min(c.generations, c.pairs, c.openings, c.promotion, c.guard, c.holdout, c.workers) < 1:
         p.error("counts must be positive")
@@ -340,14 +358,8 @@ def main():
         p.error("budgets, history size and seed must be nonnegative")
     if not (0 < c.sigma <= 1 and 0 < c.alpha < 1 and 0 <= c.margin <= 0.5 and 0 < c.max_drift <= 1):
         p.error("invalid sigma, alpha, margin or drift")
-    if 2.0 ** (-c.promotion) > c.alpha / c.generations:
+    if 2.0 ** (-c.promotion) > c.alpha / (attempts or c.generations):
         p.error("too few promotion opening pairs for the chosen alpha and generations")
-    if c.probe_sigma is None:
-        c.probe_sigma = c.sigma
-    if not c.sigma <= c.probe_sigma <= 1:
-        p.error("probe sigma must be between sigma and 1")
-    if c.strategy == "winner" and c.probe_sigma != c.sigma:
-        p.error("winner mode uses the actual winning child, so both sigmas must match")
     if c.balanced:
         if c.sf_nodes < 1 or c.max_cp < 0:
             p.error("--sf-nodes must be positive and --max-cp nonnegative")
@@ -361,7 +373,22 @@ def main():
     c.numpy = np.__version__
     c.out.mkdir(parents=True, exist_ok=False)
     save(c.out / "config.json", json.dumps(vars(c), default=str, indent=2).encode())
-    Run(c).execute()
+    runner(c).execute()
+
+
+def main():
+    p = parser(__doc__)
+    p.add_argument("--strategy", choices=["es", "winner"], default="es")
+    p.add_argument("--probe-sigma", type=float, help="ES sampling radius (default: sigma)")
+    c = p.parse_args()
+    if not (c.verify or c.resume):
+        if c.probe_sigma is None:
+            c.probe_sigma = c.sigma
+        if not c.sigma <= c.probe_sigma <= 1:
+            p.error("probe sigma must be between sigma and 1")
+        if c.strategy == "winner" and c.probe_sigma != c.sigma:
+            p.error("winner mode uses the actual winning child, so both sigmas must match")
+    launch(p, c)
 
 
 if __name__ == "__main__":

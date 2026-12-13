@@ -14,8 +14,8 @@ use arrow::array::{
     UInt8Array,
 };
 use linn::prep_v2::{
-    arg_flag, build_record_v2, exclusion_from_epd, exclusion_from_puzzles, PrepOpts, PvIn,
-    RecordWriterV2, REC_V2,
+    arg_flag, build_record_v2, exclusion_from_epd, exclusion_from_puzzles, exclusion_from_v2_boards,
+    PrepOpts, PvIn, RecordWriterV2, REC_V2,
 };
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rayon::prelude::*;
@@ -64,10 +64,13 @@ impl FenAcc {
         }
         let groups = std::mem::take(&mut self.groups);
         let fen = std::mem::take(&mut self.fen);
+        // Prefer MultiPV groups meeting `min_pvs` before deep single-PV entries;
+        // `build_record_v2` enforces `min_pvs || forced_max_legal || low_pv_keep`.
+        let want_pvs = min_pvs.max(1);
         let (depth, _, pvs) = groups
             .into_iter()
-            .filter(|(d, _, pvs)| *d >= min_depth && pvs.len() >= min_pvs)
-            .max_by_key(|(d, _, pvs)| (*d, pvs.len()))?;
+            .filter(|(d, _, pvs)| *d >= min_depth && !pvs.is_empty())
+            .max_by_key(|(d, _, pvs)| (pvs.len() >= want_pvs, pvs.len().min(8), *d))?;
         Some((fen, depth, pvs))
     }
 
@@ -134,6 +137,8 @@ fn main() {
         min_knodes: get("--min-knodes", "0").parse().unwrap_or(0),
         decided_drop: get("--decided-drop", "0").parse().unwrap_or(0.0),
         opening_drop: get("--opening-drop", "0").parse().unwrap_or(0.0),
+        low_pv_keep: get("--low-pv-keep", "0").parse().unwrap_or(0.0),
+        forced_max_legal: get("--forced-max-legal", "0").parse().unwrap_or(0),
         source_id: 0,
     };
     let max_lines: u64 = get("--max-lines", "0").parse().unwrap_or(0);
@@ -159,6 +164,16 @@ fn main() {
         exclude,
         val_stride,
     );
+    if let Some(v2p) = arg_flag(&args, "--exclude-v2") {
+        let mut bk = HashSet::new();
+        for p in v2p.split(',') {
+            if !p.trim().is_empty() {
+                bk.extend(exclusion_from_v2_boards(p.trim()));
+            }
+        }
+        println!("prep_v2_parquet: excluded v2 boards = {}", bk.len());
+        writer.set_exclude_boards(bk);
+    }
     let t0 = Instant::now();
     let mut rows_read = 0u64;
     let mut parse_none = 0u64;

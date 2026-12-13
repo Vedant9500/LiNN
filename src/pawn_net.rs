@@ -161,8 +161,12 @@ struct V3Heads {
     n_hl_bins: usize,
     v_sf_bins_w: Vec<f32>,        // [n_hl_bins, 64]
     v_sf_bins_b: Vec<f32>,        // [n_hl_bins]
+    v_wdl_in_w: Option<Vec<f32>>, // [64, dim] (Stage A split_vh)
+    v_wdl_in_b: Option<Vec<f32>>, // [64]
     v_wdl_w: Option<Vec<f32>>,    // [3, 64]
     v_wdl_b: Option<Vec<f32>>,    // [3]
+    v_err_in_w: Option<Vec<f32>>, // [64, dim] (Stage A split_vh)
+    v_err_in_b: Option<Vec<f32>>, // [64]
     err_w: Option<Vec<f32>>,      // [64]
     err_b: f32,
     q_dim: usize,
@@ -451,9 +455,17 @@ impl PawnNet {
                     return Err(format!("bad v_sf_bins.weight dims {vsfd:?}"));
                 }
                 expect_dims(&map, "v_sf_bins.bias", &[vsfd[0]])?;
+                if map.contains_key("v_wdl_in.weight") {
+                    expect_dims(&map, "v_wdl_in.weight", &[64, vdim])?;
+                    expect_dims(&map, "v_wdl_in.bias", &[64])?;
+                }
                 if map.contains_key("v_wdl.weight") {
                     expect_dims(&map, "v_wdl.weight", &[3, 64])?;
                     expect_dims(&map, "v_wdl.bias", &[3])?;
+                }
+                if map.contains_key("v_err_in.weight") {
+                    expect_dims(&map, "v_err_in.weight", &[64, vdim])?;
+                    expect_dims(&map, "v_err_in.bias", &[64])?;
                 }
                 if map.contains_key("err_head.weight") {
                     expect_dims(&map, "err_head.weight", &[1, 64])?;
@@ -602,10 +614,26 @@ impl PawnNet {
             let v_sf_t = take_tensor(&mut map, "v_sf_bins.weight")?;
             let n_hl_bins = v_sf_t.dims[0];
             let v_sf_bins_b = take_tensor(&mut map, "v_sf_bins.bias")?.data;
+            let (v_wdl_in_w, v_wdl_in_b) = if map.contains_key("v_wdl_in.weight") {
+                (
+                    Some(take_tensor(&mut map, "v_wdl_in.weight")?.data),
+                    Some(take_tensor(&mut map, "v_wdl_in.bias")?.data),
+                )
+            } else {
+                (None, None)
+            };
             let (v_wdl_w, v_wdl_b) = if map.contains_key("v_wdl.weight") {
                 (
                     Some(take_tensor(&mut map, "v_wdl.weight")?.data),
                     Some(take_tensor(&mut map, "v_wdl.bias")?.data),
+                )
+            } else {
+                (None, None)
+            };
+            let (v_err_in_w, v_err_in_b) = if map.contains_key("v_err_in.weight") {
+                (
+                    Some(take_tensor(&mut map, "v_err_in.weight")?.data),
+                    Some(take_tensor(&mut map, "v_err_in.bias")?.data),
                 )
             } else {
                 (None, None)
@@ -630,8 +658,12 @@ impl PawnNet {
                 n_hl_bins,
                 v_sf_bins_w: v_sf_t.data,
                 v_sf_bins_b,
+                v_wdl_in_w,
+                v_wdl_in_b,
                 v_wdl_w,
                 v_wdl_b,
+                v_err_in_w,
+                v_err_in_b,
                 err_w,
                 err_b,
                 q_dim,
@@ -1013,8 +1045,20 @@ impl PawnNet {
                         v_anchors[bi] = (wp_sf / (1.0 - wp_sf)).ln();
                     }
                     if let (Some(wdl_w), Some(wdl_b)) = (&v3.v_wdl_w, &v3.v_wdl_b) {
+                        let vh_wdl_buf;
+                        let vh_wdl: &[f32] = if let (Some(in_w), Some(in_b)) = (&v3.v_wdl_in_w, &v3.v_wdl_in_b) {
+                            let mut tmp = vec![0.0f32; bs * 64];
+                            matmul_nt_ex(&pooled, in_w, Some(in_b), &mut tmp, bs, 64, d, parallel);
+                            for v in &mut tmp {
+                                *v = gelu(*v);
+                            }
+                            vh_wdl_buf = tmp;
+                            &vh_wdl_buf
+                        } else {
+                            &vh
+                        };
                         let mut wdl_logits = vec![0.0f32; bs * 3];
-                        matmul_nt_ex(&vh, wdl_w, Some(wdl_b), &mut wdl_logits, bs, 3, 64, parallel);
+                        matmul_nt_ex(vh_wdl, wdl_w, Some(wdl_b), &mut wdl_logits, bs, 3, 64, parallel);
                         let mut wp_vec = vec![0.0f32; bs];
                         for bi in 0..bs {
                             let wl = &wdl_logits[bi * 3..(bi + 1) * 3];
@@ -1030,8 +1074,20 @@ impl PawnNet {
                         wps_override = Some(wp_vec);
                     }
                     if let Some(err_w) = &v3.err_w {
+                        let vh_err_buf;
+                        let vh_err: &[f32] = if let (Some(in_w), Some(in_b)) = (&v3.v_err_in_w, &v3.v_err_in_b) {
+                            let mut tmp = vec![0.0f32; bs * 64];
+                            matmul_nt_ex(&pooled, in_w, Some(in_b), &mut tmp, bs, 64, d, parallel);
+                            for v in &mut tmp {
+                                *v = gelu(*v);
+                            }
+                            vh_err_buf = tmp;
+                            &vh_err_buf
+                        } else {
+                            &vh
+                        };
                         for bi in 0..bs {
-                            let el = dot_f32(&vh[bi * 64..(bi + 1) * 64], err_w) + v3.err_b;
+                            let el = dot_f32(&vh_err[bi * 64..(bi + 1) * 64], err_w) + v3.err_b;
                             err_hats[bi] = 1.0 / (1.0 + (-el).exp());
                         }
                     }

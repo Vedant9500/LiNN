@@ -1,6 +1,6 @@
 //! Batch arena. One immutable net per player, independent contexts per game.
 use cozy_chess::util::{display_uci_move, parse_uci_move};
-use cozy_chess::Color;
+use cozy_chess::{Color, Move};
 use linn::fast_search::{search_c, searchless_move, EvalCtx, SearchCOptions};
 use linn::pawn_net::PawnNet;
 use linn::{GameOutcome, HistoryBoard};
@@ -42,20 +42,36 @@ fn opening(net: &PawnNet, draws: &Value) -> Value {
     json!({"moves":moves, "hash":game.board().hash_without_ep().to_string()})
 }
 
-fn play(nets: &[PawnNet], line: &Value, white: usize, black: usize, budget: usize) -> Value {
+fn position(line: &Value) -> HistoryBoard {
     let mut game = HistoryBoard::startpos();
     for m in line["moves"].as_array().unwrap() {
         let mv = parse_uci_move(game.board(), m.as_str().unwrap()).unwrap();
         game.play(mv);
     }
+    game
+}
+
+fn choose(ctx: &mut EvalCtx, game: &HistoryBoard, opts: &SearchCOptions) -> Move {
+    if opts.budget_nn == 0 {
+        searchless_move(ctx, Some(game), game.board()).0
+    } else {
+        search_c(ctx, Some(game), game.board(), opts).0
+    }
+    .expect("no move in live position")
+}
+
+fn play(
+    nets: &[PawnNet],
+    line: &Value,
+    white: usize,
+    black: usize,
+    opts: &SearchCOptions,
+) -> Value {
+    let mut game = position(line);
     let mut players = [
         EvalCtx::new(&nets[white], 512),
         EvalCtx::new(&nets[black], 512),
     ];
-    let opts = SearchCOptions {
-        budget_nn: budget,
-        ..Default::default()
-    };
     let mut moves = vec![];
     let (score, reason) = loop {
         match game.outcome() {
@@ -67,12 +83,7 @@ fn play(nets: &[PawnNet], line: &Value, white: usize, black: usize, budget: usiz
         }
         let b = game.board();
         let ctx = &mut players[usize::from(b.side_to_move() == Color::Black)];
-        let mv = if budget == 0 {
-            searchless_move(ctx, Some(&game), b).0
-        } else {
-            search_c(ctx, Some(&game), b, &opts).0
-        }
-        .expect("no move in live position");
+        let mv = choose(ctx, &game, opts);
         moves.push(display_uci_move(b, mv).to_string());
         game.play(mv);
     };
@@ -88,11 +99,30 @@ fn main() {
         .iter()
         .map(|p| PawnNet::load(p.as_str().unwrap()).unwrap())
         .collect();
+    let opts = SearchCOptions {
+        budget_nn: job["budget"].as_u64().unwrap_or_default() as usize,
+        ..Default::default()
+    };
     let results: Vec<_> = if let Some(draws) = job["draws"].as_array() {
         draws.par_iter().map(|d| opening(&nets[0], d)).collect()
+    } else if let Some(lines) = job["probes"].as_array() {
+        lines
+            .par_iter()
+            .map(|line| {
+                let game = position(line);
+                let moves: Vec<_> = nets
+                    .iter()
+                    .map(|net| {
+                        let mv = choose(&mut EvalCtx::new(net, 512), &game, &opts);
+                        display_uci_move(game.board(), mv).to_string()
+                    })
+                    .collect();
+                json!(moves)
+            })
+            .collect()
     } else {
         let lines = job["openings"].as_array().unwrap();
-        let budget = job["budget"].as_u64().unwrap() as usize;
+        assert!(job["budget"].is_u64());
         // Explicit fixtures allow equal schedules against a common panel.
         // Legacy runs still use the full round robin.
         let fixtures: Vec<[usize; 2]> = match job.get("fixtures") {
@@ -111,7 +141,7 @@ fn main() {
         }
         pairs
             .par_iter()
-            .map(|&(a, b, line)| play(&nets, line, a, b, budget))
+            .map(|&(a, b, line)| play(&nets, line, a, b, &opts))
             .collect()
     };
     serde_json::to_writer(std::io::stdout().lock(), &results).unwrap();

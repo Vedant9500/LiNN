@@ -18,7 +18,7 @@ Mode C counts for v3 and Flash are 1,000-puzzle subsets; v2's is the full 10,000
 
 - **v2 — champion (UCI default).** An 8-layer transformer over the 64 squares, with geometric attention bias and a bilinear policy head scoring all 4,096 from-to move pairs. Trained in one pass on Stockfish MultiPV evaluations, with win-probability targets. Still the strongest known Lily net in games.
 - **v3 — experimental.** Same size class as v2, with Dueling-Q and error heads built for Mode C. It solves fewer puzzles searchless than v2 and far fewer of the hard-miss set, and was never promoted — kept as the reference point the smaller models are measured against.
-- **Flash v4 — the small model.** 742,795 parameters (dim 96 × 7 layers), 917K on disk. Trained on 150M positions: Stockfish MultiPV plus an action-value slice, decontaminated puzzles and self-play, after a full audit fixed legality, contamination, and loss bugs in the pipeline. At ~0.9 ms/eval it searches fast, solves hard tactics better than v3 (92 vs 25 on the hard-miss set), and plays ~90 Elo below v3 at equal clock. Try it: `./target/release/uci --net=nets/lily_v4_flash.bin`
+- **Flash v4 — the small model.** 742,795 parameters (dim 96 × 7 layers), 917K on disk. Trained on 150M positions: Stockfish MultiPV plus an action-value slice, decontaminated puzzles and self-play, after a full audit fixed legality, contamination, and loss bugs in the pipeline. At ~0.9 ms/eval it searches fast, solves hard tactics better than v3 (92 vs 25 on the hard-miss set), and plays ~90 Elo below v3 at equal clock. Try it: `./target/release/uci --net=nets/lily_v4_flash.bin` — published weights: [huggingface.co/vedant95/lily-v4-flash](https://huggingface.co/vedant95/lily-v4-flash) (SHA-256 in `nets/lily_v4_flash.bin.sha256`).
 
 ## What is unique
 
@@ -61,7 +61,7 @@ UCI options: `Net`, `Hash`, `Search` (`c` = Mode C, default; `ab` = legacy AB hy
 - `scripts/stockfish_vs_lily.py`, `scripts/webui/` — live match runner and browser UI
 - `nets/lily_v2.bin` — champion net, UCI default
 - `nets/lily_v3.bin` — experimental v3 net, local-only, see `nets/lily_v3.bin.provenance.txt`
-- `nets/lily_v4_flash.bin` — 0.74M-parameter Flash net (~2,680 Elo), local-only, see `nets/lily_v4_flash.bin.provenance.txt`
+- `nets/lily_v4_flash.bin` — 0.74M-parameter Flash net (~2,680 Elo); gitignored locally but published at [huggingface.co/vedant95/lily-v4-flash](https://huggingface.co/vedant95/lily-v4-flash), see `nets/lily_v4_flash.bin.provenance.txt`
 - `regression/` — known-failure positions and the hard 263-puzzle miss set
 
 ## What is next

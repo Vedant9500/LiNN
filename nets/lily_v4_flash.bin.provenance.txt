@@ -6,7 +6,7 @@ Export: training/export_v3.py --stage1 --int8 (strict load + eps_adv assert).
 Data: HF-110M + chess-av-mates 40.7M + puzzles-clean x6 + selfplay-clean x2
 (151M eff. rows; audits for legality/contamination in docs/v4-flashlite-2026-12-13.md).
 Pre-tail main checkpoint preserved at /mnt/games/lily_v4flash/runs/full1-backup-main/.
-SHA256 in lily_v4_flash.bin.sha256. nets/*.bin is gitignored: local-only file.
+SHA256 in lily_v4_flash.bin.sha256. nets/*.bin is gitignored in this repo; this exact file (same SHA256) is published at https://huggingface.co/vedant95/lily-v4-flash.
 Select via UCI `Net` option / LINN_NET / --net=nets/lily_v4_flash.bin.
 
 Rust gates (2026-12-13): infer seq B=1 0.88 ms (v3/v2 1.89-1.90 ms);

@@ -15,6 +15,11 @@
   `nets/lily_v3.bin.provenance.txt`. Champion remains `nets/lily_v2.bin`
   (the UCI default). Pick v3 via UCI `Net` option / `LINN_NET` /
   `--net=nets/lily_v3.bin`.
+- **v4 Flash net (published)**: `nets/lily_v4_flash.bin` (gitignored) is
+  public at https://huggingface.co/vedant95/lily-v4-flash (MIT; SHA256 in
+  `nets/lily_v4_flash.bin.sha256`, verified identical on download).
+  Anyone can fetch it there instead of training; select via UCI `Net` /
+  `LINN_NET` / `--net=nets/lily_v4_flash.bin`.
 - **v3 training runs** (checkpoints, logs, exported variants):
   `/mnt/games/lily_v3/runs/{s0-10m,s2-full,s2-tail}/` (`best.pt`,
   `ema_final.pt`, `final.pt`, `lily_v3_s*.bin`, `metrics.jsonl`),

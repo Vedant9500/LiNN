@@ -212,6 +212,10 @@ fn play_game(
     opts_c.opp_tact_min_depth = std::env::var("LINN_C_OPP_TACT_MINDEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.opp_tact_min_depth);
     opts_c.sibling_refute_floor = std::env::var("LINN_C_SIBLING_REFUTE_FLOOR").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.sibling_refute_floor);
     if let Ok(v) = std::env::var("LINN_C_SUBTREE_DECAY") { opts_c.subtree_decay = v != "0"; }
+    opts_c.threads = std::env::var("LINN_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.threads);
+    let (vlm, vlv) = fast_search::vl_from_env();
+    opts_c.vl_mode = vlm;
+    opts_c.vl_value = vlv;
     opts_c.cheap_veto = std::env::var_os("LINN_CHEAP_VETO").is_some();
     opts_c.cheap_veto_cp = std::env::var("LINN_CHEAP_VETO_CP").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.cheap_veto_cp);
     opts_c.cheap_ab_nodes = std::env::var("LINN_CHEAP_AB_NODES").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.cheap_ab_nodes);

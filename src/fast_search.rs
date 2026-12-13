@@ -1226,6 +1226,7 @@ struct EdgeC {
     w2: f64, // summed squared backed-up values (Welford/LCB, scaled with w on decay)
     child: Option<usize>,
     rank: u16,      // prior rank at expansion (0 = top prior); widening gate
+    in_flight: u32, // threaded search: sims currently dispatched through this edge (virtual loss/mean); always 0 single-threaded
     child_hash: u64, // hash of play(parent, mv), computed once at expansion
     tactical: bool, // gives check, or queen lands within Chebyshev 2 of the enemy king (expansion-time)
 }
@@ -1478,6 +1479,29 @@ impl CTree {
     }
 }
 
+/// In-flight-edge virtual-loss flavour for threaded Mode C (see
+/// `SearchCOptions::vl_mode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VlMode {
+    /// Virtual mean: Q held at its current estimate, in-flight sims only
+    /// inflate N (shrinking the UCB bonus). Gentle at low visit counts.
+    Mean,
+    /// Classic virtual loss: in-flight sims count as visits at
+    /// `vl_value` (0.0 = a loss), dragging Q down while dispatched.
+    Loss,
+}
+
+/// Env-parsed virtual-loss flavour/value (`LINN_C_VL=loss|mean`, default
+/// mean; `LINN_C_VL_VALUE`, default 0.0).
+pub fn vl_from_env() -> (VlMode, f32) {
+    let mode = match std::env::var("LINN_C_VL").ok().as_deref() {
+        Some("loss") => VlMode::Loss,
+        _ => VlMode::Mean,
+    };
+    let value = std::env::var("LINN_C_VL_VALUE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    (mode, value)
+}
+
 #[derive(Clone, Debug)]
 pub struct SearchCOptions {
     pub budget_nn: usize,      // NN evals (misses) allowed this move
@@ -1598,6 +1622,18 @@ pub struct SearchCOptions {
     pub sibling_refute_floor: f32,
     /// Stage B0 subtree-wide BFS visit decay on tree reuse (false = root only).
     pub subtree_decay: bool,
+    /// Worker threads for Mode C: 1 (default) = classic single-thread loop,
+    /// bit-identical. >1 = shared-tree SMP: `threads` workers dispatch
+    /// B=1 leaves concurrently behind one coarse tree lock, NN evals run
+    /// outside the lock, in-flight edges are virtual-loss/mean adjusted.
+    /// Env `LINN_THREADS` (runners) / UCI `Threads` option. Root-mode 5
+    /// (LCB snapshot) and PV-injection fall back to the classic loop.
+    pub threads: usize,
+    /// In-flight scoring flavour when `threads > 1` (env `LINN_C_VL`).
+    pub vl_mode: VlMode,
+    /// Virtual-loss target value in [0, 1] (`Loss` mode only; env
+    /// `LINN_C_VL_VALUE`, default 0.0).
+    pub vl_value: f32,
 }
 
 impl Default for SearchCOptions {
@@ -1613,7 +1649,8 @@ impl Default for SearchCOptions {
                pv_inject: false, pv_inject_cp: 100, pv_inject_ab_nodes: 200_000, pv_inject_pst_pct: 25,
                policy_temp: 1.0, cpuct_log_factor: 0.0,
                opp_tact_floor_k: 0, opp_tact_min_node_visits: 64, opp_tact_min_depth: 2,
-               sibling_refute_floor: 0.0, subtree_decay: false }
+               sibling_refute_floor: 0.0, subtree_decay: false,
+               threads: 1, vl_mode: VlMode::Mean, vl_value: 0.0 }
     }
 }
 
@@ -1667,7 +1704,7 @@ fn expand_node_c(
     if tree.nodes[idx].legal.len() == 1 {
         let mv = tree.nodes[idx].legal[0];
         let ch = crate::board::effective_ep_hash(&play(&tree.nodes[idx].board, mv));
-        tree.nodes[idx].edges = vec![EdgeC { mv, prior: 1.0, q_init: None, visits: 0, w: 0.0, w2: 0.0, child: None, rank: 0, child_hash: ch, tactical: false }];
+        tree.nodes[idx].edges = vec![EdgeC { in_flight: 0, mv, prior: 1.0, q_init: None, visits: 0, w: 0.0, w2: 0.0, child: None, rank: 0, child_hash: ch, tactical: false }];
         tree.nodes[idx].expanded = true;
         stats.expansions += 1;
         stats.forced_nodes += 1;
@@ -1676,6 +1713,19 @@ fn expand_node_c(
     let board = tree.nodes[idx].board.clone();
     let legal = tree.nodes[idx].legal.clone();
     let ev = ctx.eval_one(&board, &legal);
+    apply_nn_expansion_c(tree, idx, &ev, opts);
+    stats.expansions += 1;
+    ExpandC::Value(ev.wp)
+}
+
+/// Apply an NN evaluation to an unexpanded node: store value/err-hat and
+/// build edges with priors, ranks, child hashes and tactical flags.
+/// Shared by the single-thread expansion and the threaded workers (which
+/// evaluate outside the tree lock and apply here). Caller ensures the
+/// node is not already expanded.
+fn apply_nn_expansion_c(tree: &mut CTree, idx: usize, ev: &EvalOut, opts: &SearchCOptions) {
+    let board = tree.nodes[idx].board.clone();
+    let legal = tree.nodes[idx].legal.clone();
     let node = &mut tree.nodes[idx];
     node.eval_wp = Some(ev.wp);
     node.q_backed = ev.wp;
@@ -1706,7 +1756,7 @@ fn expand_node_c(
                     let (kf, kr) = (k % 8, k / 8);
                     tf.abs_diff(kf) <= 2 && tr.abs_diff(kr) <= 2
                 });
-            EdgeC {
+            EdgeC { in_flight: 0,
                 mv, prior: p,
                 q_init: ev.q_wps.as_ref().map(|qs| qs[i]),
                 visits: 0, w: 0.0, w2: 0.0, child: None,
@@ -1716,8 +1766,6 @@ fn expand_node_c(
         })
         .collect();
     node.expanded = true;
-    stats.expansions += 1;
-    ExpandC::Value(ev.wp)
 }
 
 /// Temper a policy distribution: `p^(1/T)` renormalised (= softmax(logits/T)).
@@ -1861,7 +1909,22 @@ fn select_edge_c(tree: &CTree, idx: usize, opts: &SearchCOptions, tabu: &[usize]
                 .unwrap_or_else(|| edge_q_c(tree, e, edge_fpu, opts)),
             _ => edge_q_c(tree, e, edge_fpu, opts),
         };
-        let u = c_puct * e.prior * sqrt_parent / (1.0 + e.visits as f32);
+        // Threaded in-flight adjustment (in_flight is always 0 on the
+        // single-thread path, so the classic scores are unchanged): Mean
+        // holds Q and inflates N (shrinks U); Loss pulls Q toward
+        // `vl_value` with the in-flight sims counted as visits.
+        let infl = e.in_flight as f32;
+        let (q, visits_eff) = if infl > 0.0 {
+            let nv = e.visits as f32;
+            let q_adj = match opts.vl_mode {
+                VlMode::Mean => q,
+                VlMode::Loss => (q * nv + opts.vl_value * infl) / (nv + infl),
+            };
+            (q_adj, nv + infl)
+        } else {
+            (q, e.visits as f32)
+        };
+        let u = c_puct * e.prior * sqrt_parent / (1.0 + visits_eff);
         let score = q + u;
         if score > best_score + 1e-12 || ((score - best_score).abs() <= 1e-12 && e.prior > best_prior) {
             best = ei;
@@ -1891,16 +1954,18 @@ fn forced_root_floor_edge(tree: &CTree, root: usize, opts: &SearchCOptions, targ
     }
     idx.sort_by(|&a, &b| cmp_f32(node.edges[b].prior, node.edges[a].prior));
     idx.truncate(opts.root_floor_topk);
+    // Effective visits count in-flight sims (0 on the single-thread path).
+    let eff = |i: usize| node.edges[i].visits + node.edges[i].in_flight;
     let mut best: Option<usize> = None;
     for &i in &idx {
-        let v = node.edges[i].visits;
+        let v = eff(i);
         if v >= target {
             continue;
         }
         match best {
             None => best = Some(i),
-            Some(b) if v < node.edges[b].visits
-                || (v == node.edges[b].visits && node.edges[i].prior > node.edges[b].prior) => best = Some(i),
+            Some(b) if v < eff(b)
+                || (v == eff(b) && node.edges[i].prior > node.edges[b].prior) => best = Some(i),
             _ => {}
         }
     }
@@ -3281,6 +3346,368 @@ fn inject_pv_c(
     }
 }
 
+
+/// Backup one simulation along `path` (alternating perspectives), then
+/// solver + recursive recomputation leaf-up. Extracted from `search_c`'s
+/// loop body so the single-thread loop and the threaded workers share one
+/// implementation.
+fn backup_path_c(tree: &mut CTree, path: &[(usize, usize)], leaf_node: Option<usize>, leaf_wp: f32, opts: &SearchCOptions) {
+    if let Some(ln) = leaf_node {
+        tree.nodes[ln].visits += 1;
+        tree.nodes[ln].value_sum += leaf_wp as f64;
+    }
+    let mut v = leaf_wp;
+    for &(ni, ei) in path.iter().rev() {
+        v = 1.0 - v;
+        tree.nodes[ni].edges[ei].visits += 1;
+        tree.nodes[ni].edges[ei].w += v as f64;
+        tree.nodes[ni].edges[ei].w2 += (v as f64) * (v as f64);
+        tree.nodes[ni].visits += 1;
+        tree.nodes[ni].value_sum += v as f64;
+    }
+    if opts.use_solver {
+        if let Some(ln) = leaf_node {
+            recompute_solver_c(tree, ln, opts);
+        }
+        for &(ni, _) in path.iter().rev() {
+            recompute_solver_c(tree, ni, opts);
+        }
+    }
+    if opts.recursive_backup {
+        if let Some(ln) = leaf_node {
+            recompute_q_backed_c(tree, ln, opts.backup_beta);
+        }
+        for &(ni, _) in path.iter().rev() {
+            recompute_q_backed_c(tree, ni, opts.backup_beta);
+        }
+    }
+    if opts.sibling_refute_floor > 0.0 {
+        record_parent_refutes(tree, path);
+    }
+}
+
+// ---------- threaded Mode C: T workers x B=1 leaves, one coarse tree lock ----------
+
+struct ThreadCtl {
+    sims_started: std::sync::atomic::AtomicUsize,
+    productive: std::sync::atomic::AtomicUsize,
+    nn_done: std::sync::atomic::AtomicUsize,
+    stop: std::sync::atomic::AtomicBool,
+}
+
+impl ThreadCtl {
+    fn new() -> Self {
+        Self {
+            sims_started: std::sync::atomic::AtomicUsize::new(0),
+            productive: std::sync::atomic::AtomicUsize::new(0),
+            nn_done: std::sync::atomic::AtomicUsize::new(0),
+            stop: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+enum ThreadSel {
+    /// Leaf resolved exactly under the lock (terminal/solver/fifty/rep/
+    /// cycle): back up immediately, no NN, no lock release needed.
+    Exact { path: Vec<(usize, usize)>, leaf: Option<usize>, wp: f32 },
+    /// Unexpanded leaf needing an NN eval. Path edges are already marked
+    /// in-flight; the worker evaluates `board`/`legal` outside the lock.
+    NeedsEval { path: Vec<(usize, usize)>, leaf: usize, parent: Option<usize>, board: Board, legal: Vec<Move> },
+    /// Leaf already has a sim in flight from another worker: retry the
+    /// descent (after a short yield) instead of duplicating the eval.
+    BusyRetry,
+}
+
+/// Threaded selection descent, mirroring `search_c`'s loop body under the
+/// tree lock. Differences: forced single-move expansions happen in-place;
+/// an NN leaf is returned as a snapshot (path edges marked in-flight)
+/// instead of evaluating here; a busy in-flight leaf yields `BusyRetry`.
+#[allow(clippy::too_many_arguments)]
+fn threaded_select_c(
+    tree: &mut CTree, history: Option<&HistoryBoard>, opts: &SearchCOptions,
+    stats: &mut FastStats, root: usize, root_hm: u32, budget: usize, allow_busy: bool,
+) -> ThreadSel {
+    let mut path: Vec<(usize, usize)> = Vec::with_capacity(32);
+    let mut cur = root;
+    let mut cur_hm = root_hm;
+    loop {
+        if path.len() > 512 {
+            return ThreadSel::Exact { path, leaf: None, wp: 0.5 };
+        }
+        let node = &tree.nodes[cur];
+        if let Some(w) = node.terminal_wp01 {
+            return ThreadSel::Exact { path, leaf: Some(cur), wp: w };
+        }
+        if cur_hm >= 100 {
+            return ThreadSel::Exact { path, leaf: Some(cur), wp: 0.5 };
+        }
+        if opts.use_solver {
+            if let Some(w) = node.solver.wp01() {
+                return ThreadSel::Exact { path, leaf: Some(cur), wp: w };
+            }
+        }
+        if let Some(h) = history {
+            if h.repetition_count(&tree.nodes[cur].board) >= 2 {
+                if opts.use_solver {
+                    tree.nodes[cur].solver = SolverC::Draw;
+                }
+                return ThreadSel::Exact { path, leaf: Some(cur), wp: 0.5 };
+            }
+        }
+        if !tree.nodes[cur].expanded {
+            if tree.nodes[cur].legal.len() == 1 {
+                let mv = tree.nodes[cur].legal[0];
+                let ch = crate::board::effective_ep_hash(&play(&tree.nodes[cur].board, mv));
+                tree.nodes[cur].edges = vec![EdgeC { in_flight: 0, mv, prior: 1.0, q_init: None, visits: 0, w: 0.0, w2: 0.0, child: None, rank: 0, child_hash: ch, tactical: false }];
+                tree.nodes[cur].expanded = true;
+                stats.expansions += 1;
+                stats.forced_nodes += 1;
+            } else {
+                if !allow_busy {
+                    if let Some(&(p, pe)) = path.last() {
+                        if tree.nodes[p].edges[pe].in_flight > 0 {
+                            return ThreadSel::BusyRetry;
+                        }
+                    }
+                }
+                for &(ni, ei) in &path {
+                    tree.nodes[ni].edges[ei].in_flight += 1;
+                }
+                let parent = path.last().map(|&(ni, _)| ni);
+                return ThreadSel::NeedsEval {
+                    path,
+                    leaf: cur,
+                    parent,
+                    board: tree.nodes[cur].board.clone(),
+                    legal: tree.nodes[cur].legal.clone(),
+                };
+            }
+        }
+        if tree.nodes[cur].edges.is_empty() {
+            return ThreadSel::Exact { path, leaf: Some(cur), wp: tree.nodes[cur].est_wp01() };
+        }
+        let mut tabu: Vec<usize> = Vec::new();
+        let parent_visits = path.last().map(|&(ni, _)| tree.nodes[ni].visits).unwrap_or(0);
+        let depth = path.len();
+        let ei = loop {
+            let cand = if cur == root {
+                let target = ((budget / opts.root_floor_div.max(1)).clamp(8, 4000)) as u32;
+                forced_root_floor_edge(tree, root, opts, target)
+                    .unwrap_or_else(|| select_edge_c(tree, cur, opts, &tabu, parent_visits, depth))
+            } else {
+                select_edge_c(tree, cur, opts, &tabu, parent_visits, depth)
+            };
+            let ch = tree.nodes[cur].edges[cand].child_hash;
+            let cyc = tree.nodes[root].hash == ch
+                || path.iter().any(|&(ni, _)| tree.nodes[ni].hash == ch)
+                || tree.nodes[cur].hash == ch;
+            if !cyc || tabu.len() >= 8 {
+                break cand;
+            }
+            tabu.push(cand);
+        };
+        let child_hash = tree.nodes[cur].edges[ei].child_hash;
+        let on_path = tree.nodes[root].hash == child_hash
+            || path.iter().any(|&(ni, _)| tree.nodes[ni].hash == child_hash)
+            || tree.nodes[cur].hash == child_hash;
+        path.push((cur, ei));
+        if on_path {
+            let rep = if tree.nodes[root].hash == child_hash {
+                root
+            } else if let Some(&(ni, _)) = path.iter().find(|&&(ni, _)| tree.nodes[ni].hash == child_hash) {
+                ni
+            } else {
+                cur
+            };
+            return ThreadSel::Exact { path, leaf: None, wp: tree.nodes[rep].est_wp01() };
+        }
+        let ci = match tree.nodes[cur].edges[ei].child {
+            Some(ci) => ci,
+            None => create_child_c(tree, cur, ei),
+        };
+        if path.iter().any(|&(ni, _)| ni == ci) {
+            return ThreadSel::Exact { path, leaf: None, wp: tree.nodes[ci].est_wp01() };
+        }
+        {
+            let mv = tree.nodes[cur].edges[ei].mv;
+            let pb = &tree.nodes[cur].board;
+            let resets = is_capture(pb, mv) || pb.piece_on(mv.from) == Some(Piece::Pawn);
+            cur_hm = if resets { 0 } else { cur_hm + 1 };
+        }
+        cur = ci;
+    }
+}
+
+/// One threaded-search worker: alternate locked selection/backup with
+/// unlocked B=1 NN evaluation on its own `EvalCtx` (own NN cache; the main
+/// worker runs on the caller's ctx). Returns this worker's stats delta.
+#[allow(clippy::too_many_arguments)]
+fn threaded_worker_loop(
+    ctx: &mut EvalCtx, history: Option<&HistoryBoard>, opts: &SearchCOptions,
+    cell: &std::sync::Mutex<CTree>, ctl: &ThreadCtl,
+    root: usize, root_hm: u32, budget: usize, max_productive: usize, hard_sims: usize,
+) -> FastStats {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (s_evals, s_hits) = (ctx.nn_evals, ctx.cache_hits);
+    let mut stats = FastStats::default();
+    let mut busy_retries = 0u32;
+    'outer: loop {
+        if ctl.stop.load(Relaxed) || ctx.deadline_exceeded() {
+            break;
+        }
+        if ctl.nn_done.load(Relaxed) >= budget {
+            break;
+        }
+        if ctl.productive.load(Relaxed) >= max_productive || ctl.sims_started.load(Relaxed) >= hard_sims {
+            ctl.stop.store(true, Relaxed);
+            break;
+        }
+        let mut sim_done = false;
+        {
+            let mut guard = cell.lock().unwrap();
+            if opts.use_solver && guard.nodes[root].solver != SolverC::Unknown {
+                ctl.stop.store(true, Relaxed);
+                break 'outer;
+            }
+            let nodes_before = guard.nodes.len();
+            let allow_busy = busy_retries > 50;
+            match threaded_select_c(&mut guard, history, opts, &mut stats, root, root_hm, budget, allow_busy) {
+                ThreadSel::BusyRetry => {
+                    busy_retries += 1;
+                }
+                ThreadSel::Exact { path, leaf, wp } => {
+                    busy_retries = 0;
+                    backup_path_c(&mut guard, &path, leaf, wp, opts);
+                    ctl.sims_started.fetch_add(1, Relaxed);
+                    if guard.nodes.len() > nodes_before {
+                        ctl.productive.fetch_add(1, Relaxed);
+                    }
+                    sim_done = true;
+                }
+                ThreadSel::NeedsEval { path, leaf, parent, board, legal } => {
+                    busy_retries = 0;
+                    ctl.sims_started.fetch_add(1, Relaxed);
+                    let grew_selection = guard.nodes.len() > nodes_before;
+                    drop(guard);
+                    // ---- outside the lock: mate-in-1 oracle, else B=1 NN ----
+                    let nn_before = ctx.nn_evals;
+                    let mut mate_value: Option<f32> = None;
+                    if opts.use_mate1 && !ctx.deadline_exceeded() {
+                        let (mate_mv, used) = find_forced_mate_nodes(&board, 1, opts.mate_node_cap);
+                        stats.mate_oracle_nodes += used;
+                        if mate_mv.is_some() {
+                            mate_value = Some(1.0);
+                        }
+                    }
+                    let leaf_wp = if let Some(w) = mate_value {
+                        let mut g = cell.lock().unwrap();
+                        if !g.nodes[leaf].expanded {
+                            g.nodes[leaf].mate1 = true;
+                            if opts.use_solver {
+                                g.nodes[leaf].solver = SolverC::Win(1);
+                            }
+                            g.nodes[leaf].q_backed = 1.0;
+                            g.nodes[leaf].q_backed_valid = true;
+                            stats.expansions += 1;
+                        }
+                        for &(ni, ei) in &path {
+                            let e = &mut g.nodes[ni].edges[ei];
+                            e.in_flight = e.in_flight.saturating_sub(1);
+                        }
+                        backup_path_c(&mut g, &path, Some(leaf), w, opts);
+                        w
+                    } else {
+                        let ev = ctx.eval_one(&board, &legal);
+                        ctl.nn_done.fetch_add(ctx.nn_evals - nn_before, Relaxed);
+                        let mut g = cell.lock().unwrap();
+                        if !g.nodes[leaf].expanded {
+                            apply_nn_expansion_c(&mut g, leaf, &ev, opts);
+                            stats.expansions += 1;
+                            if let Some(p) = parent {
+                                apply_sibling_refutes(&mut g, leaf, p, opts.sibling_refute_floor);
+                            }
+                        }
+                        for &(ni, ei) in &path {
+                            let e = &mut g.nodes[ni].edges[ei];
+                            e.in_flight = e.in_flight.saturating_sub(1);
+                        }
+                        backup_path_c(&mut g, &path, Some(leaf), ev.wp, opts);
+                        ev.wp
+                    };
+                    let _ = leaf_wp;
+                    if ctx.nn_evals > nn_before || grew_selection {
+                        ctl.productive.fetch_add(1, Relaxed);
+                    }
+                    sim_done = true;
+                }
+            }
+        }
+        if !sim_done {
+            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+    }
+    stats.nn_evals = ctx.nn_evals - s_evals;
+    stats.cache_hits = ctx.cache_hits - s_hits;
+    stats
+}
+
+/// Run `opts.threads` workers (main thread + T-1 spawned) over the shared
+/// tree cell until the NN budget / productive caps / deadline stop them.
+/// Returns (sims started, productive sims, spawned-worker NN evals,
+/// spawned-worker cache hits, total mate-oracle nodes, total expansions,
+/// total forced nodes). The main worker's own evals/hits already land in
+/// `main_ctx` counters; spawned workers' are returned for the caller to
+/// add so UCI ms/eval learning stays honest.
+#[allow(clippy::too_many_arguments)]
+fn run_search_c_threaded(
+    main_ctx: &mut EvalCtx, history: Option<&HistoryBoard>, opts: &SearchCOptions,
+    cell: &std::sync::Mutex<CTree>, root: usize, root_hm: u32,
+    budget: usize, max_productive: usize, hard_sims: usize,
+) -> (usize, usize, usize, usize, u64, usize, usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ctl = ThreadCtl::new();
+    let net = main_ctx.net;
+    let deadline = main_ctx.deadline;
+    let stop_flag = main_ctx.stop_flag.clone();
+    let threads = opts.threads.max(1);
+    let (spawned_nn, spawned_hits, mate_nodes, expansions, forced) = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 1..threads {
+            let ctl_ref = &ctl;
+            let sf = stop_flag.clone();
+            handles.push(scope.spawn(move || {
+                let mut wctx = EvalCtx::new(net, DEFAULT_CACHE_CAP);
+                wctx.deadline = deadline;
+                wctx.stop_flag = sf;
+                threaded_worker_loop(&mut wctx, history, opts, cell, ctl_ref, root, root_hm, budget, max_productive, hard_sims)
+            }));
+        }
+        let main_stats = threaded_worker_loop(main_ctx, history, opts, cell, &ctl, root, root_hm, budget, max_productive, hard_sims);
+        let (mut spawned_nn, mut spawned_hits) = (0usize, 0usize);
+        let (mut mate_nodes, mut expansions, mut forced) =
+            (main_stats.mate_oracle_nodes, main_stats.expansions, main_stats.forced_nodes);
+        for h in handles {
+            let st = h.join().unwrap();
+            spawned_nn += st.nn_evals;
+            spawned_hits += st.cache_hits;
+            mate_nodes += st.mate_oracle_nodes;
+            expansions += st.expansions;
+            forced += st.forced_nodes;
+        }
+        (spawned_nn, spawned_hits, mate_nodes, expansions, forced)
+    });
+    (
+        ctl.sims_started.load(Relaxed),
+        ctl.productive.load(Relaxed),
+        spawned_nn,
+        spawned_hits,
+        mate_nodes,
+        expansions,
+        forced,
+    )
+}
+
 pub fn search_c(
     ctx: &mut EvalCtx, history: Option<&HistoryBoard>, board: &Board, opts: &SearchCOptions,
 ) -> (Option<Move>, FastStats) {
@@ -3385,7 +3812,27 @@ pub fn search_c(
     // (choice falls back to existing edges / legal[0], game is drawn).
     let root_hm = board.halfmove_clock() as u32;
 
-    while productive_sims < max_sims
+    // Threaded Mode C (opts.threads > 1): workers share the tree behind
+    // one coarse lock and evaluate B=1 leaves outside it. Root-mode 5
+    // (LCB snapshot) and PV-injection keep the classic loop below.
+    let threaded_ran = opts.threads > 1 && opts.root_mode != 5 && !opts.pv_inject;
+    if threaded_ran {
+        let cell = std::sync::Mutex::new(tree_owned.take().unwrap());
+        let (ts, tp, spawned_nn, spawned_hits, mate_nodes, expansions, forced) =
+            run_search_c_threaded(ctx, history, opts, &cell, root, root_hm, budget, max_sims, hard_sims);
+        tree_owned = Some(cell.into_inner().unwrap_or_else(|e| e.into_inner()));
+        sims = ts;
+        productive_sims = tp;
+        ctx.nn_evals += spawned_nn;
+        ctx.cache_hits += spawned_hits;
+        stats.mate_oracle_nodes += mate_nodes;
+        stats.expansions += expansions;
+        stats.forced_nodes += forced;
+    }
+    let tree = tree_owned.as_mut().unwrap();
+
+    while !threaded_ran
+        && productive_sims < max_sims
         && sims < hard_sims
         && root_hm < 100
         && ctx.nn_evals - s_evals < budget
@@ -3575,41 +4022,7 @@ pub fn search_c(
             cur = ci;
         }
 
-        // ---- backup (alternating perspectives along the path) ----
-        if let Some(ln) = leaf_node {
-            tree.nodes[ln].visits += 1;
-            tree.nodes[ln].value_sum += leaf_wp as f64;
-        }
-        let mut v = leaf_wp;
-        for &(ni, ei) in path.iter().rev() {
-            v = 1.0 - v;
-            tree.nodes[ni].edges[ei].visits += 1;
-            tree.nodes[ni].edges[ei].w += v as f64;
-            tree.nodes[ni].edges[ei].w2 += (v as f64) * (v as f64);
-            tree.nodes[ni].visits += 1;
-            tree.nodes[ni].value_sum += v as f64;
-        }
-        // ---- solver propagation along the path, leaf-up ----
-        if opts.use_solver {
-            if let Some(ln) = leaf_node {
-                recompute_solver_c(tree, ln, opts);
-            }
-            for &(ni, _) in path.iter().rev() {
-                recompute_solver_c(tree, ni, opts);
-            }
-        }
-        // ---- recursive backup along the path, leaf-up (§15) ----
-        if opts.recursive_backup {
-            if let Some(ln) = leaf_node {
-                recompute_q_backed_c(tree, ln, opts.backup_beta);
-            }
-            for &(ni, _) in path.iter().rev() {
-                recompute_q_backed_c(tree, ni, opts.backup_beta);
-            }
-        }
-        if opts.sibling_refute_floor > 0.0 {
-            record_parent_refutes(tree, &path);
-        }
+        backup_path_c(tree, &path, leaf_node, leaf_wp, opts);
         if ctx.nn_evals > nn_before_sim || tree.nodes.len() > nodes_before_sim {
             productive_sims += 1;
         }
@@ -4116,7 +4529,7 @@ mod tests {
                 let mut child = NodeC::new(Board::default());
                 child.solver = *s;
                 tree.nodes.push(child);
-                edges.push(EdgeC {
+                edges.push(EdgeC { in_flight: 0,
                     mv: mv(moves[i]), prior: 0.25, q_init: None, visits: 1, w: 0.0,
                     w2: 0.0, child: Some(ci), rank: i as u16, child_hash: 0, tactical: false,
                 });
@@ -4163,8 +4576,8 @@ mod tests {
             tree.nodes[0].visits = 100;
             tree.nodes[0].value_sum = 50.0;
             tree.nodes[0].edges = vec![
-                EdgeC { mv: mv("e2e4"), prior: 0.9, q_init: None, visits: 1, w: 0.0, w2: 0.0, child: Some(1), rank: 0, child_hash: 0, tactical: false },
-                EdgeC { mv: mv("d2d4"), prior: 0.01, q_init: None, visits: 0, w: 0.0, w2: 0.0, child: Some(2), rank: 1, child_hash: 0, tactical: false },
+                EdgeC { in_flight: 0, mv: mv("e2e4"), prior: 0.9, q_init: None, visits: 1, w: 0.0, w2: 0.0, child: Some(1), rank: 0, child_hash: 0, tactical: false },
+                EdgeC { in_flight: 0, mv: mv("d2d4"), prior: 0.01, q_init: None, visits: 0, w: 0.0, w2: 0.0, child: Some(2), rank: 1, child_hash: 0, tactical: false },
             ];
             tree
         }
@@ -4189,9 +4602,9 @@ mod tests {
     fn select_edge_c_opp_tact_floor() {
         fn edges() -> Vec<EdgeC> {
             vec![
-                EdgeC { mv: mv("a7a6"), prior: 0.0018, q_init: None, visits: 0, w: 0.0, w2: 0.0, child: None, rank: 15, child_hash: 0, tactical: true },
-                EdgeC { mv: mv("e7e5"), prior: 0.9, q_init: None, visits: 10, w: 9.0, w2: 8.1, child: None, rank: 0, child_hash: 0, tactical: false },
-                EdgeC { mv: mv("g8f6"), prior: 0.05, q_init: None, visits: 3, w: 1.5, w2: 0.75, child: None, rank: 2, child_hash: 0, tactical: true },
+                EdgeC { in_flight: 0, mv: mv("a7a6"), prior: 0.0018, q_init: None, visits: 0, w: 0.0, w2: 0.0, child: None, rank: 15, child_hash: 0, tactical: true },
+                EdgeC { in_flight: 0, mv: mv("e7e5"), prior: 0.9, q_init: None, visits: 10, w: 9.0, w2: 8.1, child: None, rank: 0, child_hash: 0, tactical: false },
+                EdgeC { in_flight: 0, mv: mv("g8f6"), prior: 0.05, q_init: None, visits: 3, w: 1.5, w2: 0.75, child: None, rank: 2, child_hash: 0, tactical: true },
             ]
         }
         let mut tree = CTree::new(Board::default()); // root 0: White stm
@@ -4221,6 +4634,62 @@ mod tests {
         tree.nodes[1].visits = 10;
         tree.nodes[1].value_sum = 5.0; // keep est at 0.5
         assert_eq!(select_edge_c(&tree, 1, &on, &[], 100, 5), 1, "below min node visits: no forcing");
+    }
+
+    /// Threaded in-flight adjustment: with no sims in flight both VL modes
+    /// leave selection untouched; an in-flight edge must lose to its
+    /// sibling under both Mean (U shrink) and Loss (Q dragged to vl_value).
+    #[test]
+    fn vl_inflight_adjusts_selection() {
+        fn build(inflight: u32) -> CTree {
+            let mut tree = CTree::new(Board::default());
+            tree.nodes.push(NodeC::new(Board::default()));
+            tree.nodes.push(NodeC::new(Board::default()));
+            tree.nodes[0].expanded = true;
+            tree.nodes[0].visits = 100;
+            tree.nodes[0].value_sum = 50.0;
+            tree.nodes[0].edges = vec![
+                EdgeC { in_flight: inflight, mv: mv("e2e4"), prior: 0.5, q_init: None, visits: 10, w: 7.0, w2: 4.9, child: Some(1), rank: 0, child_hash: 0, tactical: false },
+                EdgeC { in_flight: 0, mv: mv("d2d4"), prior: 0.5, q_init: None, visits: 10, w: 6.0, w2: 3.6, child: Some(2), rank: 1, child_hash: 0, tactical: false },
+            ];
+            tree
+        }
+        // No in-flight: higher-Q edge 0 wins under both modes.
+        for mode in [VlMode::Mean, VlMode::Loss] {
+            let o = SearchCOptions { vl_mode: mode, ..Default::default() };
+            assert_eq!(select_edge_c(&build(0), 0, &o, &[], 0, 0), 0, "no in-flight: classic choice");
+        }
+        // 3 in-flight on edge 0: Mean shrinks its U, Loss also drags Q.
+        let t = build(3);
+        let mean = SearchCOptions { vl_mode: VlMode::Mean, ..Default::default() };
+        assert_eq!(select_edge_c(&t, 0, &mean, &[], 0, 0), 1, "virtual mean: in-flight edge loses on U");
+        let loss = SearchCOptions { vl_mode: VlMode::Loss, ..Default::default() };
+        assert_eq!(select_edge_c(&t, 0, &loss, &[], 0, 0), 1, "virtual loss: in-flight edge loses on Q and U");
+        let soft = SearchCOptions { vl_mode: VlMode::Loss, vl_value: 0.25, ..Default::default() };
+        assert_eq!(select_edge_c(&t, 0, &soft, &[], 0, 0), 1, "soft virtual loss still deflects");
+    }
+
+    /// Threaded Mode C smoke: T=4 workers return a legal move under both
+    /// VL modes, spend NN evals, and leave no in-flight marks on the tree.
+    #[test]
+    fn search_c_threaded_returns_legal_move() {
+        let Some(net) = load_net_if_present() else { return };
+        let board: Board = Board::default();
+        let legal = legal_moves(&board);
+        for mode in [VlMode::Mean, VlMode::Loss] {
+            let mut ctx = EvalCtx::new(&net, DEFAULT_CACHE_CAP);
+            let opts = SearchCOptions { budget_nn: 128, threads: 4, vl_mode: mode, ..Default::default() };
+            let (mv, stats) = search_c(&mut ctx, None, &board, &opts);
+            let mv = mv.expect("threaded search must return a move");
+            assert!(legal.contains(&mv), "threaded move must be legal");
+            assert!(stats.nn_evals > 0, "threaded search must spend NN evals");
+            if let Some(t) = &ctx.c_tree {
+                assert!(
+                    t.nodes.iter().all(|n| n.edges.iter().all(|e| e.in_flight == 0)),
+                    "in_flight leaked after threaded search"
+                );
+            }
+        }
     }
 
     /// The zero-visit audit oracle: detects mate-in-1 replies to a move.
@@ -4848,7 +5317,7 @@ mod tests {
         let b1 = play(&b0, mv("g1f3"));
         let b2 = play(&b1, mv("g8f6"));
         let b3 = play(&b2, mv("f3g1"));
-        let mk_edge = |parent: &Board, m: Move, child: usize, visits: u32| EdgeC {
+        let mk_edge = |parent: &Board, m: Move, child: usize, visits: u32| EdgeC { in_flight: 0,
             mv: m, prior: 1.0, q_init: None, visits, w: 0.0, w2: 0.0,
             child: Some(child), rank: 0,
             child_hash: crate::board::effective_ep_hash(&play(parent, m)), tactical: false,
@@ -4893,8 +5362,8 @@ mod tests {
         root.expanded = true;
         root.eval_wp = Some(0.5);
         root.edges = vec![
-            EdgeC { mv: legal[0], prior: 0.5, q_init: None, visits: 10, w: 9.0, w2: 8.1, child: Some(1), rank: 0, child_hash: 1, tactical: false },
-            EdgeC { mv: legal[1], prior: 0.5, q_init: None, visits: 10, w: 4.0, w2: 1.6, child: Some(2), rank: 1, child_hash: 2, tactical: false },
+            EdgeC { in_flight: 0, mv: legal[0], prior: 0.5, q_init: None, visits: 10, w: 9.0, w2: 8.1, child: Some(1), rank: 0, child_hash: 1, tactical: false },
+            EdgeC { in_flight: 0, mv: legal[1], prior: 0.5, q_init: None, visits: 10, w: 4.0, w2: 1.6, child: Some(2), rank: 1, child_hash: 2, tactical: false },
         ];
         let mut tree = CTree::new(b);
         tree.nodes[0] = root;
@@ -5181,9 +5650,9 @@ mod tests {
         node.visits = 10;
         node.value_sum = 5.5;
         node.edges = vec![
-            EdgeC { mv: legal[0], prior: 0.40, q_init: Some(0.55), visits: 9, w: 4.95, w2: 2.7225, child: None, rank: 0, child_hash: 1, tactical: false },
-            EdgeC { mv: legal[1], prior: 0.30, q_init: Some(0.05), visits: 0, w: 0.0, w2: 0.0, child: None, rank: 1, child_hash: 2, tactical: false },
-            EdgeC { mv: legal[2], prior: 0.25, q_init: Some(0.54), visits: 0, w: 0.0, w2: 0.0, child: None, rank: 2, child_hash: 3, tactical: false },
+            EdgeC { in_flight: 0, mv: legal[0], prior: 0.40, q_init: Some(0.55), visits: 9, w: 4.95, w2: 2.7225, child: None, rank: 0, child_hash: 1, tactical: false },
+            EdgeC { in_flight: 0, mv: legal[1], prior: 0.30, q_init: Some(0.05), visits: 0, w: 0.0, w2: 0.0, child: None, rank: 1, child_hash: 2, tactical: false },
+            EdgeC { in_flight: 0, mv: legal[2], prior: 0.25, q_init: Some(0.54), visits: 0, w: 0.0, w2: 0.0, child: None, rank: 2, child_hash: 3, tactical: false },
         ];
         tree.nodes[0] = node;
         let opts_on = SearchCOptions { use_q_fpu: true, ..Default::default() };
@@ -5222,16 +5691,16 @@ mod tests {
         let b1 = play(&b0, mv("e2e4"));
         let b2 = play(&b1, mv("e7e5"));
         let mut tree = CTree::new(b0.clone());
-        let e0 = EdgeC {
+        let e0 = EdgeC { in_flight: 0,
             mv: mv("e2e4"), prior: 0.5, q_init: None, visits: 20, w: 12.0, w2: 7.2,
             child: Some(1), rank: 0, child_hash: crate::board::effective_ep_hash(&b1), tactical: false,
         };
-        let e1 = EdgeC {
+        let e1 = EdgeC { in_flight: 0,
             mv: mv("e7e5"), prior: 0.5, q_init: None, visits: 12, w: 4.8, w2: 1.92,
             child: Some(2), rank: 0, child_hash: crate::board::effective_ep_hash(&b2), tactical: false,
         };
         // Cyclic edge back to node 0 to ensure BFS never infinite-loops.
-        let e2 = EdgeC {
+        let e2 = EdgeC { in_flight: 0,
             mv: mv("b1c3"), prior: 0.5, q_init: None, visits: 8, w: 4.0, w2: 2.0,
             child: Some(0), rank: 0, child_hash: crate::board::effective_ep_hash(&b0), tactical: false,
         };
@@ -5267,7 +5736,7 @@ mod tests {
         n_dead.visits = 5;
         let mut n1 = NodeC::new(b1.clone());
         n1.visits = 10;
-        n1.edges = vec![EdgeC {
+        n1.edges = vec![EdgeC { in_flight: 0,
             mv: mv("e7e5"), prior: 0.8, q_init: None, visits: 10, w: 5.0, w2: 2.5,
             child: Some(3), rank: 0, child_hash: crate::board::effective_ep_hash(&b2), tactical: false,
         }];
@@ -5295,11 +5764,11 @@ mod tests {
         let mut tree = CTree::new(b0);
         tree.nodes[0].expanded = true;
         tree.nodes[0].edges = vec![
-            EdgeC {
+            EdgeC { in_flight: 0,
                 mv: mv("e2e4"), prior: 0.5, q_init: None, visits: 10, w: 3.0, w2: 0.9,
                 child: Some(1), rank: 0, child_hash: crate::board::effective_ep_hash(&b1), tactical: false,
             },
-            EdgeC {
+            EdgeC { in_flight: 0,
                 mv: mv("d2d4"), prior: 0.5, q_init: None, visits: 0, w: 0.0, w2: 0.0,
                 child: Some(2), rank: 1, child_hash: crate::board::effective_ep_hash(&b2), tactical: false,
             },
@@ -5309,15 +5778,15 @@ mod tests {
         c1.expanded = true;
         c1.visits = 16;
         c1.eval_wp = Some(0.40);
-        c1.edges = vec![EdgeC {
+        c1.edges = vec![EdgeC { in_flight: 0,
             mv: killer, prior: 0.01, q_init: None, visits: 6, w: 4.2, w2: 2.94,
             child: None, rank: 0, child_hash: 1, tactical: false,
         }];
         let mut c2 = NodeC::new(b2);
         c2.expanded = true;
         c2.edges = vec![
-            EdgeC { mv: mv("d7d5"), prior: 0.995, q_init: None, visits: 0, w: 0.0, w2: 0.0, child: None, rank: 0, child_hash: 2, tactical: false },
-            EdgeC { mv: killer, prior: 0.005, q_init: None, visits: 0, w: 0.0, w2: 0.0, child: None, rank: 1, child_hash: 3, tactical: false },
+            EdgeC { in_flight: 0, mv: mv("d7d5"), prior: 0.995, q_init: None, visits: 0, w: 0.0, w2: 0.0, child: None, rank: 0, child_hash: 2, tactical: false },
+            EdgeC { in_flight: 0, mv: killer, prior: 0.005, q_init: None, visits: 0, w: 0.0, w2: 0.0, child: None, rank: 1, child_hash: 3, tactical: false },
         ];
         tree.nodes.push(c1);
         tree.nodes.push(c2);

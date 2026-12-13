@@ -204,6 +204,7 @@ fn main() {
     let mut cache_cap: usize = linn::fast_search::DEFAULT_CACHE_CAP;
     let mut always_esc_opt: Option<bool> = None;
     let mut search_mode: String = std::env::var("LINN_SEARCH").unwrap_or_else(|_| "c".to_string());
+    let mut threads: usize = std::env::var("LINN_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     let mut ms_per_eval: f64 = 2.6;
     let stats_on = std::env::var_os("LINN_UCI_STATS").is_some();
     let mut net_ref: Option<&'static PawnNet> = None;
@@ -263,6 +264,7 @@ fn main() {
                 // advertised default matches the no-deadline default.
                 let _ = writeln!(out, "option name AlwaysEscalate type check default false");
                 let _ = writeln!(out, "option name Search type string default c");
+                let _ = writeln!(out, "option name Threads type spin default {threads} min 1 max 64");
                 let _ = writeln!(out, "uciok");
                 let _ = out.flush();
             }
@@ -289,6 +291,11 @@ fn main() {
                         }
                         "Search" if !val.is_empty() => {
                             search_mode = val;
+                        }
+                        "Threads" => {
+                            if let Ok(t) = val.parse::<usize>() {
+                                threads = t.clamp(1, 64);
+                            }
                         }
                         "Hash" => {
                             if let Ok(mb) = val.parse::<usize>() {
@@ -396,6 +403,9 @@ fn main() {
                                 opp_tact_min_node_visits: std::env::var("LINN_C_OPP_TACT_MINV").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
                                 opp_tact_min_depth: std::env::var("LINN_C_OPP_TACT_MINDEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(2),
                                 sibling_refute_floor: std::env::var("LINN_C_SIBLING_REFUTE_FLOOR").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                                threads,
+                                vl_mode: linn::fast_search::vl_from_env().0,
+                                vl_value: linn::fast_search::vl_from_env().1,
                                 subtree_decay: std::env::var("LINN_C_SUBTREE_DECAY").map_or(false, |v| v != "0"),
                                 ..Default::default() };
                             search_c(&mut c, Some(&hist_clone), &board_clone, &o)

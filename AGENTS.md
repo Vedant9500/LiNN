@@ -56,9 +56,16 @@
   path runs; `LINN_NO_INT8=1` = full fp32 fallback). v4 seq B=1
   ~0.52 ms/eval (~1920/s), v3/v2 ~1.42 ms. Section timers:
   `LINN_SECTIONS=1` prints per-section µs per forward.
-  Mode C is **single-threaded** (no `Threads` UCI option) — parallel
-  search would need attn/norm sections parallelized for batched forwards
-  first (B=8 par ≈ seq today).
+  Mode C has an experimental shared-tree threaded path (`Threads` UCI
+  option / `LINN_THREADS`, default 1 = classic loop bit-identical):
+  T workers × B=1 leaves behind one coarse `Mutex<CTree>`, NN evals
+  outside the lock, virtual-mean (default) / virtual-loss in-flight
+  edges (`LINN_C_VL=loss`, `LINN_C_VL_VALUE`). Measured on 7840HS:
+  T=4 = 7,126 evals/s single-search (3.92×, 98% eff.), puzzles@400
+  identical solves T=1/T=4, equal-clock match delta vs anchors
+  +146±84 Elo over Flash T=1 and +57±85 over v3 T=1 (n=32, SF2500
+  tier). Batched leaves (`B>1` seq) are slower per board for Flash
+  (L2 eviction) — always T×B=1. 8 threads heat-soak; 4 is sustained.
 - Stockfish-vs-Lily watchable match (10-min rapid etc.):
   `scripts/stockfish_vs_lily.py` (stdlib web UI + UCI runner, see its
   `--help`). Defaults: Lily White, Stockfish 19 at the path above,

@@ -18,6 +18,10 @@ Design notes:
     (seeded via `--opening-seed`, recorded in the PGN header), or an
     arbitrary `--start-fen`. Plain startpos repeats identically every
     game because both engines are deterministic.
+  * Lily threads: the Settings panel's Lily threads selector (CLI
+    --lily-threads, default 4) sets the UCI `Threads` option (shared-tree
+    threaded Mode C, T x B=1 leaves); the model selector picks any
+    existing nets/*.bin by bare filename.
   * Lily (Mode C) extras parsed from its info lines: lily_sims (root
     visits this move), lily_tree (persistent-tree arena nodes), lily_hits
     (NN-cache hits), lily_q (root-edge win probability; `score cp` is
@@ -293,7 +297,7 @@ class Game:
 
     # Settings keys the web UI may change (validated in set_settings).
     SETTING_KEYS = (
-        "clock_min", "inc_sec", "lily_color", "lily_net", "search_mode",
+        "clock_min", "inc_sec", "lily_color", "lily_net", "lily_threads", "search_mode",
         "recursive_mode", "d_nodes",
         "lily_limit_mode", "lily_limit_value", "sf_limit_mode", "sf_limit_value",
         "sf_threads", "sf_hash", "opening_plies", "opening_seed",
@@ -305,6 +309,7 @@ class Game:
         self.settings = {
             "clock_min": cfg["clock_sec"] / 60.0, "inc_sec": cfg["inc_sec"],
             "lily_color": cfg["lily_color"], "lily_net": Path(cfg["lily_net"]).name,
+            "lily_threads": cfg.get("lily_threads", 4),
             "search_mode": cfg.get("search_mode", "c"),
             "recursive_mode": cfg.get("recursive_mode", "b0"),
             "d_nodes": cfg.get("d_nodes", 300_000),
@@ -333,7 +338,7 @@ class Game:
             "moves": [], "last_score_white_cp": 0, "last_score_mate": None,
             "pgn_path": None, "json_path": None, "started_at": None,
             "config": {k: self.cfg[k] for k in
-                       ("lily_color", "clock_sec", "inc_sec", "sf_threads", "max_plies",
+                       ("lily_color", "lily_net", "lily_threads", "clock_sec", "inc_sec", "sf_threads", "max_plies",
                         "opening_plies", "opening_seed", "start_fen")},
             "opening_seed": None,
             "lily_name": "Lily (LiNN)", "sf_name": "Stockfish 19",
@@ -354,8 +359,9 @@ class Game:
             "clock_min": lambda v: num(v, 0.25, 120.0, float),
             "inc_sec": lambda v: num(v, 0, 120, int),
             "lily_color": lambda v: v if v in ("w", "b") else (_ for _ in ()).throw(ValueError("color")),
-            "lily_net": lambda v: v if v in ("lily_v2.bin", "lily_v3.bin")
+            "lily_net": lambda v: v if isinstance(v, str) and Path(v).name == v and v.endswith(".bin")
                 and (REPO / "nets" / v).exists() else (_ for _ in ()).throw(ValueError("net")),
+            "lily_threads": lambda v: num(v, 1, 16, int),
             "search_mode": lambda v: v if v in ("c", "d", "ab") else (_ for _ in ()).throw(ValueError("search")),
             "recursive_mode": lambda v: v if v in ("b0", "b6", "off") else (_ for _ in ()).throw(ValueError("recursive")),
             "d_nodes": lambda v: num(v, 1_000, 20_000_000, int),
@@ -395,7 +401,7 @@ class Game:
         cand = REPO / "nets" / s["lily_net"]
         if cand.exists():
             cfg["lily_net"] = str(cand)
-        for k in ("search_mode", "recursive_mode", "d_nodes", "lily_limit_mode",
+        for k in ("lily_threads", "search_mode", "recursive_mode", "d_nodes", "lily_limit_mode",
                   "lily_limit_value", "sf_limit_mode", "sf_limit_value", "sf_threads",
                   "sf_hash", "opening_plies", "opening_seed", "opening_window_cp", "max_plies"):
             cfg[k] = s[k]
@@ -518,7 +524,7 @@ class Game:
                 lily_env["LINN_D_NODES"] = str(cfg.get("d_nodes", 300_000))
             lily = Engine("lily", [str(cfg["lily_bin"])], env_extra=lily_env,
                           stderr_hook=root_cands.feed)
-            lily.handshake({"Net": str(cfg["lily_net"]), "Hash": "64",
+            lily.handshake({"Net": str(cfg["lily_net"]), "Hash": "64", "Threads": str(cfg.get("lily_threads", 4)),
                             "Search": cfg.get("search_mode", "c")})
             sf = Engine("stockfish", [str(cfg["sf_bin"])], cwd=str(cfg["sf_cwd"]))
             sf.handshake({"Threads": str(cfg["sf_threads"]), "Hash": str(cfg["sf_hash"])})
@@ -676,8 +682,9 @@ class Game:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         base = outdir / f"stockfish_vs_lily_{stamp}"
         game = chess.pgn.Game.from_board(board)
-        wc, bc = ("Lily (lily_v3)", "Stockfish 19") if self.cfg["lily_color"] == "w" \
-            else ("Stockfish 19", "Lily (lily_v3)")
+        lily_tag = f"Lily ({Path(self.cfg['lily_net']).stem})"
+        wc, bc = (lily_tag, "Stockfish 19") if self.cfg["lily_color"] == "w" \
+            else ("Stockfish 19", lily_tag)
         game.headers.update({
             "Event": "LiNN exhibition", "Site": "localhost",
             "Date": datetime.now().strftime("%Y.%m.%d"),
@@ -809,6 +816,8 @@ def main():
     ap.add_argument("--lily-color", choices=("white", "black"), default="white")
     ap.add_argument("--lily-bin", type=Path, default=REPO / "target/release/uci")
     ap.add_argument("--lily-net", type=Path, default=REPO / "nets/lily_v3.bin")
+    ap.add_argument("--lily-threads", type=int, default=4,
+                    help="Lily search threads via UCI Threads (Mode C shared-tree SMP, T x B=1 leaves; default 4, 1 = classic single-thread)")
     ap.add_argument("--sf-bin", type=Path, default=Path("/home/vedant/sf-src/src/stockfish"))
     ap.add_argument("--sf-cwd", type=Path, default=Path("/home/vedant/sf-src/src"),
                     help="cwd for Stockfish so it finds its .nnue nets")
@@ -835,7 +844,7 @@ def main():
             ap.exit(f"error: not found: {p}")
 
     cfg = {
-        "lily_bin": args.lily_bin, "lily_net": args.lily_net,
+        "lily_bin": args.lily_bin, "lily_net": args.lily_net, "lily_threads": args.lily_threads,
         "sf_bin": args.sf_bin, "sf_cwd": args.sf_cwd,
         "sf_threads": args.sf_threads, "sf_hash": args.sf_hash,
         "lily_color": "w" if args.lily_color == "white" else "b",
@@ -853,7 +862,7 @@ def main():
     server.game = game
     server.webui_dir = args.webui_dir
     url = f"http://{args.host}:{args.port}"
-    print(f"Stockfish 19 vs Lily ({Path(args.lily_net).name}) · "
+    print(f"Stockfish 19 vs Lily ({Path(args.lily_net).name}, {args.lily_threads} thread(s)) · "
           f"{args.minutes:g}+{args.inc_sec} · Lily {args.lily_color} · UI: {url}", flush=True)
     if not args.no_autostart:
         game.start()

@@ -3538,6 +3538,23 @@ fn threaded_select_c(
     }
 }
 
+/// Periodic live `info` line for threaded search (main worker only,
+/// matching the classic loop's pacing) so UCI consumers (web UI) still
+/// stream depth/score/PV while workers think.
+fn threaded_emit_info(tree: &CTree, opts: &SearchCOptions, root: usize, nn: usize, hits: usize, sims: usize, elapsed_ms: f64) {
+    let cands: Vec<(Move, u32, f32, f32, Option<SolverC>)> = tree.nodes[root].edges.iter()
+        .map(|e| (e.mv, e.visits, if e.visits > 0 { edge_q_c(tree, e, 0.0, opts) } else { 0.0 },
+              e.prior, e.child.map(|ci| tree.nodes[ci].solver)))
+        .collect();
+    let cur_mv = pick_best_c(&cands, opts.use_solver, opts.root_mode).map(|i| cands[i].0);
+    let line = tree.info_string(cur_mv, nn, elapsed_ms, hits, sims);
+    use std::io::Write;
+    let mut so = std::io::stdout().lock();
+    let _ = so.write_all(line.as_bytes());
+    let _ = so.write_all(b"\n");
+    let _ = so.flush();
+}
+
 /// One threaded-search worker: alternate locked selection/backup with
 /// unlocked B=1 NN evaluation on its own `EvalCtx` (own NN cache; the main
 /// worker runs on the caller's ctx). Returns this worker's stats delta.
@@ -3546,11 +3563,15 @@ fn threaded_worker_loop(
     ctx: &mut EvalCtx, history: Option<&HistoryBoard>, opts: &SearchCOptions,
     cell: &std::sync::Mutex<CTree>, ctl: &ThreadCtl,
     root: usize, root_hm: u32, budget: usize, max_productive: usize, hard_sims: usize,
+    emit_info: bool,
 ) -> FastStats {
     use std::sync::atomic::Ordering::Relaxed;
     let (s_evals, s_hits) = (ctx.nn_evals, ctx.cache_hits);
     let mut stats = FastStats::default();
     let mut busy_retries = 0u32;
+    let t_search0 = std::time::Instant::now();
+    let mut last_info = t_search0;
+    let mut local_sims = 0u32;
     'outer: loop {
         if ctl.stop.load(Relaxed) || ctx.deadline_exceeded() {
             break;
@@ -3578,6 +3599,11 @@ fn threaded_worker_loop(
                 ThreadSel::Exact { path, leaf, wp } => {
                     busy_retries = 0;
                     backup_path_c(&mut guard, &path, leaf, wp, opts);
+                    local_sims += 1;
+                    if emit_info && local_sims % 128 == 0 && last_info.elapsed() >= std::time::Duration::from_millis(400) {
+                        last_info = std::time::Instant::now();
+                        threaded_emit_info(&guard, opts, root, ctl.nn_done.load(Relaxed), ctx.cache_hits - s_hits, ctl.sims_started.load(Relaxed), t_search0.elapsed().as_secs_f64() * 1000.0);
+                    }
                     ctl.sims_started.fetch_add(1, Relaxed);
                     if guard.nodes.len() > nodes_before {
                         ctl.productive.fetch_add(1, Relaxed);
@@ -3632,6 +3658,11 @@ fn threaded_worker_loop(
                             e.in_flight = e.in_flight.saturating_sub(1);
                         }
                         backup_path_c(&mut g, &path, Some(leaf), ev.wp, opts);
+                        local_sims += 1;
+                        if emit_info && local_sims % 128 == 0 && last_info.elapsed() >= std::time::Duration::from_millis(400) {
+                            last_info = std::time::Instant::now();
+                            threaded_emit_info(&g, opts, root, ctl.nn_done.load(Relaxed), ctx.cache_hits - s_hits, ctl.sims_started.load(Relaxed), t_search0.elapsed().as_secs_f64() * 1000.0);
+                        }
                         ev.wp
                     };
                     let _ = leaf_wp;
@@ -3670,6 +3701,7 @@ fn run_search_c_threaded(
     let net = main_ctx.net;
     let deadline = main_ctx.deadline;
     let stop_flag = main_ctx.stop_flag.clone();
+    let main_emit_info = main_ctx.uci_info;
     let threads = opts.threads.max(1);
     let (spawned_nn, spawned_hits, mate_nodes, expansions, forced) = std::thread::scope(|scope| {
         let mut handles = Vec::new();
@@ -3680,10 +3712,10 @@ fn run_search_c_threaded(
                 let mut wctx = EvalCtx::new(net, DEFAULT_CACHE_CAP);
                 wctx.deadline = deadline;
                 wctx.stop_flag = sf;
-                threaded_worker_loop(&mut wctx, history, opts, cell, ctl_ref, root, root_hm, budget, max_productive, hard_sims)
+                threaded_worker_loop(&mut wctx, history, opts, cell, ctl_ref, root, root_hm, budget, max_productive, hard_sims, false)
             }));
         }
-        let main_stats = threaded_worker_loop(main_ctx, history, opts, cell, &ctl, root, root_hm, budget, max_productive, hard_sims);
+        let main_stats = threaded_worker_loop(main_ctx, history, opts, cell, &ctl, root, root_hm, budget, max_productive, hard_sims, main_emit_info);
         let (mut spawned_nn, mut spawned_hits) = (0usize, 0usize);
         let (mut mate_nodes, mut expansions, mut forced) =
             (main_stats.mate_oracle_nodes, main_stats.expansions, main_stats.forced_nodes);

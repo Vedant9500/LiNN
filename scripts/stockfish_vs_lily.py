@@ -11,8 +11,8 @@ Design notes:
     the browser over SSE while the engine thinks.
   * No fixed depth / fixed movetime caps: each move is `go wtime/btime
     winc/binc` with the real remaining clocks. Stockfish manages its own
-    clock; Lily converts the clock to an NN-eval budget with a hard
-    deadline (see src/bin/uci.rs `budget_for`).
+    clock. Stockfish manages its own clock; Lily uses reuse-aware
+    Smooth TM + smart pruning by default (see src/bin/uci.rs).
   * Games start from a preplayed state, like real engine matches:
     `--opening-plies` plies sampled from Stockfish MultiPV top moves
     (seeded via `--opening-seed`, recorded in the PGN header), or an
@@ -298,7 +298,7 @@ class Game:
     # Settings keys the web UI may change (validated in set_settings).
     SETTING_KEYS = (
         "clock_min", "inc_sec", "lily_color", "lily_net", "lily_threads", "search_mode",
-        "recursive_mode", "d_nodes",
+        "recursive_mode", "clock_tm", "d_nodes",
         "lily_limit_mode", "lily_limit_value", "sf_limit_mode", "sf_limit_value",
         "sf_threads", "sf_hash", "opening_plies", "opening_seed",
         "opening_window_cp", "max_plies",
@@ -312,6 +312,7 @@ class Game:
             "lily_threads": cfg.get("lily_threads", 4),
             "search_mode": cfg.get("search_mode", "c"),
             "recursive_mode": cfg.get("recursive_mode", "b0"),
+            "clock_tm": cfg.get("clock_tm", "smooth16"),
             "d_nodes": cfg.get("d_nodes", 300_000),
             "lily_limit_mode": cfg.get("lily_limit_mode", "clock"),
             "lily_limit_value": cfg.get("lily_limit_value", 400),
@@ -364,6 +365,7 @@ class Game:
             "lily_threads": lambda v: num(v, 1, 16, int),
             "search_mode": lambda v: v if v in ("c", "d", "ab") else (_ for _ in ()).throw(ValueError("search")),
             "recursive_mode": lambda v: v if v in ("b0", "b6", "off") else (_ for _ in ()).throw(ValueError("recursive")),
+            "clock_tm": lambda v: v if v in ("smooth16", "smooth13", "smooth10", "off") else (_ for _ in ()).throw(ValueError("clock_tm")),
             "d_nodes": lambda v: num(v, 1_000, 20_000_000, int),
             "lily_limit_mode": lambda v: v if v in ("clock", "nodes", "depth", "movetime") else (_ for _ in ()).throw(ValueError("limit mode")),
             "lily_limit_value": lambda v: num(v, 1, 4_000_000, int),
@@ -401,7 +403,7 @@ class Game:
         cand = REPO / "nets" / s["lily_net"]
         if cand.exists():
             cfg["lily_net"] = str(cand)
-        for k in ("lily_threads", "search_mode", "recursive_mode", "d_nodes", "lily_limit_mode",
+        for k in ("lily_threads", "search_mode", "recursive_mode", "clock_tm", "d_nodes", "lily_limit_mode",
                   "lily_limit_value", "sf_limit_mode", "sf_limit_value", "sf_threads",
                   "sf_hash", "opening_plies", "opening_seed", "opening_window_cp", "max_plies"):
             cfg[k] = s[k]
@@ -520,6 +522,16 @@ class Game:
                 lily_env["LINN_C_RECURSIVE_BACKUP"] = "0"
             elif cfg.get("recursive_mode") == "b6":
                 lily_env["LINN_C_BACKUP_BETA"] = "6"
+            clock_tm = cfg.get("clock_tm", "smooth16")
+            if clock_tm == "off":
+                lily_env["LINN_C_SMOOTH_TM"] = "0"
+            else:
+                lily_env["LINN_C_SMOOTH_TM"] = "1"
+                lily_env["LINN_C_SMART_PRUNE_FACTOR"] = {
+                    "smooth16": "1.6",
+                    "smooth13": "1.3",
+                    "smooth10": "1.0",
+                }.get(clock_tm, "1.6")
             if cfg.get("search_mode") == "d":
                 lily_env["LINN_D_NODES"] = str(cfg.get("d_nodes", 300_000))
             lily = Engine("lily", [str(cfg["lily_bin"])], env_extra=lily_env,
@@ -853,7 +865,7 @@ def main():
         "opening_plies": args.opening_plies, "opening_seed": args.opening_seed,
         "opening_depth": args.opening_depth, "opening_window_cp": args.opening_window_cp,
         "start_fen": args.start_fen,
-        "search_mode": "c", "recursive_mode": "b0", "d_nodes": 300_000,
+        "search_mode": "c", "recursive_mode": "b0", "clock_tm": "smooth16", "d_nodes": 300_000,
         "lily_limit_mode": "clock", "lily_limit_value": 400,
         "sf_limit_mode": "clock", "sf_limit_value": 12,
     }

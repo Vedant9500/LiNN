@@ -31,9 +31,24 @@
 
 - UCI binary: `cargo build --release --bin uci` → `target/release/uci`
   (default net `nets/lily_v2.bin`, default search Mode C).
-- Clock play (`go wtime/btime ...`): Lily converts the clock to an NN-eval
-  budget at a rolling measured ms/eval, deadline-guarded — there is **no
-  fixed depth or fixed-time-per-move cap**; don't impose one from a runner.
+- Clock play (`go wtime/btime ...`): Mode C defaults to **reuse-aware Smooth TM +
+  `root_mode=1` visit-impossibility smart pruning**
+  (`SearchCOptions.smooth_tm=true`, `smart_pruning_factor=1.6`), compatible with
+  `Threads > 1` (`run_search_c_threaded`). `EvalCtx.tm` tracks `sims_per_ms`,
+  post-decay `tree_reuse_factor` (4-move half-life, init `0.25`, cap `0.48`),
+  and `timeuse_factor` (10-move half-life, init `0.70`, floor `0.30`), updated
+  only on real `wtime`/`btime` clock searches, with a `20 ms` move-overhead
+  reserve and a `1 ms`/1T scramble path below `50 ms`/`8 ms`. Opt out via
+  `LINN_C_SMOOTH_TM=0`, tune via `LINN_C_SMART_PRUNE_FACTOR` (`<=0` disables
+  smart pruning), legacy checkpoints via `LINN_C_SMART_CLOCK=1` (1T only).
+  `LINN_C_SUBTREE_DECAY=1` stays default-off (`-17.39±21.75` Elo in 400g
+  `4+0.04` Flash `Threads=4` SPRT). Measured on Flash `Threads=4` (`8moves_v3`):
+  SmoothTM `1.0` vs Base `+24.36±17.64` Elo (`10+0.1`, 400g, `99.67%` LOS),
+  `1.3` vs `1.0` `+18.26±17.99` (`10+0.1`, 400g, `97.70%` LOS), `1.6` vs `1.3`
+  `+10.43±21.94` (`4+0.04`, 400g, `82.47%` LOS), `10+0` 80g post-fix `0`
+  timeouts, and Flash `SmoothTM 1.6` vs `v3` Base (`Threads=4`, `10+0.1`, 240g)
+  **`+62.93±30.21` Elo (`100.00%` LOS)**. Still **no fixed depth or fixed
+  time-per-move cap**; don't impose one from a runner.
 - Mode C streams UCI `info depth/seldepth/score cp/nodes/nps/time/pv ...`
   lines (plus `lily_sims/lily_tree/lily_hits/lily_q` extras; `score cp` is
   `400*logit(Q)` of the root edge, `nodes` = NN evals this move,

@@ -37,8 +37,9 @@ function engineCard(key,name,info,moves){
     cands='<div class="cands"><div style="color:var(--dim)">root candidates (last move):</div>'+
       top.map(c=>`<div class="row ${c.chosen?'chosen':''}"><span>${c.san}</span><span class="bar"><i style="width:${100*c.visits/mx}%"></i></span><span>${fmtInt(c.visits)}v Q=${c.q.toFixed(2)} π=${c.prior.toFixed(2)}</span></div>`).join('')+'</div>';
   }
+  const tmLabel=(S.settings&&S.settings.search_mode==='c')?((S.settings.clock_tm==='off')?' · classic TM':` · SmoothTM ${(S.settings.clock_tm||'smooth16').replace('smooth','').replace(/(\d)(\d)/,'$1.$2')}`):'';
   const sub=key==='lily'
-    ? `LiNN · ${S.settings&&S.settings.search_mode==='d'?'Mode D':(S.settings&&S.settings.search_mode==='ab'?'AB':'Mode C')} · nets/${(S.settings&&S.settings.lily_net)||'lily_v3.bin'} · ${((S.settings&&S.settings.lily_threads)||1)} thread${((S.settings&&S.settings.lily_threads)||1)>1?'s':''}`
+    ? `LiNN · ${S.settings&&S.settings.search_mode==='d'?'Mode D':(S.settings&&S.settings.search_mode==='ab'?'AB':'Mode C')}${tmLabel} · nets/${(S.settings&&S.settings.lily_net)||'lily_v3.bin'} · ${((S.settings&&S.settings.lily_threads)||1)} thread${((S.settings&&S.settings.lily_threads)||1)>1?'s':''}`
     : `Stockfish NNUE · ${(S.settings&&S.settings.sf_threads)||1} thread${((S.settings&&S.settings.sf_threads)||1)>1?'s':''}`;
   return `<h2>${name} ${think?'<span class="thinking">● thinking…</span>':''}</h2>
     <div class="sub">${sub}</div>
@@ -174,7 +175,7 @@ setInterval(tickClocks,100);
 // ---- settings panel (applies on next Start) ----
 let settingsDirty=false;
 const SETNUM=['clock_min','inc_sec','d_nodes','lily_limit_value','sf_limit_value','sf_threads','sf_hash','opening_plies','opening_window_cp','max_plies'];
-const SETSEL=['lily_color','lily_net','lily_threads','search_mode','recursive_mode','lily_limit_mode','sf_limit_mode'];
+const SETSEL=['lily_color','lily_net','lily_threads','search_mode','recursive_mode','clock_tm','lily_limit_mode','sf_limit_mode'];
 function renderSettings(){
   if(!S||!S.settings||settingsDirty)return;
   const st=S.settings;

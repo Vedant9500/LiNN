@@ -31,7 +31,7 @@ Comparison on DeepMind's 10,000-puzzle benchmark (exact-sequence match, or any a
 | **v2 — champion** | 3.16M | **80.40%** *(8,040 / 10,000)* | **97.4%** *(9,737 / 10,000)* | 110–111 | ~1.42 ms (~700/s) | **65.1% vs Blunder 8.5.5** at 10+0.1 (86g) |
 | **v3 — experimental** | 3.16M | 77.73% *(7,773 / 10,000)* | **97.6%** *(976 / 1,000)* | 25 | ~1.42 ms (~700/s) | ≈2,770 *(anchored)* |
 
-Mode C counts for v3 and Flash are 1,000-puzzle subsets; v2's is the full 10,000 (978 / 1,000 on the same subset with current kernels). Searchless baseline before BF16 attention + INT8 head optimizations: Flash 74.56%, v3 77.76%, v2 80.65%. The hard-miss set is a held-out regression set of 263 puzzles the champion originally missed. v3/Flash Elo comes from a fixed-node Stockfish 19 ladder anchored to the Blunder match — see `docs/v4-flashlite-2026-12-13.md`. With `Threads=4`, Flash reaches ~7,100 evals/s and matches or exceeds single-threaded v3 at equal wall-clock (`+57 ± 85` Elo at SF2500 tier, n=32).
+Mode C counts for v3 and Flash are 1,000-puzzle subsets; v2's is the full 10,000 (978 / 1,000 on the same subset with current kernels). Searchless baseline before BF16 attention + INT8 head optimizations: Flash 74.56%, v3 77.76%, v2 80.65%. The hard-miss set is a held-out regression set of 263 puzzles the champion originally missed. v3/Flash Elo comes from a fixed-node Stockfish 19 ladder anchored to the Blunder match — see `docs/v4-flashlite-2026-12-13.md`. With `Threads=4` and Smooth TM + smart pruning (see `docs/smooth-tm-smart-pruning-2026-12-14.md`), Flash reaches ~7,100 evals/s and beats baseline 4-thread v3 at equal `10+0.1` wall-clock by **`+62.93 ± 30.21` Elo** (`100.00%` LOS, 240 games, `8moves_v3.pgn`).
 
 ## The nets
 
@@ -42,7 +42,7 @@ Mode C counts for v3 and Flash are 1,000-puzzle subsets; v2's is the full 10,000
 ## What is unique
 
 - **Sub-1M chess intelligence with zero search.** Even the 0.74M-parameter Flash model picks the exact DeepMind puzzle solution in 74.3%–74.6% of puzzles from a single forward pass.
-- **Mode C search.** A persistent, batch-of-one PUCT search (with optional shared-tree `Threads` SMP). The tree survives across moves, transpositions are linked, and solver proofs propagate with mate distance. The root move is picked by robust-Q with recursive-mean backup.
+- **Mode C search.** A persistent, batch-of-one PUCT search (with shared-tree `Threads` SMP, reuse-aware smooth time management, and `root_mode=1` visit-impossibility smart pruning). The tree survives across moves (BFS-compacted above 200k nodes), transpositions are linked, and solver proofs propagate with mate distance. The root move is picked by robust-Q with recursive-mean backup.
 - **Guarded and fast in pure Rust.** `cozy-chess` is ground truth for legality, with explicit repetition and fifty-move handling. Forward passes run on hand-tuned AVX-512 VNNI INT8 and BF16 kernels (~0.51 ms/eval for Flash, ~1.42 ms/eval for v2/v3), with AVX2/scalar fallbacks.
 
 ![How Lily picks a move](assets/how-it-works.svg)

@@ -201,6 +201,15 @@ fn play_game(
     if let Ok(v) = std::env::var("LINN_C_RECURSIVE_BACKUP") { opts_c.recursive_backup = v != "0"; }
     if std::env::var_os("LINN_C_BACKUP_BETA").is_some() { opts_c.recursive_backup = true; }
     opts_c.backup_beta = std::env::var("LINN_C_BACKUP_BETA").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.backup_beta);
+    if std::env::var_os("LINN_C_BACKUP_RAMP").is_some() { opts_c.recursive_backup = true; }
+    opts_c.backup_beta_ramp = std::env::var("LINN_C_BACKUP_RAMP").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.backup_beta_ramp);
+    opts_c.backup_conf_k = std::env::var("LINN_C_BACKUP_CONF_K").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.backup_conf_k);
+    opts_c.q_init_weight = std::env::var("LINN_C_Q_INIT_K").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.q_init_weight);
+    opts_c.raw_err_gamma = std::env::var("LINN_C_RAW_ERR_GAMMA").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.raw_err_gamma);
+    if let Ok(v) = std::env::var("LINN_C_MATE2") { opts_c.use_mate2 = v != "0"; }
+    opts_c.mate2_cap = std::env::var("LINN_C_MATE2_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.mate2_cap);
+    opts_c.gumbel_k = std::env::var("LINN_C_GUMBEL_K").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.gumbel_k);
+    opts_c.gumbel_cscale = std::env::var("LINN_C_GUMBEL_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.gumbel_cscale);
     opts_c.pv_inject = std::env::var("LINN_C_PV_INJECT").map_or(false, |v| v != "0");
     opts_c.pv_inject_cp = std::env::var("LINN_C_PV_INJECT_CP").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.pv_inject_cp);
     opts_c.pv_inject_ab_nodes = std::env::var("LINN_C_PV_INJECT_NODES").ok().and_then(|v| v.parse().ok()).unwrap_or(opts_c.pv_inject_ab_nodes);

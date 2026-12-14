@@ -252,11 +252,56 @@ pub struct EvalCtx<'a> {
     /// Persistent Mode-D student-AB transposition table (across moves,
     /// like `c_tree`); taken out for the duration of each `search_d`.
     pub d_tt: std::collections::HashMap<u64, CheapTt>,
+    /// Stability-aware clock fields (experiment #6, set by UCI when
+    /// `LINN_C_SMART_CLOCK=1`): nominal soft deadline, nominal move
+    /// budget in ms (for the 45% early-stop checkpoint), and previous
+    /// move's chosen Q (for `fallingEval` extension).
+    pub soft_deadline: Option<std::time::Instant>,
+    pub clock_budget_ms: Option<u64>,
+    pub last_root_q: Option<f32>,
+    /// Lc0-style reuse-aware smooth time management (`LINN_C_SMOOTH_TM=1`):
+    /// per-game smoothed speed/reuse/timeuse state and current clock-go params
+    /// (set by UCI only on real `wtime`/`btime` searches).
+    pub tm: SmoothTmState,
+    pub clock_go: Option<ClockGoParams>,
+}
+
+/// Clock-go parameters passed by UCI only on real `wtime`/`btime` clock searches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockGoParams {
+    pub remaining_ms: u64,
+    pub inc_ms: u64,
+    pub movestogo: Option<u64>,
+    pub fullmove_number: u16,
+}
+
+/// Persistent per-game smooth time-manager statistics on `EvalCtx`.
+#[derive(Clone, Debug)]
+pub struct SmoothTmState {
+    /// Smoothed root visits gained per ms (includes cache/transposition hits).
+    pub sims_per_ms: f64,
+    /// Smoothed post-decay tree reuse fraction (`reused_v / prev_root_visits`).
+    pub tree_reuse_factor: f64,
+    /// Smoothed fraction of budgeted time actually used before smart pruning stops.
+    pub timeuse_factor: f64,
+    /// Root visits at the end of the previous `search_c` move (for reuse ratio).
+    pub prev_root_visits: Option<u32>,
+}
+
+impl Default for SmoothTmState {
+    fn default() -> Self {
+        Self {
+            sims_per_ms: 1.5,
+            tree_reuse_factor: 0.25,
+            timeuse_factor: 0.70,
+            prev_root_visits: None,
+        }
+    }
 }
 
 impl<'a> EvalCtx<'a> {
     pub fn new(net: &'a PawnNet, cache_cap: usize) -> Self {
-        Self { net, cache: NnCache::new(cache_cap), nn_evals: 0, cache_hits: 0, deadline: None, uci_info: false, stop_flag: None, c_tree: None, hist_snapshot: None, d_tt: std::collections::HashMap::new() }
+        Self { net, cache: NnCache::new(cache_cap), nn_evals: 0, cache_hits: 0, deadline: None, uci_info: false, stop_flag: None, c_tree: None, hist_snapshot: None, d_tt: std::collections::HashMap::new(), soft_deadline: None, clock_budget_ms: None, last_root_q: None, tm: SmoothTmState::default(), clock_go: None }
     }
 
     pub fn deadline_exceeded(&self) -> bool {
@@ -1240,6 +1285,7 @@ struct NodeC {
     err_hat: f32,
     terminal_wp01: Option<f32>,
     mate1: bool,
+    mate_plies: u8, // 0 = none, 1 = mate1, 3 = mate2 (non-1 reset on history change)
     solver: SolverC,
     visits: u32,
     value_sum: f64, // stm-at-this-node win prob, summed over sims through here
@@ -1282,7 +1328,7 @@ impl NodeC {
         };
         let q_backed_init = solver.wp01().or(terminal_wp01).unwrap_or(0.5);
         Self { board, hash, legal, expanded: false, eval_wp: None, err_hat: 0.0, terminal_wp01,
-               mate1: false, solver, visits: 0, value_sum: 0.0,
+               mate1: false, mate_plies: 0, solver, visits: 0, value_sum: 0.0,
                q_backed: q_backed_init, q_backed_valid: false,
                refute_mvs: [None, None], edges: Vec::new() }
     }
@@ -1578,6 +1624,59 @@ pub struct SearchCOptions {
     /// β≈4–6 adds in-search minimax sensitivity. Env `LINN_C_BACKUP_BETA`
     /// (setting it — even to 0 — implies `recursive_backup`).
     pub backup_beta: f32,
+    /// Confidence-ramped opponent-only softmax backup (experiment,
+    /// 2026-12-13 #2): when >0, at opponent nodes (stm != root stm) the
+    /// per-edge temperature ramps as `β_e = β_max·min(1,(N_e−1)/15)`
+    /// (0 for N_e<4 handled by the ramp itself near 0) and weights use
+    /// the LCB-adjusted value `v − k/√N_e` (`backup_conf_k`), while the
+    /// weighted mean still averages raw `v`. At own nodes `backup_beta`
+    /// applies unchanged. Rationale: global β>0 was match-negative
+    /// because 1-visit optimistic spikes got full softmax leverage;
+    /// the ramp gives them none until a refutation has real visits.
+    /// Env `LINN_C_BACKUP_RAMP` (setting it implies `recursive_backup`).
+    pub backup_beta_ramp: f32,
+    /// LCB coefficient `k` for ramp-mode weights (env
+    /// `LINN_C_BACKUP_CONF_K`, default 0.5).
+    pub backup_conf_k: f32,
+    /// Persistent Dueling-Q pseudo-visit weight `k` in `edge_q_c`
+    /// (experiment #3a): when `> 0.0` and `e.visits > 0` (non-proven
+    /// child), `edge_q_c` returns `(N_e·Q_backed + k·q_init)/(N_e + k)`
+    /// so `q_init` smoothly decays over ~2–5 visits instead of vanishing
+    /// after visit 1. Env `LINN_C_Q_INIT_K` (0.0 disables, default).
+    pub q_init_weight: f32,
+    /// Confidence-weighted `v_raw` in `recompute_q_backed_c` (experiment
+    /// #3b): scales raw leaf weight `1.0 / (1.0 + γ·err_hat²)` so high-
+    /// error leaves yield faster to backed child estimates. Env
+    /// `LINN_C_RAW_ERR_GAMMA` (0.0 disables, default).
+    pub raw_err_gamma: f32,
+    /// Mate-in-2 oracle at leaf expansion (`expand_node_c` and threaded
+    /// workers, experiment #4): checks-only forced mate-in-2 (`Win(3)`),
+    /// node-capped by `mate2_cap`. Env `LINN_C_MATE2` (off by default).
+    pub use_mate2: bool,
+    pub mate2_cap: u64,
+    /// Gumbel-style deterministic Sequential Halving at root (experiment
+    /// #5): when >0, keeps the top `gumbel_k` root moves by prior
+    /// (respecting `root_allow`), divides `budget_nn` into `ceil(log2 m)`
+    /// rounds allocating fresh root visits evenly among surviving moves,
+    /// halves survivors each round by `ln(prior) + (50 + max_n)*c_scale*Q`,
+    /// and picks the highest `completedQ` survivor at the end.
+    /// Env `LINN_C_GUMBEL_K` (0 = off, default), `LINN_C_GUMBEL_SCALE` (default 0.5).
+    pub gumbel_k: usize,
+    pub gumbel_cscale: f32,
+    /// Stability-aware clock checkpoints (experiment #6, UCI clock play):
+    /// stops early at 45% of nominal time when top-1 is stable/dominant,
+    /// and extends past `soft_deadline` toward `deadline` on flips,
+    /// close margins (<0.03), or falling eval (>0.04 drop).
+    /// Env `LINN_C_SMART_CLOCK` (off by default).
+    pub smart_clock: bool,
+    /// Reuse-aware Lc0-style smooth time manager + `root_mode=1`
+    /// visit-impossibility smart pruning (compatible with `threads > 1`).
+    /// Env `LINN_C_SMOOTH_TM` (on by default in UCI; `0` opts out).
+    pub smooth_tm: bool,
+    /// Divisor on remaining simulated visits in `root_mode=1` smart pruning
+    /// (`1.0` = strict math, `>1.0` = slightly more aggressive; `<=0.0` disables
+    /// smart pruning while keeping smooth TM budgeting). Env `LINN_C_SMART_PRUNE_FACTOR`.
+    pub smart_pruning_factor: f32,
     /// PV-injection verifier (experiment): at ~80% of the NN budget run
     /// `cheap_ab` (damped PST, capped nodes); if it flags a ≥`pv_inject_cp`
     /// drop on the interim leader, force-expand its refutation PV into
@@ -1645,7 +1744,12 @@ impl Default for SearchCOptions {
                use_q_fpu: true, q_fpu_offset: 0.05, q_fpu_alpha: 1.0, err_cpuct_scale: 0.5,
                root_floor_topk: 0, root_floor_div: 20, cheap_veto: false, cheap_veto_cp: 100, cheap_ab_nodes: 200_000,
                lcb_z: 1.0, lcb_sigma0: 0.20,
-               recursive_backup: true, backup_beta: 0.0,
+               recursive_backup: true, backup_beta: 0.0, backup_beta_ramp: 0.0, backup_conf_k: 0.5,
+               q_init_weight: 0.0, raw_err_gamma: 0.0,
+               use_mate2: false, mate2_cap: 256,
+               gumbel_k: 0, gumbel_cscale: 0.5,
+               smart_clock: false,
+               smooth_tm: true, smart_pruning_factor: 1.6,
                pv_inject: false, pv_inject_cp: 100, pv_inject_ab_nodes: 200_000, pv_inject_pst_pct: 25,
                policy_temp: 1.0, cpuct_log_factor: 0.0,
                opp_tact_floor_k: 0, opp_tact_min_node_visits: 64, opp_tact_min_depth: 2,
@@ -1659,9 +1763,35 @@ enum ExpandC {
     Forced,     // single-legal node expanded without NN; keep selecting
 }
 
-/// Expand a frontier node: terminal/history-repetition/mate-in-1 exact
-/// leaves first (zero NN), then the NN eval (single, B=1). Forced
-/// single-move nodes get their sole edge at prior 1 with no eval.
+fn mate_oracle_c(board: &Board, history: Option<&HistoryBoard>, opts: &SearchCOptions) -> (Option<u8>, u64) {
+    let mut nodes_used = 0u64;
+    if opts.use_mate1 {
+        let (m1, u1) = find_forced_mate_nodes(board, 1, opts.mate_node_cap);
+        nodes_used += u1;
+        if m1.is_some() {
+            return (Some(1), nodes_used);
+        }
+    }
+    if opts.use_mate2 && board.halfmove_clock() < 98 {
+        let mut n2 = 0u64;
+        let m2 = mate_in(board, 2, &mut n2, opts.mate2_cap);
+        nodes_used += n2;
+        if let Some(mv) = m2 {
+            let child = play(board, mv);
+            if legal_moves(&child).is_empty() {
+                return (Some(1), nodes_used);
+            }
+            if !history.map_or(false, |h| h.repetition_count(&child) >= 2) {
+                return (Some(3), nodes_used);
+            }
+        }
+    }
+    (None, nodes_used)
+}
+
+/// Expand a frontier node: terminal/history-repetition/mate-in-1 (and
+/// optional mate-in-2) exact leaves first (zero NN), then the NN eval
+/// (single, B=1). Forced single-move nodes get their sole edge at prior 1 with no eval.
 #[allow(clippy::too_many_arguments)]
 fn expand_node_c(
     ctx: &mut EvalCtx, tree: &mut CTree, idx: usize,
@@ -1686,14 +1816,14 @@ fn expand_node_c(
         tree.nodes[idx].q_backed_valid = true;
         return ExpandC::Value(0.5);
     }
-    if opts.use_mate1 && !ctx.deadline_exceeded() {
-        let (mate_mv, nodes_used) = find_forced_mate_nodes(&tree.nodes[idx].board, 1, opts.mate_node_cap);
+    if (opts.use_mate1 || opts.use_mate2) && !ctx.deadline_exceeded() {
+        let (mate_plies, nodes_used) = mate_oracle_c(&tree.nodes[idx].board, history, opts);
         stats.mate_oracle_nodes += nodes_used;
-        if mate_mv.is_some() {
-            tree.nodes[idx].mate1 = true;
+        if let Some(plies) = mate_plies {
+            tree.nodes[idx].mate1 = plies == 1;
+            tree.nodes[idx].mate_plies = plies;
             if opts.use_solver {
-                // Mate in 1 ply from this node (child is mated next ply).
-                tree.nodes[idx].solver = SolverC::Win(1);
+                tree.nodes[idx].solver = SolverC::Win(plies);
             }
             stats.expansions += 1;
             tree.nodes[idx].q_backed = 1.0;
@@ -1935,6 +2065,405 @@ fn select_edge_c(tree: &CTree, idx: usize, opts: &SearchCOptions, tabu: &[usize]
     best
 }
 
+/// Stability-aware clock checkpoints (experiment #6, SF timeman analog).
+struct SmartClockTracker {
+    t0: std::time::Instant,
+    nominal_ms: u64,
+    soft_deadline: std::time::Instant,
+    prev_q: Option<f32>,
+    early_leader: Option<Move>,
+    mid_leader: Option<Move>,
+    flipped_late: bool,
+    extended: bool,
+}
+
+impl SmartClockTracker {
+    fn new(
+        t0: std::time::Instant, nominal_ms: u64,
+        soft_deadline: std::time::Instant, prev_q: Option<f32>,
+    ) -> Self {
+        Self {
+            t0, nominal_ms: nominal_ms.max(1), soft_deadline, prev_q,
+            early_leader: None, mid_leader: None, flipped_late: false, extended: false,
+        }
+    }
+
+    fn should_stop(
+        &mut self, tree: &CTree, root: usize,
+        root_snap: Option<&[(Move, u32, f64, f64)]>, opts: &SearchCOptions,
+    ) -> bool {
+        let now = std::time::Instant::now();
+        self.should_stop_at(now, tree, root, root_snap, opts)
+    }
+
+    fn should_stop_at(
+        &mut self, now: std::time::Instant, tree: &CTree, root: usize,
+        root_snap: Option<&[(Move, u32, f64, f64)]>, opts: &SearchCOptions,
+    ) -> bool {
+        let cands = root_candidates_c(tree, root, opts);
+        let allowed: Vec<(Move, u32, f32, f32, Option<SolverC>)> = match &opts.root_allow {
+            Some(a) if !a.is_empty() => {
+                let f: Vec<_> = cands.iter().copied().filter(|c| a.contains(&c.0)).collect();
+                if f.is_empty() { cands } else { f }
+            }
+            _ => cands,
+        };
+        let Some(top_idx) = pick_best_c(&allowed, opts.use_solver, opts.root_mode) else {
+            return now >= self.soft_deadline;
+        };
+        let (top1_mv, _, top1_q, _, _) = allowed[top_idx];
+        let elapsed_ms = now.saturating_duration_since(self.t0).as_millis() as u64;
+
+        if elapsed_ms.saturating_mul(100) >= self.nominal_ms.saturating_mul(25) && self.early_leader.is_none() {
+            self.early_leader = Some(top1_mv);
+        }
+        if elapsed_ms.saturating_mul(100) >= self.nominal_ms.saturating_mul(50) {
+            if self.mid_leader.is_none() {
+                self.mid_leader = Some(top1_mv);
+            } else if self.mid_leader != Some(top1_mv) {
+                self.flipped_late = true;
+                self.mid_leader = Some(top1_mv);
+            }
+        }
+
+        let snap_visits = |mv: Move| -> u32 {
+            root_snap.and_then(|s| s.iter().find(|x| x.0 == mv)).map_or(0, |x| x.1)
+        };
+        let mut tot_fresh: u64 = 0;
+        let mut top1_fv: u64 = 0;
+        let mut top2_q: Option<f32> = None;
+        for (i, &(mv, v, q, _, cs)) in allowed.iter().enumerate() {
+            let fv = v.saturating_sub(snap_visits(mv)) as u64;
+            tot_fresh += fv;
+            if i == top_idx {
+                top1_fv = fv;
+            } else if v > 0 && !(opts.use_solver && matches!(cs, Some(SolverC::Win(_)))) {
+                top2_q = Some(top2_q.map_or(q, |m| m.max(q)));
+            }
+        }
+
+        // 45% early-stop checkpoint: overwhelming leader (>=85% fresh visits, >0.05 gap, stable).
+        if now < self.soft_deadline
+            && elapsed_ms.saturating_mul(100) >= self.nominal_ms.saturating_mul(45)
+            && tot_fresh >= 32
+        {
+            if let Some(q2) = top2_q {
+                if top1_fv * 100 >= 85 * tot_fresh
+                    && top1_q - q2 > 0.05
+                    && tree.nodes[root].err_hat < 0.15
+                    && self.early_leader == Some(top1_mv)
+                {
+                    return true;
+                }
+            }
+        }
+
+        // 65% early-stop checkpoint: clear stable leader (>=70% fresh visits, >0.025 gap, not falling).
+        if now < self.soft_deadline
+            && elapsed_ms.saturating_mul(100) >= self.nominal_ms.saturating_mul(65)
+            && tot_fresh >= 48
+        {
+            let not_falling = !self.prev_q.is_some_and(|pq| top1_q + 0.03 < pq);
+            if let Some(q2) = top2_q {
+                if top1_fv * 100 >= 70 * tot_fresh
+                    && top1_q - q2 > 0.025
+                    && not_falling
+                    && !self.flipped_late
+                    && self.early_leader == Some(top1_mv)
+                {
+                    return true;
+                }
+            }
+        }
+
+        // Nominal soft-deadline checkpoint: extend ONLY on late best-move flip or falling eval.
+        if now >= self.soft_deadline && !self.extended {
+            let falling = self.prev_q.is_some_and(|pq| top1_q + 0.04 < pq);
+            if self.flipped_late || falling {
+                self.extended = true;
+                return false;
+            }
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SmoothPruneCfg {
+    reused_v: u32,
+    min_fresh_sims: u32,
+    sims_per_ms: f64,
+}
+
+fn smooth_tm_max_reuse(reuse_decay: f32) -> f64 {
+    if reuse_decay > 0.0 && reuse_decay < 1.0 {
+        (reuse_decay as f64).min(0.48)
+    } else {
+        0.70
+    }
+}
+
+/// Update `tree_reuse_factor` (4-move half-life) from post-decay `reused_v`.
+fn smooth_tm_update_reuse(tm: &mut SmoothTmState, reused_v: u32, reuse_decay: f32) {
+    if let Some(prev_rv) = tm.prev_root_visits {
+        if prev_rv > 0 {
+            let max_reuse = smooth_tm_max_reuse(reuse_decay);
+            let obs = (reused_v as f64 / prev_rv as f64).clamp(0.0, max_reuse);
+            let alpha_reuse = 1.0 - 0.5_f64.powf(1.0 / 4.0);
+            tm.tree_reuse_factor = ((1.0 - alpha_reuse) * tm.tree_reuse_factor + alpha_reuse * obs)
+                .clamp(0.0, max_reuse);
+        }
+    }
+}
+
+/// Compute `(budget_ms, min_fresh_sims)` for one move under Lc0-style reuse-aware smooth TM.
+/// Both `reused_v` and `tm.tree_reuse_factor` are in post-decay root-visit units.
+fn compute_smooth_tm_budget(
+    tm: &SmoothTmState, clk: ClockGoParams, reused_v: u32, reuse_decay: f32,
+) -> (u64, u32) {
+    // Reserve 20 ms move overhead so zero-increment scrambles never overrun UCI IPC/thread latency.
+    let usable_ms = clk.remaining_ms.saturating_sub(20) as f64;
+    if usable_ms <= 2.0 {
+        return (1, 1);
+    }
+    let inc_ms = clk.inc_ms as f64;
+    let moves_left = clk.movestogo.filter(|&m| m > 0).map_or(22.0, |m| m as f64);
+    let phase_mul = if clk.movestogo.is_some() {
+        1.0
+    } else {
+        let m = clk.fullmove_number.max(1) as f64;
+        if m < 25.0 {
+            0.60 + 0.55 * ((m - 1.0) / 24.0)
+        } else if m <= 40.0 {
+            1.15 - 0.15 * ((m - 25.0) / 15.0)
+        } else {
+            1.0
+        }
+    };
+    let spm = tm.sims_per_ms.max(0.05);
+    let avg_new_sims = ((usable_ms + moves_left * inc_ms) * spm / moves_left) * phase_mul;
+    let max_reuse = smooth_tm_max_reuse(reuse_decay);
+    let reuse_f = tm.tree_reuse_factor.clamp(0.0, max_reuse);
+    let avg_total_sims = avg_new_sims / (1.0 - reuse_f);
+    let target_new_sims = (0.20 * avg_new_sims).max(avg_total_sims - reused_v as f64);
+    let tu = tm.timeuse_factor.clamp(0.30, 1.0);
+    let raw_ms = (target_new_sims / spm) / tu;
+    let max_ms = (0.28 * usable_ms).max(1.0);
+    let min_ms = if usable_ms < 60.0 { 1.0 } else { 5.0 };
+    let budget_ms = raw_ms.min(max_ms).clamp(min_ms, (usable_ms * 0.90).max(1.0)) as u64;
+    let min_fresh_sims = (0.20 * avg_new_sims)
+        .clamp(8.0, (budget_ms as f64 * spm * 0.35).max(8.0))
+        .round() as u32;
+    (budget_ms, min_fresh_sims)
+}
+
+/// Post-search update of `sims_per_ms` and `timeuse_factor` (10-move half-life)
+/// on real clock-bounded MCTS searches only.
+fn smooth_tm_update_post(tm: &mut SmoothTmState, fresh_sims: u32, elapsed_ms: f64, eff_budget_ms: u64) {
+    if elapsed_ms >= 3.0 && fresh_sims >= 8 {
+        let obs_spm = (fresh_sims as f64 / elapsed_ms).clamp(0.05, 500.0);
+        tm.sims_per_ms = (0.75 * tm.sims_per_ms + 0.25 * obs_spm).clamp(0.05, 500.0);
+    }
+    if eff_budget_ms >= 10 && fresh_sims >= 8 && elapsed_ms >= 2.0 {
+        let obs_tu = (elapsed_ms / eff_budget_ms as f64).clamp(0.25, 1.0);
+        let alpha_tu = 1.0 - 0.5_f64.powf(1.0 / 10.0);
+        tm.timeuse_factor = ((1.0 - alpha_tu) * tm.timeuse_factor + alpha_tu * obs_tu).clamp(0.30, 1.0);
+    }
+}
+
+/// Pure visit-impossibility smart pruning for `root_mode=1` (`2 * v >= max_v`):
+/// stops only when `visits_leader == max_v` (no Q-vs-visits conflict) AND
+/// `second_max_v + rem_sims + in_flight < ceil(0.5 * max_v)`, so no challenger
+/// can even enter the `0.5 * max_v` pool.
+fn should_smart_prune_root_mode1(
+    tree: &CTree,
+    root: usize,
+    opts: &SearchCOptions,
+    fresh_sims: u32,
+    min_fresh_sims: u32,
+    rem_ms: f64,
+    sims_per_ms: f64,
+) -> bool {
+    if opts.root_mode != 1 || !(opts.smart_pruning_factor > 0.0) || fresh_sims < min_fresh_sims {
+        return false;
+    }
+    if !tree.nodes[root].expanded || tree.nodes[root].edges.is_empty() {
+        return false;
+    }
+    let all_cands = root_candidates_c(tree, root, opts);
+    let cands: Vec<(Move, u32, f32, f32, Option<SolverC>)> = match &opts.root_allow {
+        Some(a) if !a.is_empty() => {
+            let f: Vec<_> = all_cands.iter().copied().filter(|c| a.contains(&c.0)).collect();
+            if f.is_empty() { all_cands } else { f }
+        }
+        _ => all_cands,
+    };
+    if cands.len() <= 1 {
+        return true;
+    }
+    if opts.use_solver && cands.iter().any(|c| matches!(c.4, Some(SolverC::Loss(_)))) {
+        return true;
+    }
+    let Some(leader_idx) = pick_best_c(&cands, opts.use_solver, 1) else {
+        return false;
+    };
+    let eligible: Vec<usize> = if opts.use_solver {
+        let f: Vec<usize> = cands.iter().enumerate()
+            .filter(|(_, c)| !matches!(c.4, Some(SolverC::Win(_))))
+            .map(|(i, _)| i)
+            .collect();
+        if f.is_empty() { (0..cands.len()).collect() } else { f }
+    } else {
+        (0..cands.len()).collect()
+    };
+    let max_v = eligible.iter().map(|&i| cands[i].1).max().unwrap_or(0);
+    if max_v < 2 || cands[leader_idx].1 != max_v {
+        return false;
+    }
+    let second_max_v = eligible.iter()
+        .filter(|&&i| i != leader_idx)
+        .map(|&i| cands[i].1)
+        .max()
+        .unwrap_or(0);
+    let in_flight: u64 = tree.nodes[root].edges.iter().map(|e| e.in_flight as u64).sum();
+    let rem_sims: u64 = ((rem_ms.max(0.0) * sims_per_ms.max(0.05)) / opts.smart_pruning_factor as f64).ceil() as u64;
+    (second_max_v as u64 + rem_sims + in_flight) * 2 < max_v as u64
+}
+
+/// Deterministic Gumbel AlphaZero Sequential Halving state at the root
+/// (experiment #5). Tracks fresh visits per root edge since search start,
+/// splits the NN budget across `R = ceil(log2 m)` rounds, halves
+/// candidates by `completedQ` + logit prior, and picks the final winner.
+struct GumbelRoot {
+    start_visits: Vec<u32>,
+    survivors: Vec<usize>,
+    rounds: usize,
+    round_idx: usize,
+}
+
+impl GumbelRoot {
+    fn init(tree: &CTree, root: usize, opts: &SearchCOptions) -> Option<Self> {
+        let node = &tree.nodes[root];
+        if !node.expanded || node.edges.is_empty() || opts.gumbel_k == 0 {
+            return None;
+        }
+        let start_visits: Vec<u32> = node.edges.iter().map(|e| e.visits).collect();
+        let allowed: Vec<usize> = (0..node.edges.len())
+            .filter(|&i| root_allowed(&opts.root_allow, node.edges[i].mv))
+            .collect();
+        let non_lost: Vec<usize> = if opts.use_solver {
+            let f: Vec<usize> = allowed.iter().copied()
+                .filter(|&i| !node.edges[i].child.is_some_and(|ci| tree.nodes[ci].solver.is_win()))
+                .collect();
+            if f.is_empty() { allowed } else { f }
+        } else {
+            allowed
+        };
+        let mut survivors = non_lost;
+        survivors.sort_by(|&a, &b| cmp_f32(node.edges[b].prior, node.edges[a].prior));
+        survivors.truncate(opts.gumbel_k.max(1));
+        if survivors.is_empty() {
+            return None;
+        }
+        let m = survivors.len();
+        let rounds = if m <= 1 { 1 } else { (m as f32).log2().ceil().max(1.0) as usize };
+        Some(Self { start_visits, survivors, rounds, round_idx: 0 })
+    }
+
+    fn score_edge_raw(tree: &CTree, root: usize, ei: usize, max_n: f32, v_mix: f32, opts: &SearchCOptions) -> f32 {
+        let e = &tree.nodes[root].edges[ei];
+        let q_hat = if e.visits > 0 { edge_q_c(tree, e, 0.0, opts) } else { v_mix };
+        let sigma_scale = (50.0 + max_n) * opts.gumbel_cscale;
+        e.prior.max(1e-12).ln() + sigma_scale * q_hat
+    }
+
+    fn maybe_advance_round(&mut self, tree: &CTree, root: usize, nn_used: usize, budget: usize, opts: &SearchCOptions) {
+        while self.round_idx + 1 < self.rounds && self.survivors.len() > 2 {
+            let cutoff = ((self.round_idx + 1) * budget) / self.rounds;
+            if nn_used < cutoff {
+                break;
+            }
+            self.round_idx += 1;
+            // Drop any newly proven-lost moves first (unless all are lost).
+            if opts.use_solver {
+                let non_lost: Vec<usize> = self.survivors.iter().copied()
+                    .filter(|&i| !tree.nodes[root].edges[i].child.is_some_and(|ci| tree.nodes[ci].solver.is_win()))
+                    .collect();
+                if !non_lost.is_empty() {
+                    self.survivors = non_lost;
+                }
+            }
+            if self.survivors.len() <= 2 {
+                break;
+            }
+            let v_mix = tree.nodes[root].est_wp01();
+            let max_n = self.survivors.iter()
+                .map(|&ei| tree.nodes[root].edges[ei].visits)
+                .max().unwrap_or(0) as f32;
+            self.survivors.sort_by(|&a, &b| {
+                let sa = Self::score_edge_raw(tree, root, a, max_n, v_mix, opts);
+                let sb = Self::score_edge_raw(tree, root, b, max_n, v_mix, opts);
+                cmp_f32(sb, sa)
+                    .then_with(|| cmp_f32(tree.nodes[root].edges[b].prior, tree.nodes[root].edges[a].prior))
+            });
+            let keep = self.survivors.len().div_ceil(2).max(2);
+            self.survivors.truncate(keep);
+        }
+    }
+
+    fn pick_next_edge(&self, tree: &CTree, root: usize, tabu: &[usize], opts: &SearchCOptions) -> Option<usize> {
+        let node = &tree.nodes[root];
+        let mut best: Option<usize> = None;
+        let mut best_fresh = u32::MAX;
+        let mut best_prior = f32::NEG_INFINITY;
+        for &ei in &self.survivors {
+            if tabu.contains(&ei) {
+                continue;
+            }
+            let e = &node.edges[ei];
+            if opts.use_solver && e.child.is_some_and(|ci| tree.nodes[ci].solver != SolverC::Unknown) {
+                continue;
+            }
+            let fresh = e.visits.saturating_sub(self.start_visits[ei]);
+            if fresh < best_fresh || (fresh == best_fresh && e.prior > best_prior) {
+                best = Some(ei);
+                best_fresh = fresh;
+                best_prior = e.prior;
+            }
+        }
+        best
+    }
+
+    fn pick_final_move(&self, tree: &CTree, root: usize, opts: &SearchCOptions) -> Option<Move> {
+        let node = &tree.nodes[root];
+        let mut pool: Vec<usize> = if opts.use_solver {
+            let f: Vec<usize> = self.survivors.iter().copied()
+                .filter(|&i| !node.edges[i].child.is_some_and(|ci| tree.nodes[ci].solver.is_win()))
+                .collect();
+            if f.is_empty() { self.survivors.clone() } else { f }
+        } else {
+            self.survivors.clone()
+        };
+        if pool.is_empty() {
+            return None;
+        }
+        let visited: Vec<usize> = pool.iter().copied().filter(|&i| node.edges[i].visits > 0).collect();
+        if !visited.is_empty() {
+            pool = visited;
+        }
+        let v_mix = node.est_wp01();
+        let max_n = pool.iter().map(|&ei| node.edges[ei].visits).max().unwrap_or(0) as f32;
+        pool.into_iter().max_by(|&a, &b| {
+            let sa = Self::score_edge_raw(tree, root, a, max_n, v_mix, opts);
+            let sb = Self::score_edge_raw(tree, root, b, max_n, v_mix, opts);
+            cmp_f32(sa, sb)
+                .then_with(|| node.edges[a].visits.cmp(&node.edges[b].visits))
+                .then_with(|| cmp_f32(node.edges[a].prior, node.edges[b].prior))
+        }).map(|ei| node.edges[ei].mv)
+    }
+}
+
 /// Root visit floor: among the top-`topk` root edges by prior (respecting
 /// `searchmoves`), return the least-visited one still below the visit
 /// target, if any. Target scales with the NN budget: alternates cannot be
@@ -1973,30 +2502,49 @@ fn forced_root_floor_edge(tree: &CTree, root: usize, opts: &SearchCOptions, targ
 }
 
 fn edge_q_c(tree: &CTree, e: &EdgeC, fpu: f32, opts: &SearchCOptions) -> f32 {
-    if opts.recursive_backup {
+    if opts.use_solver {
+        if let Some(ci) = e.child {
+            if let Some(w) = tree.nodes[ci].solver.wp01() {
+                return 1.0 - w;
+            }
+        }
+    }
+    let q_backed = if opts.recursive_backup {
         // Read the child's *current* backed value, not the value frozen
         // into this edge's mean when the sim last traversed it: a
         // refutation discovered via a transposition sibling propagates
         // to this parent immediately (the §14 stale-edge hole).
         if let Some(ci) = e.child {
-            if let Some(w) = tree.nodes[ci].solver.wp01() {
-                return 1.0 - w;
-            }
             if tree.nodes[ci].q_backed_valid {
-                return 1.0 - tree.nodes[ci].q_backed;
+                Some(1.0 - tree.nodes[ci].q_backed)
+            } else if e.visits == 0 {
+                Some(1.0 - tree.nodes[ci].est_wp01())
+            } else {
+                None
             }
-            if e.visits == 0 {
-                return 1.0 - tree.nodes[ci].est_wp01();
-            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let q = q_backed.unwrap_or_else(|| {
+        if e.visits > 0 {
+            (e.w / e.visits as f64) as f32
+        } else if let Some(ci) = e.child {
+            1.0 - tree.nodes[ci].est_wp01()
+        } else {
+            fpu
+        }
+    });
+    if e.visits > 0 && opts.q_init_weight > 0.0 {
+        if let Some(qi) = e.q_init {
+            let n = e.visits as f32;
+            let k = opts.q_init_weight;
+            return (n * q + k * qi) / (n + k);
         }
     }
-    if e.visits > 0 {
-        (e.w / e.visits as f64) as f32
-    } else if let Some(ci) = e.child {
-        1.0 - tree.nodes[ci].est_wp01()
-    } else {
-        fpu
-    }
+    q
 }
 
 /// Parent-stm value of a *visited* edge under recursive backup: the
@@ -2026,7 +2574,7 @@ fn child_edge_value_c(tree: &CTree, e: &EdgeC) -> f32 {
 /// β=0 ⇒ pure recursive visit-mean. Only visited edges participate; a
 /// child already holds a finite `q_backed`, so DAG cycles/transpositions
 /// need no recursion — the caller walks the finite sim path leaf-up.
-fn recompute_q_backed_c(tree: &mut CTree, idx: usize, beta: f32) {
+fn recompute_q_backed_c(tree: &mut CTree, idx: usize, opts: &SearchCOptions) {
     if let Some(w) = tree.nodes[idx].solver.wp01() {
         tree.nodes[idx].q_backed = w;
         tree.nodes[idx].q_backed_valid = true;
@@ -2044,12 +2592,34 @@ fn recompute_q_backed_c(tree: &mut CTree, idx: usize, beta: f32) {
         }
         return;
     }
+    // Ramp mode (experiment #2): opponent nodes only (stm != root stm).
+    let ramp_opp = opts.backup_beta_ramp > 0.0
+        && tree.nodes[tree.root].board.side_to_move() != tree.nodes[idx].board.side_to_move();
+    let v_conf = |v: f32, n: u32| -> f32 {
+        if ramp_opp {
+            v - opts.backup_conf_k / (n as f32).sqrt()
+        } else {
+            v
+        }
+    };
+    let beta_e = |n: u32| -> f32 {
+        if ramp_opp {
+            if n < 4 {
+                0.0
+            } else {
+                opts.backup_beta_ramp * (((n - 1) as f32) / 15.0).min(1.0)
+            }
+        } else {
+            opts.backup_beta
+        }
+    };
     let mut vmax = f32::NEG_INFINITY;
     let mut ntot: u32 = 0;
     for e in &tree.nodes[idx].edges {
         if e.visits > 0 {
             let v = child_edge_value_c(tree, e);
-            if v > vmax { vmax = v; }
+            let vc = v_conf(v, e.visits);
+            if vc > vmax { vmax = vc; }
             ntot += e.visits;
         }
     }
@@ -2065,7 +2635,8 @@ fn recompute_q_backed_c(tree: &mut CTree, idx: usize, beta: f32) {
     for e in &tree.nodes[idx].edges {
         if e.visits > 0 {
             let v = child_edge_value_c(tree, e) as f64;
-            let wt = e.visits as f64 * (beta as f64 * (v - vmax as f64)).exp();
+            let vc = v_conf(v as f32, e.visits) as f64;
+            let wt = e.visits as f64 * (beta_e(e.visits) as f64 * (vc - vmax as f64)).exp();
             num += wt * v;
             den += wt;
         }
@@ -2076,7 +2647,13 @@ fn recompute_q_backed_c(tree: &mut CTree, idx: usize, beta: f32) {
     // vanishes as the subtree accumulates visits.
     let v_raw = tree.nodes[idx].eval_wp
         .unwrap_or_else(|| tree.nodes[idx].est_wp01()) as f64;
-    let q = ((v_raw + ntot as f64 * q_children) / (1.0 + ntot as f64)).clamp(0.0, 1.0) as f32;
+    let w_raw = if opts.raw_err_gamma > 0.0 {
+        let err = tree.nodes[idx].err_hat as f64;
+        1.0 / (1.0 + (opts.raw_err_gamma as f64) * err * err)
+    } else {
+        1.0
+    };
+    let q = ((w_raw * v_raw + ntot as f64 * q_children) / (w_raw + ntot as f64)).clamp(0.0, 1.0) as f32;
     tree.nodes[idx].q_backed = q;
     tree.nodes[idx].q_backed_valid = true;
 }
@@ -2088,7 +2665,7 @@ fn recompute_solver_c(tree: &mut CTree, idx: usize, opts: &SearchCOptions) {
         return;
     }
     let node = &tree.nodes[idx];
-    if node.terminal_wp01.is_some() || node.mate1 {
+    if node.terminal_wp01.is_some() || node.mate1 || node.mate_plies > 0 {
         return; // settled at expansion
     }
     if !node.expanded {
@@ -2174,6 +2751,7 @@ fn invalidate_history_proofs(tree: &mut CTree) {
                 SolverC::Draw
             }
         } else {
+            node.mate_plies = 0;
             SolverC::Unknown
         };
     }
@@ -3338,10 +3916,10 @@ fn inject_pv_c(
     }
     if opts.recursive_backup {
         if let Some(ln) = leaf_node {
-            recompute_q_backed_c(tree, ln, opts.backup_beta);
+            recompute_q_backed_c(tree, ln, opts);
         }
         for &(ni, _) in path.iter().rev() {
-            recompute_q_backed_c(tree, ni, opts.backup_beta);
+            recompute_q_backed_c(tree, ni, opts);
         }
     }
 }
@@ -3375,10 +3953,10 @@ fn backup_path_c(tree: &mut CTree, path: &[(usize, usize)], leaf_node: Option<us
     }
     if opts.recursive_backup {
         if let Some(ln) = leaf_node {
-            recompute_q_backed_c(tree, ln, opts.backup_beta);
+            recompute_q_backed_c(tree, ln, opts);
         }
         for &(ni, _) in path.iter().rev() {
-            recompute_q_backed_c(tree, ni, opts.backup_beta);
+            recompute_q_backed_c(tree, ni, opts);
         }
     }
     if opts.sibling_refute_floor > 0.0 {
@@ -3555,6 +4133,44 @@ fn threaded_emit_info(tree: &CTree, opts: &SearchCOptions, root: usize, nn: usiz
     let _ = so.flush();
 }
 
+fn threaded_maybe_emit_and_prune(
+    guard: &CTree,
+    ctx: &EvalCtx,
+    opts: &SearchCOptions,
+    ctl: &ThreadCtl,
+    root: usize,
+    s_hits: usize,
+    t_search0: std::time::Instant,
+    last_info: &mut std::time::Instant,
+    local_sims: u32,
+    emit_info: bool,
+    is_main: bool,
+    smooth_cfg: Option<SmoothPruneCfg>,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if emit_info && local_sims % 128 == 0 && last_info.elapsed() >= std::time::Duration::from_millis(400) {
+        *last_info = std::time::Instant::now();
+        threaded_emit_info(
+            guard, opts, root, ctl.nn_done.load(Relaxed),
+            ctx.cache_hits - s_hits, ctl.sims_started.load(Relaxed),
+            t_search0.elapsed().as_secs_f64() * 1000.0,
+        );
+    }
+    if is_main && local_sims % 16 == 0 {
+        if let Some(scfg) = smooth_cfg {
+            let fresh_sims = guard.nodes[root].visits.saturating_sub(scfg.reused_v);
+            let rem_ms = ctx.deadline.map_or(0.0, |d| {
+                d.saturating_duration_since(std::time::Instant::now()).as_secs_f64() * 1000.0
+            });
+            if should_smart_prune_root_mode1(
+                guard, root, opts, fresh_sims, scfg.min_fresh_sims, rem_ms, scfg.sims_per_ms,
+            ) {
+                ctl.stop.store(true, Relaxed);
+            }
+        }
+    }
+}
+
 /// One threaded-search worker: alternate locked selection/backup with
 /// unlocked B=1 NN evaluation on its own `EvalCtx` (own NN cache; the main
 /// worker runs on the caller's ctx). Returns this worker's stats delta.
@@ -3563,7 +4179,7 @@ fn threaded_worker_loop(
     ctx: &mut EvalCtx, history: Option<&HistoryBoard>, opts: &SearchCOptions,
     cell: &std::sync::Mutex<CTree>, ctl: &ThreadCtl,
     root: usize, root_hm: u32, budget: usize, max_productive: usize, hard_sims: usize,
-    emit_info: bool,
+    emit_info: bool, is_main: bool, smooth_cfg: Option<SmoothPruneCfg>,
 ) -> FastStats {
     use std::sync::atomic::Ordering::Relaxed;
     let (s_evals, s_hits) = (ctx.nn_evals, ctx.cache_hits);
@@ -3600,10 +4216,10 @@ fn threaded_worker_loop(
                     busy_retries = 0;
                     backup_path_c(&mut guard, &path, leaf, wp, opts);
                     local_sims += 1;
-                    if emit_info && local_sims % 128 == 0 && last_info.elapsed() >= std::time::Duration::from_millis(400) {
-                        last_info = std::time::Instant::now();
-                        threaded_emit_info(&guard, opts, root, ctl.nn_done.load(Relaxed), ctx.cache_hits - s_hits, ctl.sims_started.load(Relaxed), t_search0.elapsed().as_secs_f64() * 1000.0);
-                    }
+                    threaded_maybe_emit_and_prune(
+                        &guard, ctx, opts, ctl, root, s_hits, t_search0, &mut last_info,
+                        local_sims, emit_info, is_main, smooth_cfg,
+                    );
                     ctl.sims_started.fetch_add(1, Relaxed);
                     if guard.nodes.len() > nodes_before {
                         ctl.productive.fetch_add(1, Relaxed);
@@ -3615,22 +4231,21 @@ fn threaded_worker_loop(
                     ctl.sims_started.fetch_add(1, Relaxed);
                     let grew_selection = guard.nodes.len() > nodes_before;
                     drop(guard);
-                    // ---- outside the lock: mate-in-1 oracle, else B=1 NN ----
+                    // ---- outside the lock: mate-in-1/2 oracle, else B=1 NN ----
                     let nn_before = ctx.nn_evals;
-                    let mut mate_value: Option<f32> = None;
-                    if opts.use_mate1 && !ctx.deadline_exceeded() {
-                        let (mate_mv, used) = find_forced_mate_nodes(&board, 1, opts.mate_node_cap);
+                    let mut mate_plies: Option<u8> = None;
+                    if (opts.use_mate1 || opts.use_mate2) && !ctx.deadline_exceeded() {
+                        let (mp, used) = mate_oracle_c(&board, history, opts);
                         stats.mate_oracle_nodes += used;
-                        if mate_mv.is_some() {
-                            mate_value = Some(1.0);
-                        }
+                        mate_plies = mp;
                     }
-                    let leaf_wp = if let Some(w) = mate_value {
+                    let leaf_wp = if let Some(plies) = mate_plies {
                         let mut g = cell.lock().unwrap();
                         if !g.nodes[leaf].expanded {
-                            g.nodes[leaf].mate1 = true;
+                            g.nodes[leaf].mate1 = plies == 1;
+                            g.nodes[leaf].mate_plies = plies;
                             if opts.use_solver {
-                                g.nodes[leaf].solver = SolverC::Win(1);
+                                g.nodes[leaf].solver = SolverC::Win(plies);
                             }
                             g.nodes[leaf].q_backed = 1.0;
                             g.nodes[leaf].q_backed_valid = true;
@@ -3640,8 +4255,8 @@ fn threaded_worker_loop(
                             let e = &mut g.nodes[ni].edges[ei];
                             e.in_flight = e.in_flight.saturating_sub(1);
                         }
-                        backup_path_c(&mut g, &path, Some(leaf), w, opts);
-                        w
+                        backup_path_c(&mut g, &path, Some(leaf), 1.0, opts);
+                        1.0
                     } else {
                         let ev = ctx.eval_one(&board, &legal);
                         ctl.nn_done.fetch_add(ctx.nn_evals - nn_before, Relaxed);
@@ -3659,10 +4274,10 @@ fn threaded_worker_loop(
                         }
                         backup_path_c(&mut g, &path, Some(leaf), ev.wp, opts);
                         local_sims += 1;
-                        if emit_info && local_sims % 128 == 0 && last_info.elapsed() >= std::time::Duration::from_millis(400) {
-                            last_info = std::time::Instant::now();
-                            threaded_emit_info(&g, opts, root, ctl.nn_done.load(Relaxed), ctx.cache_hits - s_hits, ctl.sims_started.load(Relaxed), t_search0.elapsed().as_secs_f64() * 1000.0);
-                        }
+                        threaded_maybe_emit_and_prune(
+                            &g, ctx, opts, ctl, root, s_hits, t_search0, &mut last_info,
+                            local_sims, emit_info, is_main, smooth_cfg,
+                        );
                         ev.wp
                     };
                     let _ = leaf_wp;
@@ -3695,6 +4310,7 @@ fn run_search_c_threaded(
     main_ctx: &mut EvalCtx, history: Option<&HistoryBoard>, opts: &SearchCOptions,
     cell: &std::sync::Mutex<CTree>, root: usize, root_hm: u32,
     budget: usize, max_productive: usize, hard_sims: usize,
+    smooth_cfg: Option<SmoothPruneCfg>,
 ) -> (usize, usize, usize, usize, u64, usize, usize) {
     use std::sync::atomic::Ordering::Relaxed;
     let ctl = ThreadCtl::new();
@@ -3712,10 +4328,10 @@ fn run_search_c_threaded(
                 let mut wctx = EvalCtx::new(net, DEFAULT_CACHE_CAP);
                 wctx.deadline = deadline;
                 wctx.stop_flag = sf;
-                threaded_worker_loop(&mut wctx, history, opts, cell, ctl_ref, root, root_hm, budget, max_productive, hard_sims, false)
+                threaded_worker_loop(&mut wctx, history, opts, cell, ctl_ref, root, root_hm, budget, max_productive, hard_sims, false, false, None)
             }));
         }
-        let main_stats = threaded_worker_loop(main_ctx, history, opts, cell, &ctl, root, root_hm, budget, max_productive, hard_sims, main_emit_info);
+        let main_stats = threaded_worker_loop(main_ctx, history, opts, cell, &ctl, root, root_hm, budget, max_productive, hard_sims, main_emit_info, true, smooth_cfg);
         let (mut spawned_nn, mut spawned_hits) = (0usize, 0usize);
         let (mut mate_nodes, mut expansions, mut forced) =
             (main_stats.mate_oracle_nodes, main_stats.expansions, main_stats.forced_nodes);
@@ -3815,11 +4431,44 @@ pub fn search_c(
             .map_or(false, |prev| !history_is_append_only(prev, cur));
         if stale {
             invalidate_history_proofs(tree);
+            ctx.last_root_q = None;
+            ctx.tm.prev_root_visits = None;
         }
         ctx.hist_snapshot = Some(cur.clone());
     }
 
-    let budget = opts.budget_nn.max(1);
+    let search_t0 = std::time::Instant::now();
+    let reused_v = tree.nodes[root].visits;
+    let saved_deadline = ctx.deadline;
+    let mut smooth_eff_ms: u64 = 0;
+    let mut panic_budget_cap: Option<usize> = None;
+    let smooth_cfg = if opts.smooth_tm {
+        if let Some(clk) = ctx.clock_go {
+            smooth_tm_update_reuse(&mut ctx.tm, reused_v, opts.reuse_decay);
+            let (tm_budget_ms, min_fresh_sims) =
+                compute_smooth_tm_budget(&ctx.tm, clk, reused_v, opts.reuse_decay);
+            let eff_ms = if clk.remaining_ms < 50 {
+                panic_budget_cap = Some(4);
+                1
+            } else {
+                ((tm_budget_ms as f64 * 0.92) as u64).max(2)
+            };
+            smooth_eff_ms = eff_ms;
+            let tm_deadline = search_t0 + std::time::Duration::from_millis(eff_ms);
+            ctx.deadline = Some(saved_deadline.map_or(tm_deadline, |d| d.min(tm_deadline)));
+            Some(SmoothPruneCfg {
+                reused_v,
+                min_fresh_sims,
+                sims_per_ms: ctx.tm.sims_per_ms,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let budget = panic_budget_cap.map_or(opts.budget_nn.max(1), |c| opts.budget_nn.max(1).min(c));
     // Productive-sim cap: only sims that spend NN evals or grow the tree
     // count toward max_sims; zero-eval sims (re-traversing expanded/proven
     // subtrees) are bounded by a separate hard cap. Previously zero-eval
@@ -3831,12 +4480,12 @@ pub fn search_c(
     // Fresh root-visit snapshot for LCB (mode 5): taken lazily once the
     // root is expanded, before any sim traverses a root edge.
     let mut root_snap: Option<Vec<(Move, u32, f64, f64)>> = None;
+    let mut gumbel: Option<GumbelRoot> = None;
     // PV-injection verifier (§15): probe once at ~80% of the NN budget.
     let mut pv_inject_checked = !opts.pv_inject;
     let pv_inject_at = (budget * 4 / 5).max(1);
     // Live UCI info pacing (only when ctx.uci_info): first line after ~0.4s,
     // then at most ~2.5/s, so stdout stays readable for GUIs.
-    let search_t0 = std::time::Instant::now();
     let mut last_info = search_t0;
     // Per-arrival halfmove clock (Bug 6a): node identity ignores clocks,
     // so fifty-move status is tracked along the selection path, starting
@@ -3846,12 +4495,15 @@ pub fn search_c(
 
     // Threaded Mode C (opts.threads > 1): workers share the tree behind
     // one coarse lock and evaluate B=1 leaves outside it. Root-mode 5
-    // (LCB snapshot) and PV-injection keep the classic loop below.
-    let threaded_ran = opts.threads > 1 && opts.root_mode != 5 && !opts.pv_inject;
+    // (LCB snapshot), PV-injection, Gumbel root, and smart clock keep the
+    // classic loop.
+    // Skip thread-pool spawn overhead on <8ms time-scramble budgets.
+    let allow_threaded_tm = smooth_cfg.is_none() || smooth_eff_ms >= 8;
+    let threaded_ran = opts.threads > 1 && allow_threaded_tm && opts.root_mode != 5 && !opts.pv_inject && opts.gumbel_k == 0 && !opts.smart_clock;
     if threaded_ran {
         let cell = std::sync::Mutex::new(tree_owned.take().unwrap());
         let (ts, tp, spawned_nn, spawned_hits, mate_nodes, expansions, forced) =
-            run_search_c_threaded(ctx, history, opts, &cell, root, root_hm, budget, max_sims, hard_sims);
+            run_search_c_threaded(ctx, history, opts, &cell, root, root_hm, budget, max_sims, hard_sims, smooth_cfg);
         tree_owned = Some(cell.into_inner().unwrap_or_else(|e| e.into_inner()));
         sims = ts;
         productive_sims = tp;
@@ -3862,6 +4514,12 @@ pub fn search_c(
         stats.forced_nodes += forced;
     }
     let tree = tree_owned.as_mut().unwrap();
+
+    let mut smart_clk = if opts.smart_clock {
+        ctx.soft_deadline.map(|sd| SmartClockTracker::new(search_t0, ctx.clock_budget_ms.unwrap_or(100), sd, ctx.last_root_q))
+    } else {
+        None
+    };
 
     while !threaded_ran
         && productive_sims < max_sims
@@ -3877,6 +4535,14 @@ pub fn search_c(
         if root_snap.is_none() && tree.nodes[root].expanded {
             root_snap = Some(tree.nodes[root].edges.iter()
                 .map(|e| (e.mv, e.visits, e.w, e.w2)).collect());
+        }
+        if opts.gumbel_k > 0 && tree.nodes[root].expanded {
+            if gumbel.is_none() {
+                gumbel = GumbelRoot::init(tree, root, opts);
+            }
+            if let Some(g) = gumbel.as_mut() {
+                g.maybe_advance_round(tree, root, ctx.nn_evals - s_evals, budget, opts);
+            }
         }
         // ---- PV-injection verifier (once, at ~80% of budget) ----
         // Cheap AB only *alarms*: if it strongly disagrees with the
@@ -3993,9 +4659,14 @@ pub fn search_c(
             let depth = path.len();
             let ei = loop {
                 let cand = if cur == root {
-                    let target = ((budget / opts.root_floor_div.max(1)).clamp(8, 4000)) as u32;
-                    forced_root_floor_edge(tree, root, opts, target)
-                        .unwrap_or_else(|| select_edge_c(tree, cur, opts, &tabu, parent_visits, depth))
+                    if let Some(g) = gumbel.as_ref() {
+                        g.pick_next_edge(tree, root, &tabu, opts)
+                            .unwrap_or_else(|| select_edge_c(tree, cur, opts, &tabu, parent_visits, depth))
+                    } else {
+                        let target = ((budget / opts.root_floor_div.max(1)).clamp(8, 4000)) as u32;
+                        forced_root_floor_edge(tree, root, opts, target)
+                            .unwrap_or_else(|| select_edge_c(tree, cur, opts, &tabu, parent_visits, depth))
+                    }
                 } else {
                     select_edge_c(tree, cur, opts, &tabu, parent_visits, depth)
                 };
@@ -4076,6 +4747,26 @@ pub fn search_c(
             let _ = so.write_all(line.as_bytes());
             let _ = so.write_all(b"\n");
             let _ = so.flush();
+        }
+        if let Some(sc) = smart_clk.as_mut() {
+            if sims % 16 == 0 && tree.nodes[root].expanded
+                && sc.should_stop(tree, root, root_snap.as_deref(), opts)
+            {
+                break;
+            }
+        }
+        if let Some(scfg) = smooth_cfg {
+            if sims % 64 == 0 {
+                let fresh_sims = tree.nodes[root].visits.saturating_sub(scfg.reused_v);
+                let rem_ms = ctx.deadline.map_or(0.0, |d| {
+                    d.saturating_duration_since(std::time::Instant::now()).as_secs_f64() * 1000.0
+                });
+                if should_smart_prune_root_mode1(
+                    tree, root, opts, fresh_sims, scfg.min_fresh_sims, rem_ms, scfg.sims_per_ms,
+                ) {
+                    break;
+                }
+            }
         }
     }
 
@@ -4196,6 +4887,16 @@ pub fn search_c(
             }
             if let Some(bi) = best_i {
                 chosen = Some(root_moves[bi].0);
+            }
+        }
+    }
+
+    if let Some(g) = gumbel.as_ref() {
+        let has_win = opts.use_solver && root_moves.iter().any(|c| matches!(c.4, Some(SolverC::Loss(_))));
+        let all_lost = opts.use_solver && root_moves.iter().all(|c| matches!(c.4, Some(SolverC::Win(_))));
+        if !has_win && !all_lost {
+            if let Some(gm) = g.pick_final_move(tree, root, opts) {
+                chosen = Some(gm);
             }
         }
     }
@@ -4339,6 +5040,18 @@ pub fn search_c(
         }
     }
 
+    if let Some(mv) = final_mv {
+        ctx.last_root_q = root_moves.iter().find(|c| c.0 == mv).map(|c| c.2);
+    }
+    ctx.deadline = saved_deadline;
+    if opts.smooth_tm && ctx.clock_go.is_some() && root_hm < 100 {
+        let fresh_sims = tree.nodes[root].visits.saturating_sub(reused_v);
+        let elapsed_ms = search_t0.elapsed().as_secs_f64() * 1000.0;
+        smooth_tm_update_post(&mut ctx.tm, fresh_sims, elapsed_ms, smooth_eff_ms);
+        if opts.use_reuse {
+            ctx.tm.prev_root_visits = Some(tree.nodes[root].visits);
+        }
+    }
     tree.root = root;
     // `tree` (the &mut borrow of tree_owned) is dead here (NLL); move the
     // owned tree back into the context for the next move's reuse.
@@ -5402,14 +6115,15 @@ mod tests {
         tree.nodes.push(mk_child(0.9));
         tree.nodes.push(mk_child(0.4));
         let opts0 = SearchCOptions { recursive_backup: true, backup_beta: 0.0, ..Default::default() };
-        recompute_q_backed_c(&mut tree, 0, 0.0);
+        recompute_q_backed_c(&mut tree, 0, &opts0);
         let q0 = tree.nodes[0].q_backed;
         assert!((q0 - 0.357).abs() < 0.01, "beta0 q={q0}");
         // Frozen-mean edge Q for edge0 would be 0.9; recursive reads child.
         let e0 = &tree.nodes[0].edges[0];
         let eq = edge_q_c(&tree, e0, 0.0, &opts0);
         assert!((eq - 0.1).abs() < 1e-6, "edge_q recursive={eq}");
-        recompute_q_backed_c(&mut tree, 0, 6.0);
+        let opts6 = SearchCOptions { recursive_backup: true, backup_beta: 6.0, ..Default::default() };
+        recompute_q_backed_c(&mut tree, 0, &opts6);
         let q6 = tree.nodes[0].q_backed;
         assert!(q6 > q0 + 0.1, "beta6 q={q6} should exceed beta0 {q0}");
         assert!(q6 < 0.6, "beta6 q={q6} still blended with raw 0.5");
@@ -5418,6 +6132,194 @@ mod tests {
         let off = SearchCOptions { recursive_backup: false, ..Default::default() };
         let e0 = &tree.nodes[0].edges[0];
         assert!((edge_q_c(&tree, e0, 0.0, &off) - 0.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn recursive_backup_ramp_gates_low_visit_spikes_at_opp_nodes() {
+        // Ramp mode (#2): opponent node (White stm under a Black-stm root)
+        // with a 1-visit best-for-mover edge (v=0.9) and a 20-visit edge
+        // (v=0.4). Global beta6 lets the 1-visit spike dominate
+        // (q≈0.64); the ramp gives it beta_e=0 and LCB-shrinks the
+        // 20-visit edge ⇒ q≈0.45. At an own-stm node the ramp must not
+        // apply at all (beta0 mean unchanged).
+        let bw: Board = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1".parse().unwrap();
+        let bb: Board = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1".parse().unwrap();
+        let legal = legal_moves(&bw);
+        let mk_child = |q: f32| {
+            let mut n = NodeC::new(bw.clone());
+            n.eval_wp = Some(q);
+            n.q_backed = q;
+            n.q_backed_valid = true;
+            n
+        };
+        let mk_opp_tree = || {
+            let mut opp = NodeC::new(bw.clone());
+            opp.expanded = true;
+            opp.eval_wp = Some(0.5);
+            opp.edges = vec![
+                EdgeC { in_flight: 0, mv: legal[0], prior: 0.5, q_init: None, visits: 1, w: 0.9, w2: 0.81, child: Some(2), rank: 0, child_hash: 2, tactical: false },
+                EdgeC { in_flight: 0, mv: legal[1], prior: 0.5, q_init: None, visits: 20, w: 8.0, w2: 3.2, child: Some(3), rank: 1, child_hash: 3, tactical: false },
+            ];
+            let mut tree = CTree::new(bb.clone());
+            tree.nodes[0] = NodeC::new(bb.clone());
+            tree.nodes.push(opp);
+            tree.nodes.push(mk_child(0.1)); // edge value for opp stm: 1-0.1 = 0.9
+            tree.nodes.push(mk_child(0.6)); // 1-0.6 = 0.4
+            tree
+        };
+        let mut tree = mk_opp_tree();
+        let opts6 = SearchCOptions { recursive_backup: true, backup_beta: 6.0, ..Default::default() };
+        recompute_q_backed_c(&mut tree, 1, &opts6);
+        let q6 = tree.nodes[1].q_backed;
+        assert!(q6 > 0.58, "global beta6 spike leverage: q={q6}");
+        let mut tree = mk_opp_tree();
+        let ramp = SearchCOptions { recursive_backup: true, backup_beta: 0.0, backup_beta_ramp: 6.0, backup_conf_k: 0.5, ..Default::default() };
+        recompute_q_backed_c(&mut tree, 1, &ramp);
+        let qr = tree.nodes[1].q_backed;
+        assert!(qr < q6 - 0.1, "ramp must deny the 1-visit spike: ramp={qr} beta6={q6}");
+        assert!(qr > 0.40, "ramp still visit-means: q={qr}");
+        // Own-stm node (root stm == node stm): ramp inert, beta0 result.
+        let mut tree2 = CTree::new(bw.clone());
+        let mut root = NodeC::new(bw.clone());
+        root.expanded = true;
+        root.eval_wp = Some(0.5);
+        root.edges = vec![
+            EdgeC { in_flight: 0, mv: legal[0], prior: 0.5, q_init: None, visits: 10, w: 9.0, w2: 8.1, child: Some(1), rank: 0, child_hash: 1, tactical: false },
+            EdgeC { in_flight: 0, mv: legal[1], prior: 0.5, q_init: None, visits: 10, w: 4.0, w2: 1.6, child: Some(2), rank: 1, child_hash: 2, tactical: false },
+        ];
+        tree2.nodes[0] = root;
+        tree2.nodes.push(mk_child(0.9));
+        tree2.nodes.push(mk_child(0.4));
+        recompute_q_backed_c(&mut tree2, 0, &ramp);
+        let qo = tree2.nodes[0].q_backed;
+        assert!((qo - 0.357).abs() < 0.01, "ramp inert at own node: q={qo}");
+    }
+
+    #[test]
+    fn persistent_q_init_and_err_raw_weight() {
+        let b: Board = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1".parse().unwrap();
+        let legal = legal_moves(&b);
+        let mut tree = CTree::new(b.clone());
+        let mut child = NodeC::new(b.clone());
+        child.eval_wp = Some(0.9); // parent-stm backed = 0.1
+        child.q_backed = 0.9;
+        child.q_backed_valid = true;
+        let mut root = NodeC::new(b);
+        root.expanded = true;
+        root.eval_wp = Some(0.8);
+        root.err_hat = 0.5;
+        root.edges = vec![
+            EdgeC { in_flight: 0, mv: legal[0], prior: 0.5, q_init: Some(0.7), visits: 1, w: 0.1, w2: 0.01, child: Some(1), rank: 0, child_hash: 1, tactical: false },
+        ];
+        tree.nodes[0] = root;
+        tree.nodes.push(child);
+        let base = SearchCOptions::default();
+        assert!((edge_q_c(&tree, &tree.nodes[0].edges[0], 0.0, &base) - 0.1).abs() < 1e-6);
+        let pers = SearchCOptions { q_init_weight: 2.0, ..Default::default() };
+        // (1*0.1 + 2*0.7) / 3 = 0.5
+        assert!((edge_q_c(&tree, &tree.nodes[0].edges[0], 0.0, &pers) - 0.5).abs() < 1e-6);
+        // Solver proof must override q_init pseudo-visits.
+        tree.nodes[1].solver = SolverC::Win(1);
+        assert!((edge_q_c(&tree, &tree.nodes[0].edges[0], 0.0, &pers) - 0.0).abs() < 1e-6);
+        tree.nodes[1].solver = SolverC::Unknown;
+        // err_hat raw weighting: v_raw=0.8, err=0.5, gamma=12 => w_raw = 1/(1+12*0.25) = 0.25
+        // q = (0.25*0.8 + 1*0.1) / 1.25 = 0.3/1.25 = 0.24 vs base (0.8+0.1)/2 = 0.45
+        recompute_q_backed_c(&mut tree, 0, &base);
+        let q_base = tree.nodes[0].q_backed;
+        let err_opt = SearchCOptions { raw_err_gamma: 12.0, ..Default::default() };
+        recompute_q_backed_c(&mut tree, 0, &err_opt);
+        let q_err = tree.nodes[0].q_backed;
+        assert!((q_base - 0.45).abs() < 1e-6, "base={q_base}");
+        assert!((q_err - 0.24).abs() < 1e-6, "err={q_err}");
+    }
+
+    #[test]
+    fn mate_oracle_c_detects_mate2_and_respects_hm_guard() {
+        // Forced mate-in-2 (checks only, quiet first check): 1.Ra8+ Kh7 2.Rh1#
+        let b2: Board = "7k/5p2/5K2/8/8/8/R7/5R2 w - - 0 1".parse().unwrap();
+        let off = SearchCOptions { use_mate2: false, ..Default::default() };
+        assert_eq!(mate_oracle_c(&b2, None, &off).0, None);
+        let on = SearchCOptions { use_mate2: true, mate2_cap: 256, ..Default::default() };
+        assert_eq!(mate_oracle_c(&b2, None, &on).0, Some(3));
+        // Halfmove clock 98: intervening quiet check reaches 99, evasion reaches 100 (draw) -> must not claim mate2.
+        let b98: Board = "7k/5p2/5K2/8/8/8/R7/5R2 w - - 98 1".parse().unwrap();
+        assert_eq!(mate_oracle_c(&b98, None, &on).0, None);
+        // Mate-in-1 still detected as 1 ply even with use_mate2 on.
+        let b1: Board = "6k1/5ppp/8/8/8/8/8/4R1K1 w - - 0 1".parse().unwrap();
+        assert_eq!(mate_oracle_c(&b1, None, &on).0, Some(1));
+    }
+
+    #[test]
+    fn gumbel_root_halving_promotes_higher_q_candidate() {
+        let b: Board = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1".parse().unwrap();
+        let legal = legal_moves(&b);
+        let mut tree = CTree::new(b);
+        tree.nodes[0].expanded = true;
+        tree.nodes[0].eval_wp = Some(0.5);
+        // 4 root edges with descending priors, but edge 2 has much better backed Q (0.75 vs 0.45).
+        tree.nodes[0].edges = vec![
+            EdgeC { in_flight: 0, mv: legal[0], prior: 0.40, q_init: None, visits: 10, w: 4.5, w2: 2.0, child: None, rank: 0, child_hash: 1, tactical: false },
+            EdgeC { in_flight: 0, mv: legal[1], prior: 0.30, q_init: None, visits: 10, w: 4.6, w2: 2.1, child: None, rank: 1, child_hash: 2, tactical: false },
+            EdgeC { in_flight: 0, mv: legal[2], prior: 0.20, q_init: None, visits: 10, w: 7.5, w2: 5.6, child: None, rank: 2, child_hash: 3, tactical: false },
+            EdgeC { in_flight: 0, mv: legal[3], prior: 0.10, q_init: None, visits: 10, w: 4.0, w2: 1.6, child: None, rank: 3, child_hash: 4, tactical: false },
+        ];
+        let opts = SearchCOptions { gumbel_k: 4, gumbel_cscale: 0.5, ..Default::default() };
+        let mut g = GumbelRoot::init(&tree, 0, &opts).unwrap();
+        assert_eq!(g.rounds, 2);
+        // At 50% of budget (200/400), round advances and halves 4 -> 2, keeping legal[2] (highest Q) and legal[1].
+        g.maybe_advance_round(&tree, 0, 200, 400, &opts);
+        assert_eq!(g.survivors.len(), 2);
+        assert!(g.survivors.contains(&2));
+        assert_eq!(g.pick_final_move(&tree, 0, &opts), Some(legal[2]));
+    }
+
+    #[test]
+    fn smart_clock_early_stop_and_extensions() {
+        let b: Board = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1".parse().unwrap();
+        let legal = legal_moves(&b);
+        let mut tree = CTree::new(b);
+        tree.nodes[0].expanded = true;
+        tree.nodes[0].eval_wp = Some(0.5);
+        tree.nodes[0].err_hat = 0.05;
+        // Edge 0 dominates (90/100 visits, Q=0.65 vs 0.45).
+        tree.nodes[0].edges = vec![
+            EdgeC { in_flight: 0, mv: legal[0], prior: 0.7, q_init: None, visits: 90, w: 58.5, w2: 38.0, child: None, rank: 0, child_hash: 1, tactical: false },
+            EdgeC { in_flight: 0, mv: legal[1], prior: 0.3, q_init: None, visits: 10, w: 4.5, w2: 2.0, child: None, rank: 1, child_hash: 2, tactical: false },
+        ];
+        let opts = SearchCOptions { recursive_backup: false, ..Default::default() };
+        let t0 = std::time::Instant::now();
+        let soft = t0 + std::time::Duration::from_millis(920);
+        let mut sc = SmartClockTracker::new(t0, 1000, soft, Some(0.64));
+        // At 25%, records early_leader and does not stop.
+        assert!(!sc.should_stop_at(t0 + std::time::Duration::from_millis(260), &tree, 0, None, &opts));
+        assert_eq!(sc.early_leader, Some(legal[0]));
+        // At 46%, dominant & stable & low err -> stops early.
+        assert!(sc.should_stop_at(t0 + std::time::Duration::from_millis(460), &tree, 0, None, &opts));
+
+        // Close race (<0.03 margin) alone should NOT extend at soft deadline (no flip, no falling eval).
+        tree.nodes[0].edges[1].w = 6.3; // Q=0.63 vs 0.65 (diff 0.02 < 0.03)
+        let mut sc2 = SmartClockTracker::new(t0, 1000, soft, Some(0.64));
+        assert!(sc2.should_stop_at(soft + std::time::Duration::from_millis(5), &tree, 0, None, &opts));
+        assert!(!sc2.extended);
+
+        // Late flip after 50% checkpoint -> extends at soft deadline.
+        let mut sc2b = SmartClockTracker::new(t0, 1000, soft, Some(0.64));
+        assert!(!sc2b.should_stop_at(t0 + std::time::Duration::from_millis(520), &tree, 0, None, &opts));
+        tree.nodes[0].edges[1].w = 75.0; tree.nodes[0].edges[1].visits = 100; // Q=0.75, legal[1] takes over
+        assert!(!sc2b.should_stop_at(t0 + std::time::Duration::from_millis(600), &tree, 0, None, &opts));
+        assert!(sc2b.flipped_late);
+        assert!(!sc2b.should_stop_at(soft + std::time::Duration::from_millis(5), &tree, 0, None, &opts));
+        assert!(sc2b.extended);
+
+        // Wide margin (0.20) + stable + no eval drop at soft deadline -> stops.
+        tree.nodes[0].edges[1].w = 4.5;
+        let mut sc3 = SmartClockTracker::new(t0, 1000, soft, Some(0.64));
+        assert!(sc3.should_stop_at(soft + std::time::Duration::from_millis(5), &tree, 0, None, &opts));
+
+        // Falling eval (>0.04 drop from prev_q=0.72 to 0.65) -> extends.
+        let mut sc4 = SmartClockTracker::new(t0, 1000, soft, Some(0.72));
+        assert!(!sc4.should_stop_at(soft + std::time::Duration::from_millis(5), &tree, 0, None, &opts));
+        assert!(sc4.extended);
     }
 
     #[test]
@@ -5827,5 +6729,154 @@ mod tests {
         apply_sibling_refutes(&mut tree, 2, 0, 0.08);
         let k_edge = tree.nodes[2].edges.iter().find(|e| e.mv == killer).unwrap();
         assert!(k_edge.prior >= 0.07, "boosted normalized prior should reflect 0.08 floor, got {}", k_edge.prior);
+    }
+
+    #[test]
+    fn smooth_tm_budget_reuse_curve_and_emas() {
+        let mut tm = SmoothTmState::default();
+        assert!((tm.tree_reuse_factor - 0.25).abs() < 1e-9);
+        assert!((tm.timeuse_factor - 0.70).abs() < 1e-9);
+
+        // Opening curve: move 1 gets less budget than move 25 at equal clock & zero reuse.
+        let clk_m1 = ClockGoParams { remaining_ms: 60_000, inc_ms: 100, movestogo: None, fullmove_number: 1 };
+        let clk_m25 = ClockGoParams { remaining_ms: 60_000, inc_ms: 100, movestogo: None, fullmove_number: 25 };
+        let (b_m1, _) = compute_smooth_tm_budget(&tm, clk_m1, 0, 0.5);
+        let (b_m25, _) = compute_smooth_tm_budget(&tm, clk_m25, 0, 0.5);
+        assert!(b_m1 < b_m25, "opening budget {b_m1}ms should be smaller than move-25 {b_m25}ms");
+
+        // High post-decay reuse cuts budget down toward the 20% fresh floor.
+        let (b_high_reuse, _) = compute_smooth_tm_budget(&tm, clk_m25, 50_000, 0.5);
+        assert!(b_high_reuse < b_m25 / 2, "high reuse {b_high_reuse}ms should shrink budget vs {b_m25}ms");
+
+        // Low-clock scramble (<20ms overhead reserve) returns 1ms without overrunning.
+        let clk_panic = ClockGoParams { remaining_ms: 12, inc_ms: 0, movestogo: None, fullmove_number: 105 };
+        let (b_panic, _) = compute_smooth_tm_budget(&tm, clk_panic, 0, 0.5);
+        assert_eq!(b_panic, 1);
+
+        // Post-decay reuse EMA caps at 0.48 when reuse_decay = 0.5 (4-move half-life).
+        tm.prev_root_visits = Some(1000);
+        for _ in 0..40 {
+            smooth_tm_update_reuse(&mut tm, 900, 0.5);
+        }
+        assert!((tm.tree_reuse_factor - 0.48).abs() < 1e-3, "reuse capped at 0.48, got {}", tm.tree_reuse_factor);
+
+        // timeuse_factor EMA (10-move half-life) floors at 0.30 and stays slow-moving.
+        let before_tu = tm.timeuse_factor;
+        smooth_tm_update_post(&mut tm, 200, 20.0, 200);
+        assert!(before_tu - tm.timeuse_factor < 0.05, "timeuse_factor should move slowly: {before_tu} -> {}", tm.timeuse_factor);
+        for _ in 0..100 {
+            smooth_tm_update_post(&mut tm, 200, 10.0, 200);
+        }
+        assert!((tm.timeuse_factor - 0.30).abs() < 1e-3, "timeuse floored at 0.30, got {}", tm.timeuse_factor);
+    }
+
+    #[test]
+    fn smart_prune_root_mode1_exact_rules() {
+        let b: Board = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1".parse().unwrap();
+        let legal = legal_moves(&b);
+        let mut tree = CTree::new(b);
+        tree.nodes[0].expanded = true;
+        tree.nodes[0].eval_wp = Some(0.5);
+        // Case 1: leader has max_v=100, #2 has 20 visits. ceil(0.5*100)=50 -> needs 30 more to reach gate.
+        tree.nodes[0].edges = vec![
+            EdgeC { in_flight: 0, mv: legal[0], prior: 0.6, q_init: None, visits: 100, w: 60.0, w2: 36.0, child: None, rank: 0, child_hash: 1, tactical: false },
+            EdgeC { in_flight: 0, mv: legal[1], prior: 0.3, q_init: None, visits: 20,  w: 11.0, w2: 6.0,  child: None, rank: 1, child_hash: 2, tactical: false },
+            EdgeC { in_flight: 0, mv: legal[2], prior: 0.1, q_init: None, visits: 5,   w: 2.0,  w2: 0.8,  child: None, rank: 2, child_hash: 3, tactical: false },
+        ];
+        let opts = SearchCOptions { recursive_backup: false, smooth_tm: true, smart_pruning_factor: 1.0, ..Default::default() };
+
+        // Below min_fresh_sims: never prune.
+        assert!(!should_smart_prune_root_mode1(&tree, 0, &opts, 10, 20, 5.0, 1.0));
+        // rem_sims = ceil(29 * 1.0) = 29 -> 20 + 29 = 49 < 50 -> prune!
+        assert!(should_smart_prune_root_mode1(&tree, 0, &opts, 50, 20, 29.0, 1.0));
+        // rem_sims = ceil(30 * 1.0) = 30 -> 20 + 30 = 50 >= 50 -> cannot prune!
+        assert!(!should_smart_prune_root_mode1(&tree, 0, &opts, 50, 20, 30.0, 1.0));
+        // With smart_pruning_factor=1.3: ceil(30 / 1.3) = 24 -> 20 + 24 = 44 < 50 -> prunes!
+        let opts_aggr = SearchCOptions { smart_pruning_factor: 1.3, ..opts.clone() };
+        assert!(should_smart_prune_root_mode1(&tree, 0, &opts_aggr, 50, 20, 30.0, 1.0));
+        // Disabled with smart_pruning_factor <= 0.
+        let opts_off = SearchCOptions { smart_pruning_factor: 0.0, ..opts.clone() };
+        assert!(!should_smart_prune_root_mode1(&tree, 0, &opts_off, 50, 20, 1.0, 1.0));
+
+        // Odd max_v = 11: ceil(0.5*11) = 6 -> 2 + 3 = 5 < 6 (prune), 2 + 4 = 6 (keep).
+        tree.nodes[0].edges[0].visits = 11;
+        tree.nodes[0].edges[0].w = 6.6;
+        tree.nodes[0].edges[1].visits = 2;
+        tree.nodes[0].edges[1].w = 1.0;
+        tree.nodes[0].edges[2].visits = 1;
+        tree.nodes[0].edges[2].w = 0.4;
+        assert!(should_smart_prune_root_mode1(&tree, 0, &opts, 50, 20, 3.0, 1.0));
+        assert!(!should_smart_prune_root_mode1(&tree, 0, &opts, 50, 20, 4.0, 1.0));
+
+        // In-flight worker sims count toward reaching the gate.
+        tree.nodes[0].edges[1].in_flight = 1;
+        assert!(!should_smart_prune_root_mode1(&tree, 0, &opts, 50, 20, 3.0, 1.0));
+        tree.nodes[0].edges[1].in_flight = 0;
+
+        // Q-leader vs visit-leader conflict: edge 1 has 55 visits (in pool) and higher Q=0.70 > 0.60,
+        // so visits_leader (55) != max_v (100) -> must NOT prune even if #3 can't catch 50.
+        tree.nodes[0].edges[0].visits = 100;
+        tree.nodes[0].edges[0].w = 60.0; // Q = 0.60
+        tree.nodes[0].edges[1].visits = 55;
+        tree.nodes[0].edges[1].w = 38.5; // Q = 0.70 (leader, but != max_v)
+        assert!(!should_smart_prune_root_mode1(&tree, 0, &opts, 50, 20, 1.0, 1.0));
+    }
+
+    #[test]
+    fn smooth_tm_threaded_updates_only_on_clock_go() {
+        let p = if std::path::Path::new("nets/lily_v4_flash.bin").exists() {
+            "nets/lily_v4_flash.bin"
+        } else if std::path::Path::new("nets/lily_v2.bin").exists() {
+            "nets/lily_v2.bin"
+        } else {
+            return;
+        };
+        let net = match crate::pawn_net::Model::load(p).unwrap() {
+            crate::pawn_net::Model::Pawn(pn) => pn,
+            _ => panic!("expected PAWN model"),
+        };
+        let mut ctx = EvalCtx::new(&net, 8192);
+        let b0 = Board::default();
+        let o = SearchCOptions {
+            budget_nn: 4000,
+            threads: 4,
+            smooth_tm: true,
+            smart_pruning_factor: 1.0,
+            ..Default::default()
+        };
+
+        // Non-clock call (`clock_go = None`) must NOT mutate `ctx.tm`.
+        let tm_before = ctx.tm.clone();
+        let o_fixed = SearchCOptions { budget_nn: 64, ..o.clone() };
+        let (m0, _) = search_c(&mut ctx, None, &b0, &o_fixed);
+        assert!(m0.is_some());
+        assert_eq!(ctx.tm.prev_root_visits, tm_before.prev_root_visits);
+        assert!((ctx.tm.sims_per_ms - tm_before.sims_per_ms).abs() < 1e-12);
+        assert!((ctx.tm.tree_reuse_factor - tm_before.tree_reuse_factor).abs() < 1e-12);
+        assert!((ctx.tm.timeuse_factor - tm_before.timeuse_factor).abs() < 1e-12);
+
+        // Real clock-go call updates `prev_root_visits` and runs threaded search cleanly.
+        ctx.c_tree = None;
+        ctx.clock_go = Some(ClockGoParams {
+            remaining_ms: 400,
+            inc_ms: 0,
+            movestogo: None,
+            fullmove_number: 10,
+        });
+        let (m1, _) = search_c(&mut ctx, None, &b0, &o);
+        assert!(m1.is_some());
+        assert!(ctx.tm.prev_root_visits.unwrap_or(0) > 0);
+        // Simulate opponent reply and second clock move -> reuse updates.
+        let b1 = play(&b0, m1.unwrap());
+        let leg1 = legal_moves(&b1);
+        let b2 = play(&b1, leg1[0]);
+        ctx.clock_go = Some(ClockGoParams {
+            remaining_ms: 380,
+            inc_ms: 0,
+            movestogo: None,
+            fullmove_number: 11,
+        });
+        let (m2, _) = search_c(&mut ctx, None, &b2, &o);
+        assert!(m2.is_some());
     }
 }

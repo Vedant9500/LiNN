@@ -368,7 +368,52 @@ fn main() {
                     continue 'outer;
                 }
                 let mut c = ctx.take().unwrap();
-                let (nodes, deadline) = budget_for(&params, board.side_to_move() == Color::White, ms_per_eval);
+                let smooth_env = std::env::var("LINN_C_SMOOTH_TM").ok();
+                let smart_clock_env = std::env::var("LINN_C_SMART_CLOCK").map_or(false, |v| v != "0");
+                let smooth_tm = match smooth_env.as_deref() {
+                    Some(v) => v != "0",
+                    None => !smart_clock_env,
+                };
+                let smart_clock = !smooth_tm && smart_clock_env;
+                let stm_white = board.side_to_move() == Color::White;
+                let is_clock_go = params.nodes.is_none() && params.depth.is_none()
+                    && params.mate.is_none() && !params.infinite && params.movetime.is_none()
+                    && (if stm_white { params.wtime } else { params.btime }).unwrap_or(0) > 0;
+                let mode_c_clk = search_mode.eq_ignore_ascii_case("c");
+                let (nodes, deadline) = if smooth_tm && mode_c_clk && is_clock_go {
+                    let (remaining, inc_ms) = if stm_white {
+                        (params.wtime.unwrap_or(0), params.winc)
+                    } else {
+                        (params.btime.unwrap_or(0), params.binc)
+                    };
+                    c.soft_deadline = None;
+                    c.clock_budget_ms = None;
+                    c.clock_go = Some(linn::fast_search::ClockGoParams {
+                        remaining_ms: remaining,
+                        inc_ms,
+                        movestogo: params.movestogo,
+                        fullmove_number: board.fullmove_number(),
+                    });
+                    let max_ms = ((remaining as f64 * 0.30) as u64).max(1).min(remaining.saturating_sub(10).max(1));
+                    let n = (((max_ms as f64 / ms_per_eval) * 8.0) as usize).max(8);
+                    (n, Some(Instant::now() + Duration::from_millis(max_ms)))
+                } else if smart_clock && mode_c_clk && is_clock_go {
+                    let remaining = if stm_white { params.wtime.unwrap_or(0) } else { params.btime.unwrap_or(0) };
+                    let nominal_ms = clock_budget_ms(&params, stm_white).max(5);
+                    let soft_ms = ((nominal_ms as f64 * 0.92) as u64).max(5);
+                    let hard_ms = (nominal_ms * 9 / 5).min(remaining / 6).max(soft_ms).max(5);
+                    let now = Instant::now();
+                    c.soft_deadline = Some(now + Duration::from_millis(soft_ms));
+                    c.clock_budget_ms = Some(nominal_ms);
+                    c.clock_go = None;
+                    let n = (((hard_ms as f64 / ms_per_eval) * 4.0) as usize).max(8);
+                    (n, Some(now + Duration::from_millis(hard_ms)))
+                } else {
+                    c.soft_deadline = None;
+                    c.clock_budget_ms = None;
+                    c.clock_go = None;
+                    budget_for(&params, stm_white, ms_per_eval)
+                };
                 c.deadline = deadline;
                 c.uci_info = true; // live `info depth ... pv ...` lines during search
                 let stop_flag = Arc::new(AtomicBool::new(false));
@@ -397,8 +442,20 @@ fn main() {
                                 lcb_z: std::env::var("LINN_C_LCB_Z").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
                                 lcb_sigma0: std::env::var("LINN_C_LCB_SIGMA0").ok().and_then(|v| v.parse().ok()).unwrap_or(0.20),
                                 recursive_backup: std::env::var("LINN_C_RECURSIVE_BACKUP").map_or(true, |v| v != "0")
-                                    || std::env::var_os("LINN_C_BACKUP_BETA").is_some(),
+                                    || std::env::var_os("LINN_C_BACKUP_BETA").is_some()
+                                    || std::env::var_os("LINN_C_BACKUP_RAMP").is_some(),
                                 backup_beta: std::env::var("LINN_C_BACKUP_BETA").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                                backup_beta_ramp: std::env::var("LINN_C_BACKUP_RAMP").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                                backup_conf_k: std::env::var("LINN_C_BACKUP_CONF_K").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5),
+                                q_init_weight: std::env::var("LINN_C_Q_INIT_K").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                                raw_err_gamma: std::env::var("LINN_C_RAW_ERR_GAMMA").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                                use_mate2: std::env::var("LINN_C_MATE2").map_or(false, |v| v != "0"),
+                                mate2_cap: std::env::var("LINN_C_MATE2_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(256),
+                                gumbel_k: std::env::var("LINN_C_GUMBEL_K").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+                                gumbel_cscale: std::env::var("LINN_C_GUMBEL_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5),
+                                smart_clock,
+                                smooth_tm,
+                                smart_pruning_factor: std::env::var("LINN_C_SMART_PRUNE_FACTOR").ok().and_then(|v| v.parse().ok()).unwrap_or(1.6),
                                 pv_inject: std::env::var("LINN_C_PV_INJECT").map_or(false, |v| v != "0"),
                                 pv_inject_cp: std::env::var("LINN_C_PV_INJECT_CP").ok().and_then(|v| v.parse().ok()).unwrap_or(100),
                                 pv_inject_ab_nodes: std::env::var("LINN_C_PV_INJECT_NODES").ok().and_then(|v| v.parse().ok()).unwrap_or(200_000),
@@ -445,6 +502,9 @@ fn main() {
                     };
                     let evals_delta = c.nn_evals - ev0;
                     c.deadline = None;
+                    c.soft_deadline = None;
+                    c.clock_budget_ms = None;
+                    c.clock_go = None;
                     c.stop_flag = None;
                     SearchOutcome { ctx: c, mv: mv.or(Some(fallback_move)), stats, elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0, evals_delta, budget_nodes: nodes }
                 });

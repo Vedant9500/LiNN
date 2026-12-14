@@ -2,7 +2,10 @@
 name = "linn"
 version = "0.1.0"
 edition = "2021"
-description = "LiNN (Lily's Neural Network) — guarded chess engine: lily_v2 PAWN net + Mode C search (UCI binary)."
+description = "Lily (LiNN) — sub-1M (0.74M Flash v4) & 3.16M transformer chess engine in Rust with Mode C search (UCI)."
+homepage = "https://colossen.com/work/linn/"
+repository = "https://github.com/Vedant9500/LiNN"
+keywords = ["chess", "chess-engine", "transformer", "neural-network", "uci"]
 license = "MIT"
 
 [dependencies]

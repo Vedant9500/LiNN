@@ -58,9 +58,12 @@ Decontamination (every slice): `puzzles.csv` (10k DM-protocol eval) +
 `hard-misses263.csv` + `blindspots.epd` (35) + CB test bag FENs, via
 `pos_key`; train/val split inside each slice by writer stride.
 
-Mix weights (effective): HF ×1, AV ×3, puzzles ×6, selfplay ×2
-→ ~73.5M eff/pass. Total seen 120M positions (~1.6 passes; HF 1.6 epochs,
-AV ~5, puzzles ~10 epochs of 56k rows).
+Mix weights (effective): HF ×1, AV ×1, puzzles ×6, selfplay ×2
+→ 151.1M eff rows (full1.log header: unique 150,782,122, eff 151,103,100 —
+exact arithmetic). Total seen 150M positions ≈ 1.0 eff pass (HF/AV ~1 epoch,
+puzzles ~6 epochs of 56k rows). [Corrected 2026-12-14: an earlier draft of
+this line said AV ×3 / 73.5M eff/pass, which was the pre-launch plan, not
+the run as launched; see docs/v4-readiness-2026-12-14.md.]
 
 ## 4. Model (locked)
 

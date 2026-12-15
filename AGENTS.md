@@ -26,6 +26,11 @@
   logs `/mnt/games/lily_v3/runs-s*.log`.
 - ⚠️ `/mnt/data/lily/` is a **different, older Lily codebase** (own engine +
   its own `lily-v3-40.bin`). It is not this repo's v3 net — don't conflate.
+- **Overnight training thermals/clocks on the dev machine**: see the global
+  agent config (`~/.config/opencode/AGENTS.md`, non-public) for the measured
+  clock-lock sweetspot and limits — do not duplicate hardware details here.
+  In-repo: `training/train_v3.py --thermal-guard` (pause ≥103°C / resume
+  <98°C VRAM junction) and step logs carry `junc/edge/pwr`.
 
 ## This engine
 

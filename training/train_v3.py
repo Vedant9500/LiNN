@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import argparse
 import copy
+import ctypes
 import glob
 import json
 import os
+import subprocess
 import threading
 import time
 
@@ -34,6 +36,114 @@ from model_v3 import (
     save_v3_checkpoint,
 )
 from optim_pawn import MARSMuon
+
+
+class ThermalGuard:
+    """Closed-loop VRAM-junction pause/resume (adapted from LOD `train.py`).
+
+    Reads GPU memory-junction + hotspot temps via NVAPI `0x65FE3AAD`
+    (168-byte ver=2 struct; works on this Linux box via
+    `libnvidia-api.so.1`, where NVML `temperature.memory` is N/A).
+    When junction >= pause_mem, sleeps in-process until it falls below
+    resume_mem. Disabled (with a loud startup warning) if NVAPI is absent.
+    """
+
+    def __init__(self, pause_mem: float = 103.0, resume_mem: float = 98.0, check_every: int = 20):
+        self.pause_mem = float(pause_mem)
+        self.resume_mem = float(resume_mem)
+        self.check_every = max(1, int(check_every))
+        self._nvapi = self._init_nvapi()
+        self.pause_events = 0
+        self.pause_seconds = 0.0
+        self.last_mem: float | None = None
+        self.last_edge: float | None = None
+        self.last_power: float | None = None
+        self.enabled = self._nvapi is not None
+        print(f"[thermal] guard {'ENABLED' if self.enabled else 'DISABLED (NVAPI unavailable)'} "
+              f"pause>={self.pause_mem:.0f}C resume<{self.resume_mem:.0f}C every {self.check_every} steps",
+              flush=True)
+
+    @staticmethod
+    def _init_nvapi():
+        for lib_name in ("libnvidia-api.so.1", "nvapi64.dll"):
+            try:
+                lib = ctypes.CDLL(lib_name)
+                break
+            except OSError:
+                continue
+        else:
+            return None
+        try:
+            lib.nvapi_QueryInterface.restype = ctypes.c_void_p
+            lib.nvapi_QueryInterface.argtypes = [ctypes.c_uint32]
+
+            def _resolve(fid, restype, argtypes):
+                addr = lib.nvapi_QueryInterface(fid)
+                return ctypes.CFUNCTYPE(restype, *argtypes)(addr) if addr else None
+
+            init_fn = _resolve(0x0150E828, ctypes.c_int, [])
+            enum_fn = _resolve(0xE5AC921F, ctypes.c_int, [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint32)])
+            sensors_fn = _resolve(0x65FE3AAD, ctypes.c_int, [ctypes.c_void_p, ctypes.c_void_p])
+            if not (init_fn and enum_fn and sensors_fn) or init_fn() != 0:
+                return None
+            handles = (ctypes.c_void_p * 64)()
+            count = ctypes.c_uint32(0)
+            if enum_fn(handles, ctypes.byref(count)) != 0 or count.value == 0:
+                return None
+            buf = (ctypes.c_int32 * 42)()
+            return sensors_fn, handles[0], buf
+        except Exception:
+            return None
+
+    def read_mem_junction(self) -> float | None:
+        if self._nvapi is None:
+            return None
+        sensors_fn, handle, buf = self._nvapi
+        try:
+            ctypes.memset(buf, 0, ctypes.sizeof(buf))
+            buf[0] = 168 | (2 << 16)
+            buf[1] = 0xFF
+            if sensors_fn(handle, buf) != 0:
+                return None
+            raw = int(buf[17])  # memory junction, 1/256 C units (LOD/HWiNFO layout)
+            return round(raw / 256.0, 2) if 0 < raw < 150 * 256 else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def read_edge_power() -> tuple[float | None, float | None]:
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=temperature.gpu,power.draw", "--format=csv,noheader,nounits"],
+                stderr=subprocess.DEVNULL, timeout=5, text=True).strip()
+            parts = [p.strip() for p in out.split(",")]
+            temp = float(parts[0]) if parts and parts[0] not in ("N/A", "[N/A]") else None
+            power = float(parts[1]) if len(parts) > 1 and parts[1] not in ("N/A", "[N/A]") else None
+            return temp, power
+        except Exception:
+            return None, None
+
+    def check(self, step: int):
+        if not self.enabled or (step + 1) % self.check_every != 0:
+            return
+        mem = self.read_mem_junction()
+        edge, power = self.read_edge_power()
+        self.last_mem, self.last_edge, self.last_power = mem, edge, power
+        if mem is None or mem < self.pause_mem:
+            return
+        self.pause_events += 1
+        t0 = time.time()
+        print(f"[thermal] PAUSE at step {step + 1}: vram_junc={mem:.1f}C (limit {self.pause_mem:.0f}C) "
+              f"edge={edge}C power={power}W", flush=True)
+        while mem is not None and mem >= self.resume_mem:
+            time.sleep(10.0)
+            mem = self.read_mem_junction()
+        slept = time.time() - t0
+        self.pause_seconds += slept
+        edge, power = self.read_edge_power()
+        self.last_mem, self.last_edge, self.last_power = mem, edge, power
+        print(f"[thermal] RESUME at step {step + 1}: vram_junc={mem}C after {slept:.0f}s pause "
+              f"(event #{self.pause_events}) edge={edge}C power={power}W", flush=True)
 
 
 def load_records_v2(path: str) -> np.memmap:
@@ -242,6 +352,10 @@ def main():
     ap.add_argument("--tail-lr-start", type=float, default=0.05)
     ap.add_argument("--resume", default=None)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--thermal-guard", action="store_true", help="pause/resume on VRAM junction temp (NVAPI)")
+    ap.add_argument("--thermal-pause-mem", type=float, default=103.0, help="pause when VRAM junction >= this C (GDDR limit ~105C on this laptop)")
+    ap.add_argument("--thermal-resume-mem", type=float, default=98.0, help="resume when VRAM junction < this C")
+    ap.add_argument("--thermal-check-every", type=int, default=20, help="check junction temp every N steps")
     args = ap.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
@@ -441,7 +555,10 @@ def main():
             payload_extra["ema_sd"] = {k: v.cpu() for k, v in ema_sd.items()}
         if extra_stats:
             payload_extra.update(extra_stats)
-        save_v3_checkpoint(model, path, payload_extra)
+        # Atomic write: a crash mid-save must not corrupt the only resume copy.
+        tmp_path = f"{path}.tmp{os.getpid()}"
+        save_v3_checkpoint(model, tmp_path, payload_extra)
+        os.replace(tmp_path, path)
 
     def maybe_eval(step: int, final: bool = False):
         nonlocal best_val
@@ -485,9 +602,14 @@ def main():
         if res["val_pol"] < best_val:
             best_val = res["val_pol"]
             save_ckpt(os.path.join(args.out, "best.pt"), step, res)
-        save_ckpt(os.path.join(args.out, "last.pt"), step, res)
+        if np.isfinite(res["val_pol"]):
+            save_ckpt(os.path.join(args.out, "last.pt"), step, res)
+        else:  # never overwrite the last good resume point with poisoned weights
+            print(f"[warn step={step}] non-finite val_pol={res['val_pol']}; skipping last.pt save")
 
     model.train()
+    thermal = ThermalGuard(args.thermal_pause_mem, args.thermal_resume_mem,
+                           args.thermal_check_every) if args.thermal_guard else None
     t_start = time.time()
     t_log = t_start
     run_sum = np.zeros(7, dtype=np.float64)
@@ -509,6 +631,8 @@ def main():
             opt_muon.zero_grad(set_to_none=True)
             opt_adam.zero_grad(set_to_none=True)
             loss, m = train_step_fn(raw_batch, aw_t, calc_acc)
+            if not np.isfinite(float(m["total"])):  # fail fast; last.pt still holds last good eval
+                raise RuntimeError(f"non-finite loss at step {step + 1}: {float(m['total'])}")
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt_muon.step()
@@ -523,6 +647,9 @@ def main():
                         d = args.ema_decay
                         for k, v in model.state_dict().items():
                             ema_sd[k].mul_(d).add_(v.detach(), alpha=1.0 - d)
+
+            if thermal is not None:
+                thermal.check(step)
 
             run_sum += np.array([
                 float(m["total"]), float(m["pol"]), float(m["v_sf"]),
@@ -539,10 +666,14 @@ def main():
                 t_log = now
                 pos_s = (n_log * args.batch) / max(dt, 1e-6)
                 av = run_sum / n_log
+                thermal_str = (
+                    f" junc={thermal.last_mem}C edge={thermal.last_edge}C pwr={thermal.last_power}W"
+                    if thermal is not None else ""
+                )
                 print(
                     f"step={step + 1}/{total_steps} pass={pass_idx} lr={lr_factor(step):.3f} "
                     f"tot={av[0]:.4f} pol={av[1]:.4f} vsf={av[2]:.4f} wdl={av[3]:.4f} "
-                    f"q={av[4]:.4f} hng={av[5]:.4f} rep={av[6]:.4f} acc={last_acc*100:.1f}% "
+                    f"q={av[4]:.4f} hng={av[5]:.4f} rep={av[6]:.4f} acc={last_acc*100:.1f}%{thermal_str} "
                     f"({pos_s:.0f} pos/s)",
                     flush=True,
                 )
@@ -555,6 +686,8 @@ def main():
         maybe_eval(total_steps, final=True)
         save_ckpt(os.path.join(args.out, "final.pt"), total_steps)
         print(f"DONE {total_steps} steps in {(time.time() - t_start)/60:.1f} min")
+        if thermal is not None:
+            print(f"[thermal] pauses={thermal.pause_events} total_pause_s={thermal.pause_seconds:.0f}")
     finally:
         if ring_loader is not None:
             ring_loader.close()

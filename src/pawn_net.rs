@@ -909,7 +909,10 @@ impl PawnNet {
                 let inv_stride = 1.0 / stride as f32;
                 let zp_stride = SQ * self.gab_pool;
                 if avx512f_available() {
+                    #[cfg(target_arch = "x86_64")]
                     unsafe { pool512(&y, &mut z_pool, bs, t_len, d, self.gab_pool, stride) };
+                    #[cfg(not(target_arch = "x86_64"))]
+                    unreachable!("pool512 is x86_64-only; avx512f_available() is false elsewhere");
                 } else {
                 for bi in 0..bs {
                     let y_b = &y[bi * t_len * d..];
@@ -970,7 +973,10 @@ impl PawnNet {
                 } else if avx512f_available() {
                     // SAFETY: tt is templates_w transposed ([k, n]); see matmul_tn512.
                     let tt = self.templates_t.as_ref().expect("fp32 templates_t present when templates_q absent");
+                    #[cfg(target_arch = "x86_64")]
                     unsafe { matmul_tn512(&z2, tt, self.templates_t_stride, Some(tb), &mut bias_64, bh_tot, SQ * SQ, self.gab_templates, parallel) };
+                    #[cfg(not(target_arch = "x86_64"))]
+                    unreachable!("matmul_tn512 is x86_64-only; avx512f_available() is false elsewhere");
                 } else {
                     let tw = self.templates_w.as_ref().expect("fp32 templates_w present when templates_q absent");
                     matmul_nt_ex(&z2, tw, Some(tb), &mut bias_64, bh_tot, SQ * SQ, self.gab_templates, parallel);
@@ -981,6 +987,7 @@ impl PawnNet {
             // Multi-head attention across [0..T] per board.
             let has_bias = !bias_64.is_empty();
             if avx512f_available() {
+                #[cfg(target_arch = "x86_64")]
                 for bi in 0..bs {
                     for hi in 0..h {
                         let bhi = bi * h + hi;
@@ -998,6 +1005,8 @@ impl PawnNet {
                         }
                     }
                 }
+                #[cfg(not(target_arch = "x86_64"))]
+                unreachable!("attn_head_avx512 is x86_64-only; avx512f_available() is false elsewhere");
             } else {
                 for bi in 0..bs {
                     for hi in 0..h {
@@ -1057,11 +1066,14 @@ impl PawnNet {
                          self.use_int8, &mut aq, &mut ascales);
             prof.beat(8);
             if avx512f_available() {
+                #[cfg(target_arch = "x86_64")]
                 for ti in 0..total_t {
                     let row = &gu[ti * 2 * self.hid..(ti + 1) * 2 * self.hid];
                     let (g, u) = row.split_at(self.hid);
                     unsafe { swiglu512(g, u, &mut swiglu[ti * self.hid..(ti + 1) * self.hid]) };
                 }
+                #[cfg(not(target_arch = "x86_64"))]
+                unreachable!("swiglu512 is x86_64-only; avx512f_available() is false elsewhere");
             } else {
                 for ti in 0..total_t {
                     let g = &gu[ti * 2 * self.hid..ti * 2 * self.hid + self.hid];
@@ -2485,7 +2497,10 @@ fn matmul_nt_ex(
 
     let run_rows = |m0: usize, m_cnt: usize, c_slice: &mut [f32]| {
         if fast {
+            #[cfg(target_arch = "x86_64")]
             unsafe { matmul_nt_avx2(&a[m0 * k..], b, bias, c_slice, m_cnt, n, k) }
+            #[cfg(not(target_arch = "x86_64"))]
+            unreachable!("matmul_nt_avx2 is x86_64-only; fast is false elsewhere")
         } else {
             matmul_nt_scalar(&a[m0 * k..], b, bias, c_slice, m_cnt, n, k)
         }
@@ -2898,6 +2913,7 @@ mod tests {
         assert_eq!(toks2[4], 6); // Black's own king e8 mirrored to e1 (sq 4)
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn exp512_matches_libm() {
         if !avx512f_available() {
@@ -2925,6 +2941,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn matmul_tn512_matches_scalar() {
         if !avx512f_available() {
@@ -2952,6 +2969,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn attn_head_avx512_matches_scalar() {
         if !avx512f_available() {
@@ -3020,6 +3038,7 @@ mod tests {
 
     /// BF16 QK path: loose tolerance vs scalar fp32 reference (bf16 rounding
     /// is ~0.4% per element; attention outputs must stay within a few %).
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn attn_head_bf16_close_to_scalar() {
         if !avx512f_available() || !avx512bf16_available() {
@@ -3234,6 +3253,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn matmul_int8_matches_scalar_int8() {
         if !vnni_available() {

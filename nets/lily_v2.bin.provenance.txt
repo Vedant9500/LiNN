@@ -2,5 +2,7 @@ lily_v2.bin — champion / UCI default net (PAWN2). Kept as-is during the
 2026-12-13 nets/ cleanup (see docs/v4-flashlite-2026-12-13.md). Best overall
 known Lily net: searchless s1 full-10k 80.65%, hard-misses263 ModeC@400 110/263
 (vs v3 25, v4_flash 92; measured 2026-12-13, same binary/protocol).
-SHA256 in lily_v2.bin.sha256. nets/*.bin is gitignored: local-only file.
+SHA256 in lily_v2.bin.sha256. nets/*.bin is gitignored in this repo; this exact
+file (same SHA256) is published at https://huggingface.co/vedant95/lily-v2 and
+in the GitHub release nets-2026-12-15.
 Select via UCI `Net` option / LINN_NET / --net=nets/lily_v2.bin (also the default).

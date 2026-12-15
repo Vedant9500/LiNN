@@ -1,0 +1,18 @@
+lily_v4.bin — LiNN v4 full-size candidate (dim192/L8/H6, mlp1.5,
+2,752,620 exported params), Stage-1 PAWN2 INT8 export of the cooldown-tail
+EMA checkpoint from the 250M-position main run + 10M LR->0 tail
+(2026-12-14/15, /mnt/games/lily_v4flash/runs/{v4-main1,v4-main1-tail}/).
+Recipe: proven Flash data stack (HF MultiPV>=3 110M + chess-av-mates
+40.7M + decontaminated puzzles/selfplay, AV x1) with negative-aware
+policy loss; see docs/v4-flashlite-2026-12-13.md and
+docs/v4-readiness-2026-12-14.md.
+
+Rust gates (2026-12-15): searchless s1 full-10k 81.69% (v2 80.4%);
+puzzles-1000 Mode C@400 981 (v2 978); hard-misses263@400 116 (v2 110);
+searchless SF-ladder MLE 2157 (v2 2150, 400g); searchless h2h vs v2
+even within noise (100g). Mode C game gates vs v2/v3 still pending —
+v2 remains the UCI default until then. nets/*.bin is gitignored in this repo;
+this exact file (same SHA256, see lily_v4.bin.sha256) is published at
+https://huggingface.co/vedant95/lily-v4-full and in the GitHub release
+nets-2026-12-15.
+Select via UCI `Net` option / LINN_NET / --net=nets/lily_v4.bin.

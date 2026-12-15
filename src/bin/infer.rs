@@ -15,8 +15,9 @@ fn main() {
         std::process::exit(2);
     }
     let dump = args.iter().any(|a| a == "--dump");
+    let dump_v3 = args.iter().any(|a| a == "--dump-v3");
     let bench = args.iter().any(|a| a == "--bench");
-    let fen = args.iter().skip(2).find(|a| *a != "--dump" && *a != "--bench");
+    let fen = args.iter().skip(2).find(|a| *a != "--dump" && *a != "--dump-v3" && *a != "--bench");
     let model = pawn_net::Model::load(&args[1]).expect("load net");
     let board: Board = match fen {
         Some(f) => f.parse().expect("bad FEN"),
@@ -99,6 +100,22 @@ fn main() {
                 };
                 bench_mode("seq (0-rayon, 1-thread)", pawn_net::PawnNet::forward_batch_seq);
                 bench_mode("par (rayon multi-thread)", pawn_net::PawnNet::forward_batch_par);
+                return;
+            }
+            if dump_v3 {
+                let flip = board.side_to_move() == cozy_chess::Color::Black;
+                let masks = linn::prep_v2::compute_aux_masks(&board, flip);
+                println!("MASKS {} {} {} {}", masks[0], masks[1], masks[2], masks[3]);
+                let fwd = pn.forward_raw(&board);
+                let (pol4096, _) = pn.forward_4096(&board);
+                let logits = pn.legal_logits(&fwd, &board, &legal);
+                let q_wps = pn.legal_q_wps(&fwd, &board, &legal);
+                println!("SCALARS {:.8} {:.8} {:.8} {:.8}", fwd.wp, fwd.val_logit, fwd.v_anchor, fwd.err_hat);
+                println!("POL4096 {}", pol4096.iter().map(|x| format!("{x:.8}")).collect::<Vec<_>>().join(" "));
+                for (i, mv) in legal.iter().enumerate() {
+                    let qv = q_wps.as_ref().map_or(f32::NAN, |qs| qs[i]);
+                    println!("LEGAL {} {:.8} {:.8}", cozy_chess::util::display_uci_move(&board, *mv), logits[i], qv);
+                }
                 return;
             }
             let t0 = std::time::Instant::now();

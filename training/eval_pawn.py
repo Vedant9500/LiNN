@@ -23,7 +23,7 @@ from model import load_v3_checkpoint
 
 def load_checkpoint(path: str, device="cpu"):
     return load_v3_checkpoint(path, device=device, stripped=True)
-from pawn_board import encode_board, legal_move_indices
+from pawn_board import compute_aux_masks, encode_board, legal_move_indices
 
 
 class Engine:
@@ -34,19 +34,25 @@ class Engine:
 
     @torch.no_grad()
     def logits(self, boards):
-        pieces, aux, flips = [], [], []
+        imode = getattr(getattr(self.model, "cfg", None), "input_masks", "none")
+        need_masks = imode != "none"
+        need_checks = imode == "full"
+        pieces, aux, flips, masks = [], [], [], []
         for b in boards:
             p, a, f = encode_board(b)
             pieces.append(p)
             aux.append(a)
             flips.append(f)
+            if need_masks:
+                masks.append(compute_aux_masks(b, f, need_checks=need_checks))
         pol, val = [], []
         for i in range(0, len(boards), self.batch):
             p = torch.as_tensor(np.stack(pieces[i:i + self.batch]), device=self.device)
             a = torch.as_tensor(np.stack(aux[i:i + self.batch]), device=self.device)
+            m = torch.as_tensor(np.stack(masks[i:i + self.batch]), device=self.device) if need_masks else None
             with torch.autocast("cuda", dtype=torch.bfloat16,
                                  enabled=self.device.startswith("cuda")):
-                pl, v = self.model(p, a)
+                pl, v = self.model(p, a, masks=m) if need_masks else self.model(p, a)
             pol.append(pl.float().cpu().numpy())
             val.append(torch.sigmoid(v.float()).cpu().numpy())
         return np.concatenate(pol), np.concatenate(val), flips

@@ -480,6 +480,57 @@ fn legal_moves(board: &Board) -> Vec<Move> {
     out
 }
 
+/// Compute STM-canonical `[pinned, escape]` bitboards without legal-move playback.
+pub fn compute_pinned_escape(board: &Board, flip: bool) -> [u64; 2] {
+    let pieces = board_pieces(board);
+    let pinned = pinned_both(&pieces);
+    let escape = king_zone_escape(&pieces);
+    if flip {
+        [mirror_u64(pinned), mirror_u64(escape)]
+    } else {
+        [pinned, escape]
+    }
+}
+
+/// Compute STM-canonical `[gives_check, pinned, escape, unsafe_check]` bitboards
+/// and checking moves using a pre-generated `all_legal` move slice.
+pub fn compute_aux_masks_with_legal(
+    board: &Board,
+    all_legal: &[Move],
+    flip: bool,
+) -> ([u64; 4], Vec<Move>) {
+    let pieces = board_pieces(board);
+    let stm = if flip { 1usize } else { 0usize };
+    let opp_color = 1 - stm;
+    let mut gives_check = 0u64;
+    let mut unsafe_check = 0u64;
+    let mut checking_moves: Vec<Move> = Vec::new();
+    for &mv in all_legal {
+        let mut after = board.clone();
+        after.play_unchecked(mv);
+        if after.checkers().0 != 0 {
+            gives_check |= 1u64 << sq_idx(mv.from);
+            checking_moves.push(mv);
+            let after_pieces = board_pieces(&after);
+            if attack_map(&after_pieces, opp_color) >> sq_idx(castle_dest_sq(&mv, board)) & 1 == 1 {
+                unsafe_check |= 1u64 << sq_idx(mv.from);
+            }
+        }
+    }
+    let pinned = pinned_both(&pieces);
+    let escape = king_zone_escape(&pieces);
+    let masks = [gives_check, pinned, escape, unsafe_check].map(|m| {
+        if flip { mirror_u64(m) } else { m }
+    });
+    (masks, checking_moves)
+}
+
+/// Compute STM-canonical `[gives_check, pinned, escape, unsafe_check]` bitboards.
+pub fn compute_aux_masks(board: &Board, flip: bool) -> [u64; 4] {
+    let all_legal = legal_moves(board);
+    compute_aux_masks_with_legal(board, &all_legal, flip).0
+}
+
 /// Canonical q_idx set of all legal moves on `board` (STM-flipped if `flip`).
 /// Used to drop illegal PV/label moves instead of storing phantom targets
 /// (e.g. Chess960 king-takes-rook castling lines in the Lichess dump).
@@ -612,25 +663,8 @@ pub fn build_record_v2(
         }
     }
 
-    // Aux masks (original coords, mirrored below if flip).
-    let mut gives_check = 0u64;
-    let mut unsafe_check = 0u64;
-    let mut checking_moves: Vec<Move> = Vec::new();
-    let opp_color = 1 - stm;
-    for &mv in &all_legal {
-        let mut after = board.clone();
-        after.play_unchecked(mv);
-        if after.checkers().0 != 0 {
-            gives_check |= 1u64 << sq_idx(mv.from);
-            checking_moves.push(mv);
-            let after_pieces = board_pieces(&after);
-            if attack_map(&after_pieces, opp_color) >> sq_idx(castle_dest_sq(&mv, &board)) & 1 == 1 {
-                unsafe_check |= 1u64 << sq_idx(mv.from);
-            }
-        }
-    }
-    let pinned = pinned_both(&pieces);
-    let escape = king_zone_escape(&pieces);
+    // Aux masks (STM-mirrored if flip).
+    let (masks, checking_moves) = compute_aux_masks_with_legal(&board, &all_legal, flip);
 
     let best_mv = uci_to_cozy_move(best_first, &board);
     let best_is_check = best_mv.map_or(false, |bm| {
@@ -667,9 +701,6 @@ pub fn build_record_v2(
         }
     }
 
-    let masks = [gives_check, pinned, escape, unsafe_check].map(|m| {
-        if flip { mirror_u64(m) } else { m }
-    });
     for (i, m) in masks.iter().enumerate() {
         rec[64 + 8 * i..72 + 8 * i].copy_from_slice(&m.to_le_bytes());
     }
@@ -787,28 +818,8 @@ fn fill_board_aux_and_masks(
         }
     }
 
-    let mut gives_check = 0u64;
-    let mut unsafe_check = 0u64;
-    let mut checking_moves: Vec<Move> = Vec::new();
-    let opp_color = 1 - stm;
     let all_legal = legal_moves(board);
-    for &mv in &all_legal {
-        let mut after = board.clone();
-        after.play_unchecked(mv);
-        if after.checkers().0 != 0 {
-            gives_check |= 1u64 << sq_idx(mv.from);
-            checking_moves.push(mv);
-            let after_pieces = board_pieces(&after);
-            if attack_map(&after_pieces, opp_color) >> sq_idx(castle_dest_sq(&mv, &board)) & 1 == 1 {
-                unsafe_check |= 1u64 << sq_idx(mv.from);
-            }
-        }
-    }
-    let pinned = pinned_both(&pieces);
-    let escape = king_zone_escape(&pieces);
-    let masks = [gives_check, pinned, escape, unsafe_check].map(|m| {
-        if flip { mirror_u64(m) } else { m }
-    });
+    let (masks, checking_moves) = compute_aux_masks_with_legal(board, &all_legal, flip);
     for (i, m) in masks.iter().enumerate() {
         rec[64 + 8 * i..72 + 8 * i].copy_from_slice(&m.to_le_bytes());
     }
@@ -1141,17 +1152,24 @@ pub fn bag_record_ranges(bytes: &[u8]) -> Result<Vec<(usize, usize)>, String> {
 }
 
 pub fn exclusion_from_bag(path: &str) -> HashSet<String> {
+    bag_keys(path, pos_key)
+}
+
+pub fn exclusion_from_bag_canonical(path: &str) -> HashSet<[u8; 66]> {
+    bag_keys(path, canonical_key)
+}
+
+fn bag_keys<K: Eq + std::hash::Hash>(path: &str, key: fn(&Board) -> K) -> HashSet<K> {
     // Fail closed: a typo'd exclusion path must abort, never silently train
     // on the eval set (the exact v3 contamination class).
     let mut set = HashSet::new();
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("prep_v2: cannot read bag {path}: {e}"));
     let ranges = bag_record_ranges(&bytes).unwrap_or_else(|e| panic!("prep_v2: bad bag index {path}: {e}"));
     for (s, e) in ranges {
-        if let Some((fen, _, _)) = decode_bag_action_value(&bytes[s..e]) {
-            if let Some(b) = parse_board(fen) {
-                set.insert(pos_key(&b));
-            }
-        }
+        let (fen, _, _) = decode_bag_action_value(&bytes[s..e])
+            .unwrap_or_else(|| panic!("prep_v2: bad record in {path} at {s}"));
+        let b = parse_board(fen).unwrap_or_else(|| panic!("prep_v2: bad FEN in {path} at {s}"));
+        set.insert(key(&b));
     }
     set
 }
@@ -1165,34 +1183,7 @@ fn uci_play(b: &mut Board, uci: &str) -> bool {
 }
 
 pub fn exclusion_from_puzzles(path: &str) -> HashSet<String> {
-    let mut set = HashSet::new();
-    let f = File::open(path).unwrap_or_else(|e| panic!("prep_v2: cannot open puzzles {path}: {e}"));
-    let mut lines = BufReader::new(f).lines();
-    let header = lines
-        .next()
-        .and_then(|r| r.ok())
-        .unwrap_or_else(|| panic!("prep_v2: puzzles csv {path} has no readable header"));
-    let cols: Vec<&str> = header.trim().split(',').collect();
-    let fen_i = cols.iter().position(|c| *c == "FEN");
-    let mv_i = cols.iter().position(|c| *c == "Moves");
-    let (Some(fi), Some(mi)) = (fen_i, mv_i) else {
-        panic!("prep_v2: puzzles csv {path} lacks FEN/Moves columns (header: {header})");
-    };
-    for line in lines.flatten() {
-        let parts: Vec<&str> = line.split(',').collect();
-        if parts.len() <= fi.max(mi) {
-            continue;
-        }
-        let Some(mut b) = parse_board(parts[fi]) else { continue };
-        set.insert(pos_key(&b));
-        for mv in parts[mi].split_whitespace() {
-            if !uci_play(&mut b, mv) {
-                break;
-            }
-            set.insert(pos_key(&b));
-        }
-    }
-    set
+    puzzle_keys(path, pos_key)
 }
 
 /// Comma-separated list of puzzle CSVs (each with FEN/Moves columns).
@@ -1243,8 +1234,35 @@ pub fn canonical_key(b: &Board) -> [u8; 66] {
     k
 }
 
+pub fn record_key(rec: &[u8; REC_V2]) -> [u8; 66] {
+    let mut k = [0u8; 66];
+    k[..64].copy_from_slice(&rec[..64]);
+    k[64..].copy_from_slice(&rec[150..152]);
+    k
+}
+
+/// Match training/loss.py::apply_horizontal_mirror, including its eligibility guard.
+pub fn mirror_key(mut key: [u8; 66]) -> Option<[u8; 66]> {
+    if key[64] != 0 || key[65] != 0 {
+        return None;
+    }
+    for rank in key[..64].chunks_exact_mut(8) {
+        rank.reverse();
+    }
+    Some(key)
+}
+
+pub fn include_mirrors(keys: &mut HashSet<[u8; 66]>) {
+    let mirrors: Vec<_> = keys.iter().copied().filter_map(mirror_key).collect();
+    keys.extend(mirrors);
+}
+
 /// Canonical-key exclusion set from a puzzles CSV (FEN + every solution ply).
 pub fn exclusion_from_puzzles_canonical(path: &str) -> HashSet<[u8; 66]> {
+    puzzle_keys(path, canonical_key)
+}
+
+fn puzzle_keys<K: Eq + std::hash::Hash>(path: &str, key: fn(&Board) -> K) -> HashSet<K> {
     let mut set = HashSet::new();
     let f = File::open(path).unwrap_or_else(|e| panic!("prep_v2: cannot open puzzles {path}: {e}"));
     let mut lines = BufReader::new(f).lines();
@@ -1258,18 +1276,21 @@ pub fn exclusion_from_puzzles_canonical(path: &str) -> HashSet<[u8; 66]> {
     let (Some(fi), Some(mi)) = (fen_i, mv_i) else {
         panic!("prep_v2: puzzles csv {path} lacks FEN/Moves columns (header: {header})");
     };
-    for line in lines.flatten() {
-        let parts: Vec<&str> = line.split(',').collect();
-        if parts.len() <= fi.max(mi) {
+    for line in lines {
+        let line = line.unwrap_or_else(|e| panic!("prep_v2: reading {path}: {e}"));
+        if line.trim().is_empty() {
             continue;
         }
-        let Some(mut b) = parse_board(parts[fi]) else { continue };
-        set.insert(canonical_key(&b));
-        for mv in parts[mi].split_whitespace() {
-            if !uci_play(&mut b, mv) {
-                break;
-            }
-            set.insert(canonical_key(&b));
+        let parts: Vec<&str> = line.split(',').collect();
+        // PGN and Solution may contain commas. In the DeepMind layout
+        // FEN and Moves are the final two fields, as in puzzles_fast.
+        assert!(parts.len() >= cols.len(), "short puzzle row in {path}");
+        let offset = if fi + 2 == cols.len() && mi == fi + 1 { parts.len() - cols.len() } else { 0 };
+        let mut b = parse_board(parts[fi + offset]).unwrap_or_else(|| panic!("bad FEN in {path}: {line}"));
+        set.insert(key(&b));
+        for mv in parts[mi + offset].split_whitespace() {
+            assert!(uci_play(&mut b, mv), "bad move {mv} in {path}: {line}");
+            set.insert(key(&b));
         }
     }
     set
@@ -1277,33 +1298,27 @@ pub fn exclusion_from_puzzles_canonical(path: &str) -> HashSet<[u8; 66]> {
 
 /// Canonical-key exclusion set from an EPD file (first 4 fields per line).
 pub fn exclusion_from_epd_canonical(path: &str) -> HashSet<[u8; 66]> {
+    epd_keys(path, canonical_key)
+}
+
+fn epd_keys<K: Eq + std::hash::Hash>(path: &str, key: fn(&Board) -> K) -> HashSet<K> {
     let mut set = HashSet::new();
     let f = File::open(path).unwrap_or_else(|e| panic!("prep_v2: cannot open epd {path}: {e}"));
-    for line in BufReader::new(f).lines().flatten() {
-        let t: Vec<&str> = line.split_whitespace().collect();
-        if t.len() < 4 {
+    for line in BufReader::new(f).lines() {
+        let line = line.unwrap_or_else(|e| panic!("prep_v2: reading {path}: {e}"));
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
             continue;
         }
-        if let Some(b) = parse_board(&t[..4].join(" ")) {
-            set.insert(canonical_key(&b));
-        }
+        let t: Vec<&str> = line.split_whitespace().collect();
+        assert!(t.len() >= 4, "short EPD row in {path}: {line}");
+        let b = parse_board(&t[..4].join(" ")).unwrap_or_else(|| panic!("bad EPD in {path}: {line}"));
+        set.insert(key(&b));
     }
     set
 }
 
 pub fn exclusion_from_epd(path: &str) -> HashSet<String> {
-    let mut set = HashSet::new();
-    let f = File::open(path).unwrap_or_else(|e| panic!("prep_v2: cannot open epd {path}: {e}"));
-    for line in BufReader::new(f).lines().flatten() {
-        let t: Vec<&str> = line.split_whitespace().collect();
-        if t.len() < 4 {
-            continue;
-        }
-        if let Some(b) = parse_board(&t[..4].join(" ")) {
-            set.insert(pos_key(&b));
-        }
-    }
-    set
+    epd_keys(path, pos_key)
 }
 
 pub fn arg_flag(args: &[String], name: &str) -> Option<String> {
@@ -1320,14 +1335,11 @@ pub fn arg_flag(args: &[String], name: &str) -> Option<String> {
 pub fn exclusion_from_v2_boards(path: &str) -> HashSet<[u8; 66]> {
     use std::io::Read;
     let mut set = HashSet::new();
-    let mut f = File::open(path).unwrap_or_else(|e| panic!("prep_v2: cannot open v2 bin {path}: {e}"));
+    let mut f = BufReader::new(File::open(path).unwrap_or_else(|e| panic!("prep_v2: cannot open v2 bin {path}: {e}")));
     let mut buf = [0u8; REC_V2];
-    while f.read_exact(&mut buf).is_ok() {
-        let mut k = [0u8; 66];
-        k[..64].copy_from_slice(&buf[..64]);
-        k[64] = buf[150];
-        k[65] = buf[151];
-        set.insert(k);
+    while !f.fill_buf().unwrap().is_empty() {
+        f.read_exact(&mut buf).unwrap_or_else(|e| panic!("prep_v2: reading {path}: {e}"));
+        set.insert(record_key(&buf));
     }
     set
 }
@@ -1370,6 +1382,14 @@ impl RecordWriterV2 {
         } else {
             200
         };
+        // Legacy --puzzles / --exclude-epd / --exclude-bag keys are three
+        // FEN fields (EP omitted). Keep their original broad match and
+        // also protect the canonical, mirror-eligible form.
+        let mut exclude_boards: HashSet<_> = exclude.iter()
+            .filter_map(|key| parse_board(&format!("{key} -")))
+            .map(|board| canonical_key(&board))
+            .collect();
+        include_mirrors(&mut exclude_boards);
         Self {
             out_dir: out_dir.to_string(),
             val_pos,
@@ -1377,7 +1397,7 @@ impl RecordWriterV2 {
             shard_pos,
             max_pos,
             exclude,
-            exclude_boards: HashSet::new(),
+            exclude_boards,
             val_keys: HashSet::new(),
             train_hashes: HashSet::new(),
             val_writer: None,
@@ -1390,8 +1410,9 @@ impl RecordWriterV2 {
         }
     }
 
-    pub fn set_exclude_boards(&mut self, boards: HashSet<[u8; 66]>) {
-        self.exclude_boards = boards;
+    pub fn set_exclude_boards(&mut self, mut boards: HashSet<[u8; 66]>) {
+        include_mirrors(&mut boards);
+        self.exclude_boards.extend(boards);
     }
 
     pub fn write(&mut self, key: &str, rec: &[u8; REC_V2]) -> bool {
@@ -1399,15 +1420,9 @@ impl RecordWriterV2 {
             self.skipped += 1;
             return false;
         }
-        if !self.exclude_boards.is_empty() {
-            let mut bk = [0u8; 66];
-            bk[..64].copy_from_slice(&rec[..64]);
-            bk[64] = rec[150];
-            bk[65] = rec[151];
-            if self.exclude_boards.contains(&bk) {
-                self.skipped += 1;
-                return false;
-            }
+        if !self.exclude_boards.is_empty() && self.exclude_boards.contains(&record_key(rec)) {
+            self.skipped += 1;
+            return false;
         }
         // Dedup on the canonical hash (boards, castle, ep), checked BEFORE
         // val routing and inserted for BOTH branches: a canonical twin of a
@@ -1420,6 +1435,15 @@ impl RecordWriterV2 {
             return false;
         }
         if self.val_written < self.val_pos && (fnv1a(key) % self.val_stride == 0) {
+            // Protect the split in either arrival order. Training-only
+            // mirror pairs remain distinct unless one goes to validation.
+            if let Some(m) = mirror_key(record_key(rec)) {
+                let mh = fnv1a_bytes(&m[64..], fnv1a_bytes(&m[..64], 0xCBF29CE484222325));
+                if !self.train_hashes.insert(mh) {
+                    self.skipped += 1;
+                    return false;
+                }
+            }
             if self.val_writer.is_none() {
                 self.val_writer = Some(BufWriter::with_capacity(
                     1 << 20,
@@ -1639,6 +1663,55 @@ mod tests {
         let b = parse_board("4k3/4p3/8/8/8/8/8/4K3 b - - 0 1").unwrap();
         assert_eq!(canonical_key(&a), canonical_key(&b));
         assert_ne!(pos_key(&a), pos_key(&b)); // absolute keys differ: pos_key exclusion misses the twin
+    }
+
+    #[test]
+    fn mirror_exclusion_matches_augmentation_rules() {
+        let mut k = [0u8; 66];
+        k[8] = 1;
+        k[60] = 12;
+        let m = mirror_key(k).unwrap();
+        assert_eq!((m[15], m[59]), (1, 12));
+        assert_eq!(mirror_key(m), Some(k));
+        for field in [64, 65] {
+            let mut rights = k;
+            rights[field] = 1;
+            assert!(mirror_key(rights).is_none());
+        }
+    }
+
+    #[test]
+    fn writer_excludes_mirrors_from_external_and_internal_holdouts() {
+        let dir = std::env::temp_dir().join(format!("linn-writer-mirror-{}", std::process::id()));
+        let fen = "8/8/2p5/p1k5/Pp2K3/1P6/2P5/8 w - - 0 63";
+        let board = parse_board(fen).unwrap();
+        let key = canonical_key(&board);
+        let mut a = [0u8; REC_V2];
+        a[..64].copy_from_slice(&key[..64]);
+        let mut b = a;
+        b[..64].copy_from_slice(&mirror_key(key).unwrap()[..64]);
+        for legacy in [false, true] {
+            let exclude = if legacy { HashSet::from([pos_key(&board)]) } else { HashSet::new() };
+            let mut w = RecordWriterV2::with_val_stride(dir.to_str().unwrap(), 0, 10, 0, exclude, 0);
+            w.set_exclude_boards(if legacy { HashSet::new() } else { HashSet::from([key]) });
+            w.write("mirror", &b);
+            assert_eq!((w.skipped, w.train_written), (1, 0));
+        }
+        for val_first in [true, false] {
+            let mut w = RecordWriterV2::with_val_stride(dir.to_str().unwrap(), 1, 10, 0, HashSet::new(), 2);
+            let (val, train) = if fnv1a("a") % 2 == 0 { ("a", "b") } else { ("b", "a") };
+            if val_first {
+                w.write(val, &a);
+                w.write(train, &b);
+                assert_eq!((w.val_written, w.train_written), (1, 0));
+            } else {
+                w.write(train, &b);
+                w.write(val, &a);
+                assert_eq!((w.val_written, w.train_written), (0, 1));
+            }
+            assert_eq!(w.skipped, 1);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -7,9 +7,11 @@ Dated filenames are kept: they are records of runs as they happened.
 ## Active
 
 - [v5-tactical-geometry-2026-12-15.md](v5-tactical-geometry-2026-12-15.md) —
-  Lily v5 plan: Phase-0 audit, tactical-geometry/attention-feature pack
-  (LOS, attack, masks-as-inputs, king-relative), think-concat, probes,
-  factorial pilot design, distillation stacking. **Start here for v5.**
+  **Start here for v5 Flash.** Reproduce the [filtered control](v5-tactical-geometry-2026-12-15.md#21-reproduce-the-control),
+  review the [corrected probes](v5-tactical-geometry-2026-12-15.md#12-what-can-a-linear-probe-read)
+  and follow the [pilot queue](v5-tactical-geometry-2026-12-15.md#7-pilot-queue).
+- [v5-pilots-2026-12-15.md](v5-pilots-2026-12-15.md) — v5 implementation
+  summary, Python↔Rust parity/throughput gates, and 10M pilot results (T2).
 
 ## Current-model records (v4 generation)
 

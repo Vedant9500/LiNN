@@ -132,3 +132,62 @@ def mirror_u64(bb: int) -> int:
         if bb >> sq & 1:
             out |= 1 << (sq ^ 56)
     return out
+
+
+def compute_pinned_escape(board: chess.Board, flip: bool) -> tuple[int, int]:
+    """Compute `(pinned, escape)` u64 bitboards matching `src/prep_v2.rs`."""
+    pinned = 0
+    escape = 0
+    for color in (chess.WHITE, chess.BLACK):
+        ksq = board.king(color)
+        if ksq is None:
+            continue
+        own_occ = board.occupied_co[color]
+        bb = own_occ & ~(1 << ksq)
+        while bb:
+            lsb = bb & -bb
+            sq = lsb.bit_length() - 1
+            bb ^= lsb
+            if board.pin(color, sq) != chess.BB_ALL:
+                pinned |= lsb
+        cand = chess.BB_KING_ATTACKS[ksq] & ~own_occ
+        opp = not color
+        while cand:
+            lsb = cand & -cand
+            sq = lsb.bit_length() - 1
+            cand ^= lsb
+            if not board.is_attacked_by(opp, sq):
+                escape |= lsb
+    if flip:
+        pinned = mirror_u64(pinned)
+        escape = mirror_u64(escape)
+    return pinned, escape
+
+
+def compute_aux_masks(board: chess.Board, flip: bool, need_checks: bool = True) -> np.ndarray:
+    """Compute `(4, 8)` uint8 aux masks `[gives_check, pinned, escape, unsafe_check]`
+    matching `src/prep_v2.rs` (`REC_DT_V2` bytes `64..96`, STM-mirrored when `flip`).
+    """
+    pinned, escape = compute_pinned_escape(board, flip)
+    gives_check = 0
+    unsafe_check = 0
+    if need_checks:
+        opp = not board.turn
+        for mv in board.legal_moves:
+            if board.is_castling(mv):
+                dest_file = 6 if chess.square_file(mv.to_square) > chess.square_file(mv.from_square) else 2
+                dest_sq = chess.square(dest_file, chess.square_rank(mv.from_square))
+            else:
+                dest_sq = mv.to_square
+            board.push(mv)
+            if board.is_check():
+                bit = 1 << mv.from_square
+                gives_check |= bit
+                if board.is_attacked_by(opp, dest_sq):
+                    unsafe_check |= bit
+            board.pop()
+        if flip:
+            gives_check = mirror_u64(gives_check)
+            unsafe_check = mirror_u64(unsafe_check)
+    masks_u64 = np.array([gives_check, pinned, escape, unsafe_check], dtype="<u8")
+    return masks_u64.view(np.uint8).reshape(4, 8)

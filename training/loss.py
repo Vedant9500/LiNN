@@ -63,6 +63,7 @@ class LossV3Config:
     neg_pol_min_gap: float = 0.12
     neg_pol_max_margin: float = 2.8
     neg_pol_beta: float = 0.5
+    aux_sq_loss: bool = True
 
 
 def unpack_raw_records_v2_gpu(raw: torch.Tensor):
@@ -267,7 +268,8 @@ def compute_losses_v3(
     boards_l = boards.long()
     aux_l = aux[:, :2].long()  # Stage 0/1/2 use castle + ep; Stage 3 adds hm/rep inputs
 
-    out = model(boards_l, aux_l, return_aux=want_aux, q_idx=q_idx)
+    masks_in = masks_u8 if getattr(getattr(model, "cfg", None), "input_masks", "none") != "none" else None
+    out = model(boards_l, aux_l, return_aux=want_aux, q_idx=q_idx, masks=masks_in)
     pol = out["pol"]               # (B, 4288)
     val = out["val"]               # (B,)
     v_sf_bins = out["v_sf_bins"]   # (B, 64)
@@ -366,11 +368,11 @@ def compute_losses_v3(
     l_aux = torch.zeros((), device=pol.device, dtype=torch.float32)
     l_rep = torch.zeros((), device=pol.device, dtype=torch.float32)
     if want_aux and "aux_sq" in out:
-        sq_t = aux_mask_targets(masks_u8)  # (B, 64, 4)
         flag_t = ((flags_u8.to(torch.int32).unsqueeze(-1) >> tables.flag_shifts) & 1).float()
-        al_sq = F.binary_cross_entropy_with_logits(out["aux_sq"].float(), sq_t)
-        al_fl = F.binary_cross_entropy_with_logits(out["aux_flag"].float(), flag_t)
-        l_aux = al_sq + 0.25 * al_fl
+        l_aux = 0.25 * F.binary_cross_entropy_with_logits(out["aux_flag"].float(), flag_t)
+        if cfg.aux_sq_loss:
+            sq_t = aux_mask_targets(masks_u8)
+            l_aux = l_aux + F.binary_cross_entropy_with_logits(out["aux_sq"].float(), sq_t)
 
         if "rep_logits" in out:
             rep_valid = reply_idx < 4096

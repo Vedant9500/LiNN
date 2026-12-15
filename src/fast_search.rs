@@ -1430,6 +1430,16 @@ impl CTree {
                 (e.visits, q, e.prior)
             })
     }
+    /// Root `(wp, Vec<(mv, visits, visited_q_or_nan, prior)>)` for S3 distillation dumping.
+    pub fn root_edge_dump(&self, opts: &SearchCOptions) -> (f32, Vec<(Move, u32, f32, f32)>) {
+        let root = &self.nodes[self.root];
+        let root_wp = if root.q_backed_valid { root.q_backed } else { root.est_wp01() };
+        let edges = root.edges.iter().map(|e| {
+            let q = if e.visits > 0 { edge_q_c(self, e, 0.0, opts) } else { f32::NAN };
+            (e.mv, e.visits, q, e.prior)
+        }).collect();
+        (root_wp, edges)
+    }
     /// Win-probability -> centipawns for UCI `score cp` (400 * logit).
     /// Display scale only; the search itself works in win-prob units.
     pub fn wp_to_cp(q: f32) -> i64 {

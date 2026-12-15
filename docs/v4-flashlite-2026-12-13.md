@@ -7,6 +7,12 @@ searchless puzzle accuracy for its size and (b) runs fast in Mode C
 (live `pk_under`/`v_sf_bins`/`v_wdl`/`err`/dueling-Q, aux stripped) — the
 proven `lily_v3.bin` path, no new Rust features.
 
+> **2026-12-15 audit note.** The contamination checks below measured
+> direct matches. The [v5 audit](v5-tactical-geometry-2026-12-15.md#21-reproduce-the-control)
+> also tested eligible file mirrors and validation overlap across sources.
+> The historical v4 scores use the original split. Use the v5 holdout
+> index and fresh control for new comparisons.
+
 ## 1. v3 mistakes this run must not repeat (all re-audited 2026-12-13)
 
 | # | v3 defect | Evidence | flashlite fix |

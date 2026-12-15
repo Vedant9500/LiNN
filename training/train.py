@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Train LiNN v3 Stage 0 on 160-byte REC_DT_V2 shards.
+"""Train LiNN with v3 heads on 160-byte REC_DT_V2 shards.
 
 Uses `AsyncGPURingLoader` (os.pread + dual pinned double-buffers + GPU randperm)
 on CUDA with >=131k rows, falling back cleanly on CPU or tiny test fixtures.
@@ -13,6 +13,7 @@ import argparse
 import copy
 import ctypes
 import glob
+import hashlib
 import json
 import os
 import subprocess
@@ -22,7 +23,9 @@ import time
 import numpy as np
 import torch
 
+from distill import DISTILL_REC_DT, DistillLossConfig, compute_losses_distill
 from eval_pawn import puzzle_accuracy
+from geometry import GEO_PACKS, INPUT_MASK_INDICES
 from loss import (
     LossHelperTables,
     LossV3Config,
@@ -152,19 +155,126 @@ def load_records_v2(path: str) -> np.memmap:
     return mm
 
 
-def load_raw_u8_v2(path: str) -> np.memmap:
+def load_raw_u8_v2(path: str, rec_size: int = REC_DT_V2.itemsize) -> np.memmap:
     n_bytes = os.path.getsize(path)
-    assert n_bytes % REC_DT_V2.itemsize == 0, path
-    return np.memmap(path, dtype=np.uint8, mode="r", shape=(n_bytes // REC_DT_V2.itemsize, REC_DT_V2.itemsize))
+    assert n_bytes % rec_size == 0, path
+    return np.memmap(path, dtype=np.uint8, mode="r", shape=(n_bytes // rec_size, rec_size))
 
 
-def iter_raw_batches(train_files: list[str], batch_size: int, seed: int, dev: str):
+def export_counts(model):
+    """Match the Stage-0 and Stage-1 head selections in export.py."""
+    train_only = {"aux_sq", "aux_flag", "rep_q", "rep_k", "mlh_head", "v_mlh_in"}
+    stage1_only = {"pk_under", "v_sf_bins", "v_wdl", "err_head", "v_err_in",
+                   "v_wdl_in", "aq", "ak", "promo_q"}
+    stage1_leaf = {"skip_q_fwd", "skip_q_rev"}
+    stage0 = stage1 = 0
+    for name, tensor in model.state_dict().items():
+        head = name.split(".", 1)[0]
+        leaf = name.rsplit(".", 1)[-1]
+        if head not in train_only:
+            stage1 += tensor.numel()
+            if head not in stage1_only and leaf not in stage1_leaf:
+                stage0 += tensor.numel()
+    return stage0, stage1
+
+
+def parse_mlp_mult(val: str) -> float:
+    if "/" in val:
+        num, den = val.split("/", 1)
+        return float(num) / float(den)
+    return float(val)
+
+
+def parse_attn_skip(val: str, layers: int) -> tuple[int, ...]:
+    if not val:
+        return ()
+    out = []
+    for part in val.split(","):
+        p = part.strip().lower()
+        if not p:
+            continue
+        if p == "last":
+            out.append(layers - 1)
+        else:
+            idx = int(p)
+            out.append(layers + idx if idx < 0 else idx)
+    return tuple(sorted(set(out)))
+
+
+def load_holdout_index(path, train_files, puzzles=None):
+    """Validate the exact shards and validation inputs scanned by prep_v2_holdout."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    index = json.loads(raw)
+    shards = index["shards"]
+    if index["version"] != 1 or set(shards) != {os.path.realpath(p) for p in train_files}:
+        raise ValueError("holdout index version or training files differ, rebuild the index")
+    inputs = index["holdouts"]
+    required = {os.path.realpath(os.path.join(os.path.dirname(p), "val.bin")) for p in train_files}
+    if puzzles:
+        required.add(os.path.realpath(puzzles))
+    if not required.issubset(inputs):
+        raise ValueError("validation or puzzle file missing from holdout index")
+
+    def check(name, signature):
+        st = os.stat(name)
+        if [st.st_size, st.st_mtime_ns] != signature:
+            raise ValueError(f"stale holdout index for {name}")
+
+    for name, signature in inputs.items():
+        check(name, signature)
+    excluded = {}
+    for p in train_files:
+        entry = shards[os.path.realpath(p)]
+        check(p, entry["signature"])
+        rows = entry["exclude"]
+        n = entry["signature"][0] // REC_DT_V2.itemsize
+        if rows != sorted(set(rows)) or any(type(i) is not int or not 0 <= i < n for i in rows):
+            raise ValueError(f"invalid holdout row list for {p}")
+        excluded[p] = rows
+    return excluded, hashlib.sha256(raw).hexdigest()
+
+
+def chunk_repairs(path, excluded, chunk_rows, rec_size: int = REC_DT_V2.itemsize):
+    """Fill excluded prefix rows from clean tail rows before truncating the shard.
+
+    Each retained row occurs exactly once. Cache only sparse replacement bytes
+    so the normal ring loader still does one contiguous pread per chunk.
+    """
+    repairs = {}
+    if not excluded:
+        return repairs
+    data = load_raw_u8_v2(path, rec_size=rec_size)
+    end = len(data) - len(excluded)
+    banned = set(excluded)
+    donors = (i for i in range(end, len(data)) if i not in banned)
+    for i in excluded:
+        if i >= end:
+            break
+        chunk, offset = divmod(i, chunk_rows)
+        repairs.setdefault(chunk, []).append((offset * rec_size, data[next(donors)].tobytes()))
+    return repairs
+
+
+def iter_raw_batches(
+    train_files: list[str],
+    batch_size: int,
+    seed: int,
+    dev: str,
+    excluded=None,
+    rec_size: int = REC_DT_V2.itemsize,
+):
     """Fallback batch iterator for CPU or small (<131k rows) fixtures."""
     pass_idx = 0
     while True:
         rng = np.random.default_rng(seed + pass_idx * 100003)
         order = rng.permutation(len(train_files))
-        chunks = [load_raw_u8_v2(train_files[i]) for i in order]
+        chunks = []
+        for i in order:
+            path = train_files[i]
+            raw = load_raw_u8_v2(path, rec_size=rec_size)
+            rows = (excluded or {}).get(path)
+            chunks.append(np.delete(raw, rows, axis=0) if rows else raw)
         all_rows = np.concatenate(chunks, axis=0)
         perm = rng.permutation(len(all_rows))
         for s in range(0, len(all_rows) - batch_size + 1, batch_size):
@@ -174,7 +284,7 @@ def iter_raw_batches(train_files: list[str], batch_size: int, seed: int, dev: st
 
 
 class AsyncGPURingLoaderV2:
-    """Streams 160-byte `REC_DT_V2` rows into a GPU ring buffer via `os.pread`."""
+    """Streams fixed-size `REC_DT_V2` or `DISTILL_REC_V1` rows into a GPU ring buffer via `os.pread`."""
 
     def __init__(
         self,
@@ -188,6 +298,8 @@ class AsyncGPURingLoaderV2:
         start_batch_idx: int = 0,
         start_ring_idx: int = 0,
         dev: str = "cuda",
+        excluded=None,
+        rec_size: int = REC_DT_V2.itemsize,
     ):
         self.files = [p for p, _ in weighted_files]
         self.batch_size = batch_size
@@ -195,15 +307,18 @@ class AsyncGPURingLoaderV2:
         self.chunk_rows = chunk_rows
         self.ring_rows = ring_rows
         self.dev = dev
-        self.rec_size = REC_DT_V2.itemsize
+        self.rec_size = rec_size
         self.chunk_bytes = chunk_rows * self.rec_size
         self.chunks_per_ring = ring_rows // chunk_rows
         assert self.chunks_per_ring * chunk_rows == ring_rows
 
         self.fds = [os.open(p, os.O_RDONLY) for p in self.files]
+        self.repairs = []
         base_chunks = []
-        for fi, (fd, (_, mult)) in enumerate(zip(self.fds, weighted_files)):
-            n_rows = os.fstat(fd).st_size // self.rec_size
+        for fi, (fd, (path, mult)) in enumerate(zip(self.fds, weighted_files)):
+            skip = (excluded or {}).get(path, [])
+            self.repairs.append(chunk_repairs(path, skip, chunk_rows, rec_size=rec_size))
+            n_rows = os.fstat(fd).st_size // self.rec_size - len(skip)
             for _ in range(mult):
                 for ci in range(n_rows // chunk_rows):
                     base_chunks.append((fi, ci * self.chunk_bytes))
@@ -259,6 +374,9 @@ class AsyncGPURingLoaderV2:
             if len(data) != cb:
                 raise IOError(f"short pread on chunk fi={fi} off={off}: {len(data)} != {cb}")
             mv[j * cb:(j + 1) * cb] = data
+            for offset, replacement in self.repairs[fi].get(off // cb, ()):
+                start = j * cb + offset
+                mv[start:start + self.rec_size] = replacement
 
     def _fill_thread(self, buf_slot: int):
         # Capture prefetch exceptions: join() alone would swallow them and
@@ -319,13 +437,26 @@ class AsyncGPURingLoaderV2:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", required=True)
+    ap.add_argument("--holdout-index", help="Validated row exclusions from prep_v2_holdout")
     ap.add_argument("--out", required=True)
     ap.add_argument("--positions", type=int, default=10_000_000)
     ap.add_argument("--batch", type=int, default=1024)
     ap.add_argument("--dim", type=int, default=192)
     ap.add_argument("--layers", type=int, default=8)
     ap.add_argument("--heads", type=int, default=6)
-    ap.add_argument("--mlp-mult", type=float, default=2.0)
+    ap.add_argument("--mlp-mult", type=parse_mlp_mult, default=2.0)
+    ap.add_argument("--mlp-hid", type=int, default=0)
+    ap.add_argument("--policy-dim", type=int, default=32)
+    ap.add_argument("--q-dim", type=int, default=32)
+    ap.add_argument("--rel-gab", action="store_true")
+    ap.add_argument("--geo-pack", default="none", choices=tuple(GEO_PACKS))
+    ap.add_argument("--geo-mode", default="decoupled", choices=("decoupled", "coupled", "static"))
+    ap.add_argument("--attn-skip", default="", help="Comma-separated block indices or 'last' (T2)")
+    ap.add_argument("--input-masks", default="none", choices=tuple(INPUT_MASK_INDICES))
+    ap.add_argument("--no-square", action="store_true", help="Disable absolute square embedding (I4)")
+    ap.add_argument("--king-rel", action="store_true", help="Enable king-relative (dr,df) embeddings (I4)")
+    ap.add_argument("--think-concat", action="store_true", help="Concat think tokens for value heads (T1)")
+    ap.add_argument("--loop-block", type=int, default=-1, help="Execute this block index twice (S4)")
     ap.add_argument("--muon-lr", type=float, default=0.012)
     ap.add_argument("--adam-lr", type=float, default=3e-3)
     ap.add_argument("--tau-pol", type=float, default=0.25)
@@ -339,6 +470,7 @@ def main():
     ap.add_argument("--neg-pol-min-gap", type=float, default=0.12)
     ap.add_argument("--neg-pol-max-margin", type=float, default=2.8)
     ap.add_argument("--no-mirror", action="store_true")
+    ap.add_argument("--no-aux-sq", action="store_true", help="Disable only square-mask BCE, keeping flag and reply losses")
     ap.add_argument("--no-triton", action="store_true")
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--compile-mode", default="default")
@@ -356,6 +488,13 @@ def main():
     ap.add_argument("--thermal-pause-mem", type=float, default=103.0, help="pause when VRAM junction >= this C (GDDR limit ~105C on this laptop)")
     ap.add_argument("--thermal-resume-mem", type=float, default=98.0, help="resume when VRAM junction < this C")
     ap.add_argument("--thermal-check-every", type=int, default=20, help="check junction temp every N steps")
+    ap.add_argument("--distill", action="store_true", help="Train on 640-byte DISTILL_REC_V1 shards")
+    ap.add_argument("--distill-val", default=None, help="Validation REC_DT_V2 val.bin path when using --distill")
+    ap.add_argument("--distill-target", default="forward", choices=("forward", "visit_prop", "search_q"))
+    ap.add_argument("--distill-trunc", default="renorm", choices=("renorm", "residual"))
+    ap.add_argument("--distill-q-temp", type=float, default=0.05)
+    ap.add_argument("--w-hard-pol", type=float, default=0.0)
+    ap.add_argument("--w-hard-v", type=float, default=0.0)
     args = ap.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
@@ -367,6 +506,7 @@ def main():
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
+    rec_size = DISTILL_REC_DT.itemsize if args.distill else REC_DT_V2.itemsize
     data_specs = [d.strip() for d in args.data.split(",") if d.strip()]
     weighted_files: list[tuple[str, int]] = []
     first_dir = None
@@ -376,21 +516,36 @@ def main():
             mult = int(mult_s)
         else:
             dd, mult = spec, 1
-        if first_dir is None:
-            first_dir = dd
-        for p in sorted(glob.glob(os.path.join(dd, "train_*.bin"))):
+        if os.path.isfile(dd):
+            files = [dd]
+            if first_dir is None:
+                first_dir = os.path.dirname(dd)
+        else:
+            if first_dir is None:
+                first_dir = dd
+            files = sorted(glob.glob(os.path.join(dd, "train_*.bin")))
+        if not files or mult <= 0:
+            raise ValueError(f"empty or invalid data source: {spec}")
+        for p in files:
             weighted_files.append((p, mult))
     train_files = [p for p, _ in weighted_files]
-    val_path = os.path.join(first_dir, "val.bin")
-    assert weighted_files and os.path.exists(val_path), f"missing train/val in {args.data}"
+    val_path = args.distill_val if args.distill_val else os.path.join(first_dir, "val.bin")
+    assert weighted_files and os.path.exists(val_path), f"missing train/val in {args.data} / {val_path}"
 
-    total_rows = sum((os.path.getsize(p) // REC_DT_V2.itemsize) for p in train_files)
-    eff_rows = sum((os.path.getsize(p) // REC_DT_V2.itemsize) * mult for p, mult in weighted_files)
+    excluded, index_sha = {}, None
+    if args.holdout_index:
+        excluded, index_sha = load_holdout_index(args.holdout_index, train_files, args.puzzles)
+        print(f"holdout: excluded={sum(map(len, excluded.values())):,} sha256={index_sha}")
+    counts = {p: os.path.getsize(p) // rec_size - len(excluded.get(p, [])) for p in train_files}
+    total_rows = sum(counts.values())
+    eff_rows = sum(counts[p] * mult for p, mult in weighted_files)
+    if eff_rows < args.batch:
+        raise ValueError("fewer retained training rows than one batch")
     total_steps = max(1, args.positions // args.batch)
     warmup = min(500, max(1, total_steps // 10))
     decay_start = int(0.75 * total_steps)
     print(
-        f"train: dev={dev} files={len(train_files)} unique_rows={total_rows:,} eff_rows={eff_rows:,} "
+        f"train: dev={dev} files={len(train_files)} rows={total_rows:,} eff_rows={eff_rows:,} "
         f"steps={total_steps:,} batch={args.batch} warmup={warmup} decay={decay_start}"
     )
 
@@ -399,13 +554,26 @@ def main():
         layers=args.layers,
         heads=args.heads,
         mlp_mult=args.mlp_mult,
+        mlp_hid=args.mlp_hid,
+        policy_dim=args.policy_dim,
+        q_dim=args.q_dim,
         use_aux=True,
         use_v3_heads=True,
         split_vh=args.split_vh,
         q_anchor_grad_scale=args.q_anchor_grad_scale,
+        rel_gab=args.rel_gab,
+        geo_pack=args.geo_pack,
+        geo_mode=args.geo_mode,
+        attn_skip_layers=parse_attn_skip(args.attn_skip, args.layers),
+        input_masks=args.input_masks,
+        use_square=not args.no_square,
+        use_king_rel=args.king_rel,
+        think_concat=args.think_concat,
+        loop_block=args.loop_block,
     )
     model = PawnV3Transformer(cfg, use_triton_attn=not args.no_triton).to(dev)
-    print(f"model: params={count_params(model):,} (stripped={sum(p.numel() for n, p in model.named_parameters() if not any(n.startswith(k) for k in ('aux_', 'rep_', 'pk_under', 'v_sf_bins', 'v_wdl', 'err_head', 'mlh_head', 'v_err_in', 'v_mlh_in', 'aq', 'ak', 'promo_q'))):,})")
+    stage0, stage1 = export_counts(model)
+    print(f"model: params={count_params(model):,} stage0={stage0:,} stage1={stage1:,}")
 
     loss_cfg = LossV3Config(
         tau_pol=args.tau_pol,
@@ -417,6 +585,7 @@ def main():
         neg_pol_min_gap=args.neg_pol_min_gap,
         neg_pol_max_margin=args.neg_pol_max_margin,
         mirror_aug=not args.no_mirror,
+        aux_sq_loss=not args.no_aux_sq,
     )
     tables = LossHelperTables(dev, cfg.n_hl_bins, cfg.hl_sigma_bins)
 
@@ -439,6 +608,8 @@ def main():
     loader_state = {"pass": 0, "cursor": 0, "batch": 0, "ring": 0}
     if args.resume:
         ckpt = torch.load(args.resume, map_location=dev, weights_only=True)
+        if ckpt.get("holdout_sha256") != index_sha:
+            raise ValueError("resume checkpoint uses a different holdout index")
         model.load_state_dict(ckpt["sd"])
         opt_muon.load_state_dict(ckpt["opt_muon"])
         opt_adam.load_state_dict(ckpt["opt_adam"])
@@ -480,7 +651,20 @@ def main():
         for pg in opt_adam.param_groups:
             pg["lr"] = args.adam_lr * f
 
+    distill_cfg = DistillLossConfig(
+        target_mode=args.distill_target,
+        trunc_mode=args.distill_trunc,
+        search_q_temp=args.distill_q_temp,
+        w_v_scalar=args.w_v_scalar,
+        w_hard_pol=args.w_hard_pol,
+        w_hard_v=args.w_hard_v,
+        mirror_aug=not args.no_mirror,
+        aux_sq_loss=not args.no_aux_sq,
+    ) if args.distill else None
+
     def forward_and_loss(raw_batch, aw_t, calc_acc: bool):
+        if distill_cfg is not None:
+            return compute_losses_distill(model, raw_batch, distill_cfg, tables, aw_t, want_aux=True, compute_acc=calc_acc)
         return compute_losses_v3(model, raw_batch, loss_cfg, tables, aw_t, want_aux=True, compute_acc=calc_acc)
 
     train_step_fn = torch.compile(forward_and_loss, mode=args.compile_mode) if args.compile else forward_and_loss
@@ -500,7 +684,7 @@ def main():
     @torch.no_grad()
     def evaluate(eval_model):
         eval_model.eval()
-        tot_pol = tot_vsf = tot_vwdl = tot_q = tot_hinge = tot_acc = 0.0
+        tot_pol = tot_vsf = tot_vwdl = tot_q = tot_hinge = tot_acc = tot_err = 0.0
         n_b = 0
         for s in range(0, len(val_raw), args.batch):
             chunk = np.array(val_raw[s:s + args.batch], copy=True)
@@ -512,6 +696,7 @@ def main():
             tot_q += float(m["q"])
             tot_hinge += float(m["hinge"])
             tot_acc += float(m["acc"])
+            tot_err += float(m["err"])
             n_b += 1
         eval_model.train()
         return {
@@ -521,9 +706,10 @@ def main():
             "val_q": tot_q / n_b,
             "val_hinge": tot_hinge / n_b,
             "val_acc": tot_acc / n_b,
+            "val_err": tot_err / n_b,
         }
 
-    use_ring = (dev == "cuda") and (total_rows >= 131072)
+    use_ring = (dev == "cuda") and sum(counts[p] // 128 * mult for p, mult in weighted_files) >= 1024
     ring_loader = None
     fallback_iter = None
     if use_ring:
@@ -534,12 +720,25 @@ def main():
             start_batch_idx=loader_state["batch"],
             start_ring_idx=loader_state["ring"],
             dev=dev,
+            excluded=excluded,
+            rec_size=rec_size,
         )
     else:
-        fallback_iter = iter_raw_batches(train_files, args.batch, args.seed, dev)
+        fallback_iter = iter_raw_batches([p for p, mult in weighted_files for _ in range(mult)],
+                                         args.batch, args.seed, dev, excluded, rec_size=rec_size)
+
+    distill_meta = {}
+    if args.distill:
+        for p in train_files:
+            mp = f"{p}.meta.json"
+            if os.path.exists(mp):
+                with open(mp) as mf:
+                    distill_meta[p] = json.load(mf)
+    provenance = {"holdout_sha256": index_sha, "train_args": vars(args), "distill_meta": distill_meta}
 
     def save_ckpt(path: str, step: int, extra_stats: dict | None = None):
         payload_extra = {
+            **provenance,
             "step": step,
             "best_val": best_val,
             "opt_muon": opt_muon.state_dict(),
@@ -581,21 +780,22 @@ def main():
             ema_model = PawnV3Transformer(copy.copy(cfg), use_triton_attn=not args.no_triton).to(dev)
             ema_model.load_state_dict(ema_sd)
             ema_res = evaluate(ema_model)
-            res["ema_val_pol"] = ema_res["val_pol"]
-            res["ema_val_acc"] = ema_res["val_acc"]
+            res.update({f"ema_{k}": v for k, v in ema_res.items()})
             ema_str = f" | ema_pol={ema_res['val_pol']:.4f} ema_acc={ema_res['val_acc']*100:.2f}%"
+            ema_str += (f" ema_vsf={ema_res['val_vsf']:.4f} ema_vwdl={ema_res['val_vwdl']:.4f}"
+                        f" ema_q={ema_res['val_q']:.4f} ema_err={ema_res['val_err']:.4f}")
             if args.puzzles and os.path.exists(args.puzzles):
                 ema_model.cfg.use_v3_heads = False
                 epuz = puzzle_accuracy(ema_model, device=dev, path=args.puzzles, limit=None, batch=512)
                 res["ema_puzzles_acc"] = epuz["acc"]
                 ema_str += f" ema_puz={epuz['acc']*100:.2f}%"
                 ema_model.cfg.use_v3_heads = True  # restore before save (cfg is persisted)
-            save_v3_checkpoint(ema_model, os.path.join(args.out, "ema_final.pt"), {"step": step, **res})
+            save_v3_checkpoint(ema_model, os.path.join(args.out, "ema_final.pt"), {**provenance, "step": step, **res})
 
         print(
             f"[eval step={step}] val_pol={res['val_pol']:.4f} val_acc={res['val_acc']*100:.2f}% "
             f"val_vsf={res['val_vsf']:.4f} val_vwdl={res['val_vwdl']:.4f} "
-            f"val_q={res['val_q']:.4f} hinge={res['val_hinge']:.4f}{puz_str}{ema_str}"
+            f"val_q={res['val_q']:.4f} val_err={res['val_err']:.4f} hinge={res['val_hinge']:.4f}{puz_str}{ema_str}"
         )
         with open(os.path.join(args.out, "metrics.jsonl"), "a") as mf:
             mf.write(json.dumps({"step": step, **res}) + "\n")
@@ -612,7 +812,7 @@ def main():
                            args.thermal_check_every) if args.thermal_guard else None
     t_start = time.time()
     t_log = t_start
-    run_sum = np.zeros(7, dtype=np.float64)
+    run_sum = np.zeros(8, dtype=np.float64)
     n_log = 0
     last_acc = 0.0
 
@@ -654,7 +854,7 @@ def main():
             run_sum += np.array([
                 float(m["total"]), float(m["pol"]), float(m["v_sf"]),
                 float(m["v_wdl"]), float(m["q"]), float(m["hinge"]),
-                float(m["rep"]),
+                float(m["rep"]), float(m["err"]),
             ])
             n_log += 1
             if calc_acc:
@@ -673,7 +873,7 @@ def main():
                 print(
                     f"step={step + 1}/{total_steps} pass={pass_idx} lr={lr_factor(step):.3f} "
                     f"tot={av[0]:.4f} pol={av[1]:.4f} vsf={av[2]:.4f} wdl={av[3]:.4f} "
-                    f"q={av[4]:.4f} hng={av[5]:.4f} rep={av[6]:.4f} acc={last_acc*100:.1f}%{thermal_str} "
+                    f"q={av[4]:.4f} hng={av[5]:.4f} rep={av[6]:.4f} err={av[7]:.4f} acc={last_acc*100:.1f}%{thermal_str} "
                     f"({pos_s:.0f} pos/s)",
                     flush=True,
                 )

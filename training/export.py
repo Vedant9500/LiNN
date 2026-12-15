@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Export LiNN v3 checkpoint (.pt) -> Rust PAWN1 (fp32) or PAWN2 (int8) binary.
+"""Export LiNN v3/v5 checkpoint (.pt) -> Rust PAWN1 (fp32) or PAWN2 (int8) binary.
 
 Modes:
   default (Stage 0): strips all v3 & aux heads (`151` tensors, exact `lily_v2` layout).
   --stage1: keeps live v3 heads (`pk_under`, `v_sf_bins`, `v_wdl`, `err_head`, `aq`,
-            `ak`, `promo_q`) while stripping training-only aux heads (`aux_sq`,
-            `aux_flag`, `rep_q`, `rep_k`).
+            `ak`, `promo_q`, `skip_q_*`) while stripping training-only aux heads
+            (`aux_sq`, `aux_flag`, `rep_q`, `rep_k`, `mlh_head`, `v_mlh_in`).
 """
 import argparse
 import os
@@ -28,7 +28,62 @@ def quantize_per_row(v: torch.Tensor):
 def should_quantize(name: str, v: torch.Tensor) -> bool:
     if v.ndim != 2:
         return False
+    if ".geo_static_" in name:
+        return False
     return name.startswith("blocks.") or name == "templates.weight"
+
+
+def export_state_dict(model: PawnV3Transformer) -> dict[str, torch.Tensor]:
+    """Return export tensor dict with explicit v5 geometry/loop metadata in tensor names."""
+    cfg = model.cfg
+    out = {}
+    for k, v in model.state_dict().items():
+        name = k
+        if cfg.geo_pack != "none":
+            if ".gab.geo_mix." in k:
+                name = k.replace(".gab.geo_mix.", f".gab.geo_{cfg.geo_pack}.")
+            elif ".gab.mix." in k and cfg.geo_mode == "coupled":
+                name = k.replace(".gab.mix.", f".gab.mix_geo_{cfg.geo_pack}.")
+            elif k.endswith(".gab.geo_scalars"):
+                name = k.replace(".gab.geo_scalars", f".gab.geo_static_{cfg.geo_pack}")
+        if k == "loop_step" and cfg.loop_block >= 0:
+            name = f"loop_step.{cfg.loop_block}"
+        out[name] = v
+    return out
+
+
+def export_model_to_pawn(model: PawnV3Transformer, out_path: str, int8: bool = False, stage1: bool = False):
+    sd = export_state_dict(model)
+    magic = b"PAWN2" if int8 else b"PAWN1"
+    total = sum(v.numel() for v in sd.values())
+    n_q = n_f32 = 0
+    with open(out_path, "wb") as f:
+        f.write(magic)
+        f.write(struct.pack("<I", len(sd)))
+        for k, v in sd.items():
+            v = v.contiguous()
+            nb = k.encode()
+            assert len(nb) < 256, k
+            f.write(struct.pack("B", len(nb)))
+            f.write(nb)
+            assert v.ndim < 256
+            f.write(struct.pack("B", v.ndim))
+            for d in v.shape:
+                f.write(struct.pack("<I", d))
+            if int8 and should_quantize(k, v):
+                q, scales = quantize_per_row(v)
+                f.write(struct.pack("B", 1))
+                f.write(q.numpy().tobytes())
+                f.write(struct.pack("<I", scales.numel()))
+                f.write(scales.numpy().tobytes())
+                n_q += 1
+            else:
+                if int8:
+                    f.write(struct.pack("B", 0))
+                f.write(v.float().numpy().tobytes())
+                n_f32 += 1
+    mb = os.path.getsize(out_path) / 1e6
+    return len(sd), n_q, n_f32, total, mb
 
 
 def main():
@@ -67,39 +122,13 @@ def main():
         model.strip_aux_heads()
     model.eval()
 
-    sd = model.state_dict()
-    magic = b"PAWN2" if args.int8 else b"PAWN1"
-    total = sum(v.numel() for v in sd.values())
-    n_q = n_f32 = 0
-    with open(args.out, "wb") as f:
-        f.write(magic)
-        f.write(struct.pack("<I", len(sd)))
-        for k, v in sd.items():
-            v = v.contiguous()
-            nb = k.encode()
-            assert len(nb) < 256, k
-            f.write(struct.pack("B", len(nb)))
-            f.write(nb)
-            assert v.ndim < 256
-            f.write(struct.pack("B", v.ndim))
-            for d in v.shape:
-                f.write(struct.pack("<I", d))
-            if args.int8 and should_quantize(k, v):
-                q, scales = quantize_per_row(v)
-                f.write(struct.pack("B", 1))
-                f.write(q.numpy().tobytes())
-                f.write(struct.pack("<I", scales.numel()))
-                f.write(scales.numpy().tobytes())
-                n_q += 1
-            else:
-                if args.int8:
-                    f.write(struct.pack("B", 0))
-                f.write(v.float().numpy().tobytes())
-                n_f32 += 1
-    mb = os.path.getsize(args.out) / 1e6
+    n_t, n_q, n_f32, total, mb = export_model_to_pawn(
+        model, args.out, int8=args.int8, stage1=args.stage1,
+    )
+    magic = "PAWN2" if args.int8 else "PAWN1"
     print(
-        f"export {args.inp} -> {args.out} ({magic.decode()}, stage={'1' if args.stage1 else '0'}): "
-        f"{len(sd)} tensors ({n_q} int8, {n_f32} fp32), {total:,} params, {mb:.2f} MB"
+        f"export {args.inp} -> {args.out} ({magic}, stage={'1' if args.stage1 else '0'}): "
+        f"{n_t} tensors ({n_q} int8, {n_f32} fp32), {total:,} params, {mb:.2f} MB"
     )
 
 

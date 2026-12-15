@@ -17,8 +17,8 @@ import chess
 import numpy as np
 import torch
 
-from loss_v3 import LossHelperTables, material_from_boards, q_idx_to_policy_slot, scores_to_s_and_wdl
-from model_v3 import PawnV3Config, PawnV3Transformer
+from loss import LossHelperTables, material_from_boards, q_idx_to_policy_slot, scores_to_s_and_wdl
+from model import PawnV3Config, PawnV3Transformer
 from pawn_board import encode_board, legal_move_indices, uci_to_idx
 
 

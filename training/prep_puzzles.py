@@ -253,7 +253,7 @@ def main():
 
     assert args.pv_nodes >= 20000 and args.neg_nodes >= 20000, "Refuse low-node SF negative labels (<20k)"
     excl = load_eval_exclusions(args.exclude_puzzles, args.exclude_hard)
-    print(f"prep_puzzles_v4: loaded {len(excl):,} exclusion keys", flush=True)
+    print(f"prep_puzzles: loaded {len(excl):,} exclusion keys", flush=True)
 
     focus_themes = {
         "sacrifice", "kingsideAttack", "quietMove", "deflection",
@@ -292,7 +292,7 @@ def main():
 
     rng.shuffle(cands)
     cands = cands[: args.max_puzzles]
-    print(f"prep_puzzles_v4: selected {len(cands):,} puzzles -> SF @{args.pv_nodes} nodes ({args.workers}w)", flush=True)
+    print(f"prep_puzzles: selected {len(cands):,} puzzles -> SF @{args.pv_nodes} nodes ({args.workers}w)", flush=True)
 
     chunks = [cands[i:: args.workers] for i in range(args.workers)]
     tasks = [

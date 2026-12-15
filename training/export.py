@@ -13,7 +13,7 @@ import struct
 
 import torch
 
-from model_v3 import PawnV3Config, PawnV3Transformer
+from model import PawnV3Config, PawnV3Transformer
 
 
 def quantize_per_row(v: torch.Tensor):

@@ -1,7 +1,7 @@
 # Lily v4 — Deep Research & Out-of-the-Box Blueprint for 3300+ Elo
 
 **Date:** 2026-12-12  
-**Companion docs:** [v4-plan-2026-12-12.md](file:///mnt/data/LiNN/docs/v4-plan-2026-12-12.md) (shard/pipeline audit & data mix) · [v4-search-research-2026-12-12.md](file:///mnt/data/LiNN/docs/v4-search-research-2026-12-12.md) (Mode C diagnostics).  
+**Companion docs:** [v4-plan-2026-12-12.md](file:///mnt/data/LiNN/docs/archive/v4-planning/v4-plan-2026-12-12.md) (shard/pipeline audit & data mix) · [v4-search-research-2026-12-12.md](file:///mnt/data/LiNN/docs/archive/v4-planning/v4-search-research-2026-12-12.md) (Mode C diagnostics).  
 **Goal:** Synthesize SOTA chess AI papers, open-source engines, mathematical formulations, and out-of-the-box architectures into a concrete, realistic engineering blueprint to take Lily from ~2750–2850 Blitz to **3300+ Elo**.
 
 ---
@@ -71,7 +71,7 @@ Positions where deep SF found a crushing sacrifice or tactical shot that looks i
 - Train on **Syzygy ≤6-piece DTZ/WDL** (and drop **`shakmaty-syzygy`** directly into `Mode C` search for exact ≤6-piece cutoffs at zero NN cost!) + **capped (8–10%) Lichess puzzles** (`Rating >= 1800` or `lily_v3_prior >= 0.05` on `Moves[0]` so we avoid tactical hallucination bias) + **deep SF (50k–100k nodes)** on quiet endgame transitions.
 
 ### 2.6 Lily-Unique Feature: Role-Specialized `<think>` Registers (Solving the `val.bin` Outlier Audit)
-Today `PawnV3Transformer` uses `n_think = 4` register tokens, then averages them (`xn[:, 64:].mean(1)` in [model_v3.py](file:///mnt/data/LiNN/training/model_v3.py#L254)) into one vector `xn_th` before feeding `v1 -> vh`.
+Today `PawnV3Transformer` uses `n_think = 4` register tokens, then averages them (`xn[:, 64:].mean(1)` in [model_v3.py](file:///mnt/data/LiNN/training/model.py#L254)) into one vector `xn_th` before feeding `v1 -> vh`.
 - **Measured audit on `val.bin` (`n=11,314` near-equal `|v_cp| < 150` rows):** `v_sf_mean` SD is `267.7 cp`, `v_wdl` is `273.1 cp`, and `val_scalar` is `273.2 cp`, all sharing **~2.4% extreme `>800 cp` outlier hallucinations** (`10.1%` `>400 cp`) — confirming `v_sf_bins` mean readout is not the bug (median/mode give `452.9 / 778.1 cp` due to sharp bimodal distributions); the bottleneck is all heads sharing one `64-dim vh` bottleneck on the trunk.
 - **Upgrade:** Keep `n_think = 4` and **specialize each register** by concatenating (`4 * dim -> dedicated per-head projections`) and routing losses cleanly:
   - `think_0`: static evaluation & `V_sf` (HL-Gauss)

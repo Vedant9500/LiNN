@@ -1,14 +1,14 @@
 # Search Research for Lily v4 — Fixing Mode C Selection & Breaking the Depth Wall
 
 **Date:** 2026-12-12  
-**Context:** Code and measurement audit of [`search_c`](file:///mnt/data/LiNN/src/fast_search.rs#L3124-L3670), [`PawnNet`](file:///mnt/data/LiNN/src/pawn_net.rs#L690-L1104), [`uci.rs`](file:///mnt/data/LiNN/src/bin/uci.rs#L134-L186), [modec-profile-2026-12-11.md](file:///mnt/data/LiNN/docs/modec-profile-2026-12-11.md), [search-depth-brainstorm.md](file:///mnt/data/LiNN/docs/search-depth-brainstorm.md), and [root-choice-blindness-investigation.md](file:///mnt/data/LiNN/docs/root-choice-blindness-investigation.md) (§§14–19).  
-**Companion doc:** [v4-plan-2026-12-12.md](file:///mnt/data/LiNN/docs/v4-plan-2026-12-12.md) (data, loss, and `PAWN3` architecture).
+**Context:** Code and measurement audit of [`search_c`](file:///mnt/data/LiNN/src/fast_search.rs#L3124-L3670), [`PawnNet`](file:///mnt/data/LiNN/src/pawn_net.rs#L690-L1104), [`uci.rs`](file:///mnt/data/LiNN/src/bin/uci.rs#L134-L186), [modec-profile-2026-12-11.md](file:///mnt/data/LiNN/docs/archive/2026-12-v3-investigations/modec-profile-2026-12-11.md), [search-depth-brainstorm.md](file:///mnt/data/LiNN/docs/search-depth-brainstorm.md), and [root-choice-blindness-investigation.md](file:///mnt/data/LiNN/docs/archive/2026-12-v3-investigations/root-choice-blindness-investigation.md) (§§14–19).  
+**Companion doc:** [v4-plan-2026-12-12.md](file:///mnt/data/LiNN/docs/archive/v4-planning/v4-plan-2026-12-12.md) (data, loss, and `PAWN3` architecture).
 
 ---
 
 ## 0. Key Takeaways
 
-1. **Search overhead in Mode C is NOT the bottleneck (<0.5% of runtime):** [modec-profile-2026-12-11.md](file:///mnt/data/LiNN/docs/modec-profile-2026-12-11.md) proved **99.5%** of wall time sits inside `PawnNet::forward_batch_impl` (~1.80 ms/board on 1 CPU thread ≈ **550 evals/sec**). Micro-optimizing tree structs yields <1 Elo.
+1. **Search overhead in Mode C is NOT the bottleneck (<0.5% of runtime):** [modec-profile-2026-12-11.md](file:///mnt/data/LiNN/docs/archive/2026-12-v3-investigations/modec-profile-2026-12-11.md) proved **99.5%** of wall time sits inside `PawnNet::forward_batch_impl` (~1.80 ms/board on 1 CPU thread ≈ **550 evals/sec**). Micro-optimizing tree structs yields <1 Elo.
 2. **Mode C underuses v3's heads and suffers from four specific tree pathologies:**
    - `Dueling-Q` (`q_init`) evaporates after **1 visit**, letting shallow leaf noise override it.
    - `v_wdl` `[W, D, L]` and `v_sf_bins` spread are collapsed to a scalar, and `mlh_head` is stripped at export.
@@ -37,7 +37,7 @@
 ## 2. Research Track 1 — Making v4's Heads Fully Useful in Mode C
 
 ### 2.1 Persistent `q_init` Regularization (Fixing 1-Visit Evaporation)
-Once v4 trains `Q(s, a)` cleanly on grouped ChessBench + Lichess puzzles + trajectory consistency (see [v4-plan-2026-12-12.md](file:///mnt/data/LiNN/docs/v4-plan-2026-12-12.md) §4.2):
+Once v4 trains `Q(s, a)` cleanly on grouped ChessBench + Lichess puzzles + trajectory consistency (see [v4-plan-2026-12-12.md](file:///mnt/data/LiNN/docs/archive/v4-planning/v4-plan-2026-12-12.md) §4.2):
 - **Bayesian / Pseudo-Visit `Q` Blending:** Instead of throwing `q_init` away after visit 1, test blending it with backed `Q` via a small prior weight $k_q$ (e.g., $k_q \in \{1.0, 2.0\}$):
   $$Q_{\text{eff}}(e) = \frac{N_e \cdot Q_{\text{backed}}(e) + k_q \cdot q_{\text{init}}(e)}{N_e + k_q}$$
   *(Applied only when $N_e > 0$ and `e.child` is not solver-proven; `edge_fpu` still handles $N_e = 0$.)*
@@ -106,7 +106,7 @@ Even with a much stronger v4 net and clean Mode C fixes, **~550 evals/sec on 1 C
 - **Impact on depth:** At `EB ≈ 1.8`, jumping from `550` to `20,000` evals/sec increases PV depth from **~10 ply to ~19–21 ply** in 1 second — putting Lily directly inside Stockfish's tactical horizon while keeping 100% of `PAWN + Mode C`'s neural identity. (Keep 1T CPU Mode C as the apples-to-apples 1T baseline.)
 
 ### Option B: CPU Forward Speedup + Multi-Thread Shared-Tree PUCT (Pure Rust CPU)
-From the exact breakdown in [modec-profile-2026-12-11.md](file:///mnt/data/LiNN/docs/modec-profile-2026-12-11.md) §3 (`1.80 ms` B=1):
+From the exact breakdown in [modec-profile-2026-12-11.md](file:///mnt/data/LiNN/docs/archive/2026-12-v3-investigations/modec-profile-2026-12-11.md) §3 (`1.80 ms` B=1):
 1. **Kernel & Workspace Optimizations (1-thread CPU, target ~1.25–1.40 ms/eval):**
    - **Fuse `RMSNorm + absmax + INT8 activation quantize`:** Eliminates the intermediate `f32` store/load pass (`6.3% + 5.2% = 11.5%` combined).
    - **Reduce Attention + GAB cost (`37.6%` of runtime!):** In `PAWN3`, benchmark sharing GAB across pairs of layers (4 GAB blocks instead of 8), reducing `gab_templates` (`16 → 8`), or testing attention head layout / `head_dim = 32` vs `64` SIMD unrolling, alongside `mlp_mult = 1.5` (`-25%` FFN MACs).
@@ -117,7 +117,7 @@ From the exact breakdown in [modec-profile-2026-12-11.md](file:///mnt/data/LiNN/
      - **Lazy-SMP / Shared-Lock-Free PUCT Threads:** Multiple CPU search threads traversing `CTree` with atomic `virtual_loss` / `visits` and batched or per-thread `B=1` INT8 forwards (careful: verify L3 cache contention on 8 cores of Ryzen 7840HS — `3.2M` INT8 weights ≈ `3.2 MB` easily fits inside the 16 MB shared L3!).
 
 ### Option C: **Test-Time Looped Deep-Think Blocks inside `PAWN` (Scale UP, Not LayerSkip Down)**
-- [root-choice-blindness-investigation.md](file:///mnt/data/LiNN/docs/root-choice-blindness-investigation.md) §16 documented why **~1M-param mini-PAWN students / Mode D were abandoned**, and copying Stockfish-style Alpha-Beta + NNUE would abandon Lily's unique architecture.
+- [root-choice-blindness-investigation.md](file:///mnt/data/LiNN/docs/archive/2026-12-v3-investigations/root-choice-blindness-investigation.md) §16 documented why **~1M-param mini-PAWN students / Mode D were abandoned**, and copying Stockfish-style Alpha-Beta + NNUE would abandon Lily's unique architecture.
 - Also **avoid `LayerSkip` early-exit downward scaling**: confidence-gated exits fail on *confidently wrong* traps (`34...Qh1` had static `wp=0.942`), and variable exit depths break GPU batching.
 - Instead, stay **100% inside `PAWN + Mode C`** by **looping upward** (**`6` base layers + `2` shared Deep-Think layers run `t ∈ {1, 2, 3}` times** with a learned step embedding):
   - Quiet/routine leaves always get the full **8-layer floor** (`t=1`), never weakened below baseline.

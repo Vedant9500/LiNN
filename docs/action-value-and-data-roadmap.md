@@ -1,7 +1,7 @@
 # Action-Value Supervision ($Q(s,a) + V(s)$) & Dataset Upgrade Roadmap for LiNN (v2.2 — Frozen Spec)
 
 **Date:** 2026-12-11  
-**Context:** LiNN (`nets/lily_v2.bin` / `PawnTransformer` / Mode C PUCT), building on [top-engines-comparison-and-3100-roadmap.md](top-engines-comparison-and-3100-roadmap.md), [modec-profile-2026-12-11.md](modec-profile-2026-12-11.md), and the archived Track B trainer (`training/train_pawn.py`, `training/model_pawn.py`, `docs/10_TRACK_B.md`).
+**Context:** LiNN (`nets/lily_v2.bin` / `PawnTransformer` / Mode C PUCT), building on [top-engines-comparison-and-3100-roadmap.md](top-engines-comparison-and-3100-roadmap.md), [modec-profile-2026-12-11.md](archive/2026-12-v3-investigations/modec-profile-2026-12-11.md), and the archived Track B trainer (`training/train_pawn.py`, `training/model_pawn.py`, `docs/10_TRACK_B.md`).
 
 ---
 

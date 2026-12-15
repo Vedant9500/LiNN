@@ -1,6 +1,6 @@
 # Lily Evolution — experiments and next steps
 
-Research log · 2026-12-12 · [Runner instructions](../experiments/evolution/README.md)
+Research log · 2026-12-12 · [Runner instructions](../../../experiments/evolution/README.md)
 
 **Can Lily improve through competitive play alone?** We tested whether small changes to Lily v3’s move probabilities could improve searchless play and carry over when we restored search. So far, we have **no reliable evidence of a strength gain**. We did learn how to spot a misleading tournament win. Across 43 parent replacements, the winners scored **60.85% against their parents on selection openings and 49.61% on fresh openings**.
 
@@ -16,7 +16,7 @@ The frozen ancestor sampled ten opening plies from its five highest-probability 
 
 ## First tournaments
 
-The [original runner](../experiments/evolution/evolve.py) put the parent and all siblings in a round robin. The highest scorer reproduced, with ties favoring the parent. Each new generation got fresh openings. We then froze the last parent and played it against the original v3 on reserved openings.
+The [original runner](../../../experiments/evolution/evolve.py) put the parent and all siblings in a round robin. The highest scorer reproduced, with ties favoring the parent. Each new generation got fresh openings. We then froze the last parent and played it against the original v3 on reserved openings.
 
 | Lineage | Selection settings | Final test | Wins / draws / losses | Score |
 |---|---|---|---:|---:|
@@ -44,7 +44,7 @@ By generation 50, the two matrices differed from the original by 13.03% and 13.1
 
 ## How the revised runner makes decisions
 
-The [revised runner](../experiments/evolution/robust.py) separates proposing a change from accepting it.
+The [revised runner](../../../experiments/evolution/robust.py) separates proposing a change from accepting it.
 
 1. **Screen every sibling against common opponents.** The panel includes the current parent, original v3, v2 as a fixed reference and up to two earlier promoted parents. Identical nets count once.
 2. **Combine the evidence.** The evolution-strategy option weights each paired mutation direction by the difference in sibling scores. A tie contributes nothing. The alternative advances the best individual. A wider probe radius lets us explore larger changes while keeping the inherited step small. The default maximum step is 0.5% per matrix, with a 5% cumulative limit relative to the ancestor.
@@ -87,7 +87,7 @@ Only generation 2 reached 52% (52.15%, paired p = 0.02094 against the planned cu
 
 ### Balanced opening pairs
 
-The original arena already swapped colors after five full moves. We added `--balanced` to [the revised runner](../experiments/evolution/README.md#balanced-starts-after-1012-full-moves) and tested a later start. The frozen v3 policy generated positions after 10, 11 or 12 full moves. Stockfish 19 screened them at 20,000 nodes, keeping evaluations within ±30 centipawns. The book contained 83, 85 and 88 starts at those lengths respectively. Both players received the same move history.
+The original arena already swapped colors after five full moves. We added `--balanced` to [the revised runner](../../../experiments/evolution/README.md#balanced-starts-after-1012-full-moves) and tested a later start. The frozen v3 policy generated positions after 10, 11 or 12 full moves. Stockfish 19 screened them at 20,000 nodes, keeping evaluations within ±30 centipawns. The book contained 83, 85 and 88 starts at those lengths respectively. Both players received the same move history.
 
 We froze the rejected generation 2 challenger from `robust-wide` and played it against v3 without search. Each sampler used seed 90831 and produced 256 distinct positions. The samplers generated different positions, so this comparison measures the combined change in length and filtering. We then rechecked both books at 100,000 Stockfish nodes without changing the matches.
 
@@ -108,7 +108,7 @@ A separate one-generation pilot using the new book played 256 games with seed 41
 
 ## V4 behavioral evolution
 
-[The V4 runner](../experiments/evolution/v4.py) measures actual move changes, adjusts mutation size and maintains three separate populations. This lets a locally selected child reproduce even when its population is temporarily weaker than the champion. Each population can also drift away from useful play. The global champion still has to pass the paired match and regression checks.
+[The V4 runner](../../../experiments/evolution/v4.py) measures actual move changes, adjusts mutation size and maintains three separate populations. This lets a locally selected child reproduce even when its population is temporarily weaker than the champion. Each population can also drift away from useful play. The global champion still has to pass the paired match and regression checks.
 
 The pilot used `python3 v4.py --out out/v4-pilot --balanced --generations 6 --interval 3 --pairs 2 --probes 192 --openings 5 --promotion 48 --guard 12 --holdout 24 --seed 841 --workers 8`. All games were searchless. Stockfish screened the opening book. The 192 fixed probe positions were separate from the match starts, with 103 positions for White and 89 for Black.
 
@@ -149,7 +149,7 @@ Maintain separate populations for tactical attacks, difficult defenses, simplifi
 
 ## Where to find the evidence
 
-See the [experiment README](../experiments/evolution/README.md) for commands, dependencies, replay verification and resume instructions. The following paths are relative to `experiments/evolution/out/`. These generated files are local and ignored by Git.
+See the [experiment README](../../../experiments/evolution/README.md) for commands, dependencies, replay verification and resume instructions. The following paths are relative to `experiments/evolution/out/`. These generated files are local and ignored by Git.
 
 - `pilot/`, `instinct/`, `retest/` — first tournaments, checkpoints and PGNs.
 - `evolution50/results.jsonl` and `evolution50/parent-rematches.csv` — generation standings and paired rematches.

@@ -23,13 +23,13 @@ import numpy as np
 import torch
 
 from eval_pawn import puzzle_accuracy
-from loss_v3 import (
+from loss import (
     LossHelperTables,
     LossV3Config,
     REC_DT_V2,
     compute_losses_v3,
 )
-from model_v3 import (
+from model import (
     PawnV3Config,
     PawnV3Transformer,
     count_params,
@@ -390,7 +390,7 @@ def main():
     warmup = min(500, max(1, total_steps // 10))
     decay_start = int(0.75 * total_steps)
     print(
-        f"train_v3: dev={dev} files={len(train_files)} unique_rows={total_rows:,} eff_rows={eff_rows:,} "
+        f"train: dev={dev} files={len(train_files)} unique_rows={total_rows:,} eff_rows={eff_rows:,} "
         f"steps={total_steps:,} batch={args.batch} warmup={warmup} decay={decay_start}"
     )
 
@@ -405,7 +405,7 @@ def main():
         q_anchor_grad_scale=args.q_anchor_grad_scale,
     )
     model = PawnV3Transformer(cfg, use_triton_attn=not args.no_triton).to(dev)
-    print(f"model_v3: params={count_params(model):,} (stripped={sum(p.numel() for n, p in model.named_parameters() if not any(n.startswith(k) for k in ('aux_', 'rep_', 'pk_under', 'v_sf_bins', 'v_wdl', 'err_head', 'mlh_head', 'v_err_in', 'v_mlh_in', 'aq', 'ak', 'promo_q'))):,})")
+    print(f"model: params={count_params(model):,} (stripped={sum(p.numel() for n, p in model.named_parameters() if not any(n.startswith(k) for k in ('aux_', 'rep_', 'pk_under', 'v_sf_bins', 'v_wdl', 'err_head', 'mlh_head', 'v_err_in', 'v_mlh_in', 'aq', 'ak', 'promo_q'))):,})")
 
     loss_cfg = LossV3Config(
         tau_pol=args.tau_pol,

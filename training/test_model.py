@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests & overfit smoke gate for LiNN v3 (REC_DT_V2, model_v3, loss_v3)."""
+"""Unit tests & overfit smoke gate for LiNN v3 (REC_DT_V2, model, loss)."""
 from __future__ import annotations
 
 import os
@@ -11,7 +11,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from loss_v3 import (
+from loss import (
     CP_PAD,
     IDX_PAD,
     LossHelperTables,
@@ -30,7 +30,7 @@ from loss_v3 import (
     sf_wdl_from_cp,
     unpack_raw_records_v2_gpu,
 )
-from model_v3 import PawnV3Config, PawnV3Transformer
+from model import PawnV3Config, PawnV3Transformer
 
 
 def test_rec_dt_v2_layout():
@@ -234,7 +234,7 @@ def test_stage_a_split_vh_grad_scale_and_neg_pol():
 
 def test_aux_mask_targets_all_ranks():
     # Regression: byte-shift extraction zeroed squares 8..63.
-    from loss_v3 import aux_mask_targets
+    from loss import aux_mask_targets
     m = torch.zeros((1, 4, 8), dtype=torch.uint8)
     # mask0 bit40 (byte5 bit0), mask2 bit9 (byte1 bit1), mask3 bit63 (byte7 bit7), mask1 bit0
     m[0, 0, 5] = 0b00000001

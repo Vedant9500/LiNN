@@ -18,7 +18,7 @@ import chess
 import numpy as np
 import torch
 
-from model_v3 import load_v3_checkpoint
+from model import load_v3_checkpoint
 
 
 def load_checkpoint(path: str, device="cpu"):

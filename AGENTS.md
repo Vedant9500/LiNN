@@ -10,7 +10,7 @@
   absolute `.nnue` paths. Pristine tarball: `/home/vedant/sf19/sf.tar.gz`.
 - **Lily v3 net**: `nets/lily_v3.bin` in this repo (moved 2026-12-11 from
   `/mnt/games/lily_v3/runs/s2-tail/lily_v3_s2_tail.bin`; Stage-1 PAWN2 INT8
-  export with v3 heads — `training/export_v3.py --stage1 --int8`).
+  export with v3 heads — `training/export.py --stage1 --int8`).
   `nets/*.bin` is gitignored → the file is local-only; see
   `nets/lily_v3.bin.provenance.txt`. Champion remains `nets/lily_v2.bin`
   (the UCI default). Pick v3 via UCI `Net` option / `LINN_NET` /
@@ -29,7 +29,7 @@
 - **Overnight training thermals/clocks on the dev machine**: see the global
   agent config (`~/.config/opencode/AGENTS.md`, non-public) for the measured
   clock-lock sweetspot and limits — do not duplicate hardware details here.
-  In-repo: `training/train_v3.py --thermal-guard` (pause ≥103°C / resume
+  In-repo: `training/train.py --thermal-guard` (pause ≥103°C / resume
   <98°C VRAM junction) and step logs carry `junc/edge/pwr`.
 
 ## This engine

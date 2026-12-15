@@ -3,7 +3,7 @@
 
 Stage 1 (fast screen): 1-PV SF @ `screen_nodes` on model plies >= `min_ply`;
 scores played move @ `screen_played_nodes` if != best, computing material-aware
-win-probability regret `wp_gap` (matching `loss_v3.sf_wdl_from_cp`).
+win-probability regret `wp_gap` (matching `loss.sf_wdl_from_cp`).
 
 Stage 2 (deep label): only on mistakes (`wp_gap >= screen_wp_gap`) + sparse
 good-play anchors:
@@ -29,7 +29,7 @@ from collections import defaultdict
 
 import chess
 
-from gen_blunder_selfplay_v3 import SF_DEFAULT, SFWorker
+from gen_blunder_selfplay import SF_DEFAULT, SFWorker
 
 MAT_WEIGHTS = {
     chess.PAWN: 1,
@@ -50,7 +50,7 @@ def board_material(board: chess.Board) -> int:
 
 
 def cp_to_wp(stm_cp: int, material: int) -> float:
-    """Exact Stockfish material-aware `W + 0.5*D` matching `loss_v3.sf_wdl_from_cp`."""
+    """Exact Stockfish material-aware `W + 0.5*D` matching `loss.sf_wdl_from_cp`."""
     if stm_cp > 4000:
         return 1.0
     if stm_cp < -4000:
@@ -357,7 +357,7 @@ def main():
         games = games[: args.max_games]
 
     print(
-        f"mine_dagger_v4: games={len(games)} workers={args.workers} "
+        f"mine_dagger: games={len(games)} workers={args.workers} "
         f"screen={args.screen_nodes}/{args.screen_played_nodes} "
         f"deep={args.pv_nodes}/{args.played_nodes}/{args.neg_nodes} "
         f"wp_gap>={args.min_wp_gap} holdout={args.holdout_pct}%",

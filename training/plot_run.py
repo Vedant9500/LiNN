@@ -38,7 +38,7 @@ _OLD_PAT = re.compile(r"step (\d+)/(\d+) pol ([\d.]+) val ([\d.]+) aux ([\d.]+) 
 
 
 def load_train_log(path):
-    """Parse train_v3 step lines (current format) or legacy train_pawn lines.
+    """Parse train step lines (current format) or legacy train_pawn lines.
     `path` may be comma-separated (e.g. main log + resume log)."""
     rows = []
     for single in (path or "").split(","):
@@ -116,7 +116,7 @@ def main():
     ev = load_jsonl(os.path.join(args.run_dir, "metrics.jsonl"))
     if not ev:
         ev = load_jsonl(os.path.join(args.run_dir, "log.jsonl"))
-    # Normalize train_v3 metrics.jsonl keys to the legacy panel schema.
+    # Normalize train metrics.jsonl keys to the legacy panel schema.
     for r in ev:
         r.setdefault("seen", int(r.get("step", 0)) * 1024)
         if r.get("puzzles") is None:

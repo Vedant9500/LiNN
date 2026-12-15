@@ -1,6 +1,6 @@
 # Lily Evolution
 
-Read the [experiment history and proposed next steps](../../docs/lily-evolution.md) for the 50-generation results, promotion checks and research options.
+Read the [experiment history and proposed next steps](../../docs/archive/2026-12-v3-investigations/lily-evolution.md) for the 50-generation results, promotion checks and research options.
 
 This standalone experiment evolves a Lily PAWN2 policy through head-to-head chess. The engine, its default net and the supplied ancestor stay untouched. The Rust arena links to the repository's search as a library. Python handles mutation, rounds and records.
 
@@ -25,7 +25,7 @@ Use `python3 v4.py --resume out/v4-next` after an interruption. Verification reg
 
 **Champion selection.** Every `--interval` generations, distinct non-champion leaders play a paired round robin on fresh openings. The highest scorer challenges the champion on a new set. Ties follow population order (score, forcing, quiet). A single eligible leader advances directly. The [promotion and guard rules](#how-selection-works) apply, with alpha divided by the number of scheduled challenges, rounded down from generations / interval. Any remaining generations only breed locally. The final holdout stays unused unless a promotion occurs. Style has no weight in these matches.
 
-**Records.** See `probes.json`, `*-moves.json` and `g*-decision.json` for each try, admission, score and lineage. The final population parents are `score.bin`, `forcing.bin` and `quiet.bin`. Only a successful promotion changes `champion.bin`. The [pilot results](../../docs/lily-evolution.md#v4-behavioral-evolution) include an independent style check.
+**Records.** See `probes.json`, `*-moves.json` and `g*-decision.json` for each try, admission, score and lineage. The final population parents are `score.bin`, `forcing.bin` and `quiet.bin`. Only a successful promotion changes `champion.bin`. The [pilot results](../../docs/archive/2026-12-v3-investigations/lily-evolution.md#v4-behavioral-evolution) include an independent style check.
 
 ## Earlier runner for comparison
 

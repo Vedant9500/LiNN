@@ -16,8 +16,8 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from loss_v3 import LossHelperTables, REC_DT_V2, scores_to_s_and_wdl, material_from_boards, q_idx_to_policy_slot
-from model_v3 import load_v3_checkpoint
+from loss import LossHelperTables, REC_DT_V2, scores_to_s_and_wdl, material_from_boards, q_idx_to_policy_slot
+from model import load_v3_checkpoint
 
 
 def main():

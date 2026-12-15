@@ -87,7 +87,7 @@ to check status; un-ignore it when a future net/search passes.
   depth 5 (margin 205cp).
 - Modes 2/5, the floor, and the veto remain non-default experiments:
   full-1000 puzzle gate + paired matches showed no aggregate gain for
-  them (see `docs/root-choice-blindness-investigation.md` §14–15). The
+  them (see `docs/archive/2026-12-v3-investigations/root-choice-blindness-investigation.md` §14–15). The
   test stays ignored until a default config passes it at its stated
   budget *and* clears the puzzle/match gates (the 400-node budget is
   the blocker, not the 4000-node behaviour, which now passes).

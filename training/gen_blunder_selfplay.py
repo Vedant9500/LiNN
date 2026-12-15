@@ -210,7 +210,7 @@ def main():
                     games.append(json.loads(l))
     if args.max_games > 0:
         games = games[: args.max_games]
-    print(f"gen_blunder_selfplay_v3: games={len(games)} workers={args.workers}")
+    print(f"gen_blunder_selfplay: games={len(games)} workers={args.workers}")
 
     chunks = [games[i:: args.workers] for i in range(args.workers)]
     tasks = [

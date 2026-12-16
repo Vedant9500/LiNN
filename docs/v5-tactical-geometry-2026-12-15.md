@@ -1,19 +1,19 @@
 # Lily v5 — tactical-geometry attention pack (2026-12-15)
 
-Status: **proposal + Phase-0 audit complete; no code yet.** Pilots not yet run.
-Goal: close the searchless gap to TinyPawn David while staying at/under the
-Flash v4 size claim (742,795 stage-1 params) and keeping Mode C strength
-(96.8% @400 on puzzles-1000) and speed (~0.52 ms/eval, 1 thread).
+**The [filtered 10M control](#22-a0-results) is complete.** The unchanged
+Flash architecture scored **65.87% INT8** and **66.04% FP32** on DeepMind
+10k. Start with T2 in [the pilot queue](#7-pilot-queue). The holdout index,
+corrected probes, square-loss switch and EMA metrics are implemented.
+The v5 architecture variants and distillation pipeline are still proposals.
 
-Thesis: give the tiny model *exact* tactical geometry (line-of-sight, x-ray,
-attack relations, attack counts) as zero/near-zero-param attention bias and
-input features, instead of spending parameters. This is orthogonal to, and
-stacks with, the distillation lever from the external v5 plan (distil the
-3.16M v4-large teacher into Flash-size student). Geometry pack first because
-it needs no new training plumbing; distillation plumbing is the gating
-engineering for the training-side lever.
+Goal — close the searchless gap to TinyPawn David while staying at or below
+742,795 exported parameters. Preserve Flash v4’s Mode C result of 968/1,000
+at 400 evaluations and benchmark against its ~0.52 ms single-thread latency.
 
----
+Test tactical geometry and distillation separately before combining them.
+The available v4-full teacher exports **2,752,620** parameters. A stronger
+policy from a larger teacher and a more efficient student architecture may
+interact, so neither gain is guaranteed to transfer.
 
 ## 1. The competitor, verified
 
@@ -24,12 +24,12 @@ repo `train/model.py` / `docs/ARCHITECTURE.md`, fetched 2026-12-15.
 |---|---|---|---|---|
 | Params | 880,538 | 6,172,410 | **742,795** stage-1 | 2,752,620 stage-1 |
 | Shape | d96 L8 H4 mlp2.0 | d192 L16 H6 | d96 L7 H6 mlp1.5 | d192 L8 H6 mlp1.5 |
-| DeepMind 10k searchless | 77.5% fp / 77.1% int8 | 83.7 / 83.6 | 74.56% fp / 74.34% int8 | 81.64% pre-tail / 81.69% tail (int8) |
-| Training | 418M Lichess evals, **distilled from Goliath** | 418M Lichess evals | ~151M effective rows, hard SF labels | same shard pool, 250M rows *seen* |
+| DeepMind 10k searchless | 77.5% fp / 77.1% int8 | 83.7 / 83.6 | 74.51% FP32 / 74.34% INT8 | 81.64% pre-tail / 81.69% tail (int8) |
+| Main training | 418M Lichess evals, **distilled from Goliath** | 418M Lichess evals | 150M positions seen, hard SF labels | same shard pool, 250M positions seen |
 | Named trick | line-of-sight attention masks | same | — | — |
 | Search | none (ESP8266, 2.82 s/move) | none | Mode C: 96.8% @400 (puzzles-1000) | Mode C@400: 981–983/1000 |
 
-David's *shipped* config (`config.json`, not just the card):
+David’s [shipped config](https://huggingface.co/xaviertardy/tinypawn/blob/main/david-float/config.json) includes the following settings.
 
 ```json
 {"dim":96,"layers":8,"unique_blocks":8,"heads":4,"mlp_mult":2.0,
@@ -41,17 +41,15 @@ David's *shipped* config (`config.json`, not just the card):
 
 **What David does not ship** (flags exist in their `model.py`, all off):
 attack-mask channels, attack-count input embeddings, static chess masks,
-pieces-only tokens, looped blocks. Those are unclaimed — the opening for v5.
+pieces-only tokens and looped blocks. Their effect on Flash is unknown.
 
-No LOS ablation Δ is published anywhere (card/architecture docs give none;
-the pawn reference 74.6% confounds LOS+xray+rel-GAB+distillation+data).
-EV estimates for the pack below are therefore *priors to be measured by
-pilot*, not borrowed numbers.
-
-David's edge decomposition (vs Flash): +19% params, +1 layer, wider MLP
-(2.0 vs 1.5), ~2.8× positions (and unique, not repeats), a teacher 6.2pt
-above his result, rel-GAB, LOS+xray masks. Flash v5 now has a teacher too
-(v4-large) — that was the missing piece on the training side.
+[TinyPawn’s architecture notes](https://github.com/Xtardy/tinypawn/blob/main/docs/ARCHITECTURE.md)
+report David at 77.52% float and 77.07% INT8 and describe queen-only
+promotion scoring. Lily Stage-1 scores underpromotions too. Report this
+difference alongside comparisons. The card and architecture notes give no
+isolated LOS ablation. David has 19% more parameters, another layer, a
+wider FFN, relative GAB, LOS/x-ray, more training positions and distillation.
+We cannot assign the observed gap to any single difference.
 
 ## 2. Phase-0 audit (verified against checkpoints/logs, 2026-12-15)
 
@@ -65,52 +63,181 @@ Answers to the external plan's open questions:
 - **Flash used EMA + tail.** WSD schedule: warmup 500, constant LR to 75%
   (`decay_start=109,863/146,484`), linear decay to `lr_min=0.05`; EMA
   (decay 0.995) accumulated over the final-25% decay phase only
-  (`train.py`); then a separate 10M-position cooldown tail, LR 0.05→0,
+  (`train.py`); then a separate 10,000-step cooldown tail (10.24M positions), LR 0.05→0,
   EMA again. Published Flash = **tail EMA**. v4-large used the identical
   pattern (250M + 10M tail).
-- **Wall times on this 4060:** Flash main 150M in **243.0 min** (~10.6k pos/s,
-  `full1.log`), tail 20.8 min. v4-large 250M at 6,580 pos/s (clock-locked)
-  ≈ 10.6 h + ~25 min tail. A 50M Flash pilot ≈ 75–80 min; a 10M pilot ≈ 15 min.
+- **Measured throughput.** Flash main processed 150M positions in
+  243.0 min (10.29k positions/s including validation). The median of
+  the 292 logged intervals in `full1.log` was 10.69k and the peak was
+  11.32k. Compilation, evaluation and EMA work affect wall time. The
+  old compiled 10M screen took 18.6 min. Compare new cells with A0
+  under matched conditions, including the same logging and guard settings.
 - **Head-reallocation lever is dead (two independent reasons).**
   Audited from `full1/final.pt` tensors: train total 749,747 = stage-1
   742,795 + aux/rep heads 6,887 + `mlh_head` 65 (stripped at export).
-  Stage-1 breakdown: blocks 7×90,049 = 630,342 (85%), GAB templates 69,632,
+  Stage-1 breakdown: blocks 90,048 + 6×90,049 = 630,342 (85%), GAB templates 69,632,
   embeddings ~10.2k, and **all v3 heads together only 20,068**
   (`pk_under` 9,312; `v_sf_bins` 4,160; `aq`/`ak` 3,104 ea; `v_wdl` 195;
   `promo_q` 128; `err_head` 65). And every one is consumed by *default*
   Mode C: `use_q_fpu=true` (dueling-Q FPU reads `aq/ak` + `v_anchor` from
   `v_sf_bins`), `err_cpuct_scale=0.5` (`err_hat` modulates c_puct,
   `fast_search.rs:1939`), `v_wdl` overrides the scalar value (`wps_override`
-  in `pawn_net.rs`), `pk_under`/`promo_q` feed underpromotion logits inside
-  the action-Q gather. Only `mlh_head` (65 params) is dead, and it's already
+  in `pawn_net.rs`), `pk_under` scores underpromotions in policy and `promo_q`
+  supplies promotion offsets to the action-Q gather. Only `mlh_head` (65 params) is dead, and it's already
   stripped. Deleting everything frees <¼ of one block (90,049) and breaks
   default search paths. **Do not spend pilot slots here.** (The one big
   non-block item is the GAB templates tensor — see §4, rel-GAB.)
 - **"Scale data to ~250M unique" needs new boards, not a longer schedule.**
-  The v4 mix's unique pool is 150,782,122 rows (HF-mpv3-110M ×1 + AV-full ×1
+  The v4 mix has 150,782,122 unweighted rows (HF-mpv3-110M ×1 + AV-full ×1
   + puzzles ×6 of 56k + selfplay ×2; `full1.log` header, 151,103,100
   effective). v4-large's "250M positions" were rows *seen* ≈1.66 passes over
-  that same pool. 250M unique ⇒ ~100M new positions. SF MultiPV labeling at
+  that same pool. File sizes do not establish cross-source uniqueness.
+  Reaching 250M unique positions needs at least ~100M new boards. SF MultiPV labeling at
   that scale is a CPU project; but a distillation substrate needs **no SF
   labels** (the teacher labels any board), so Lichess-eval boards are the
   cheap expansion path if unique-count matters. No hidden spare pool exists
   on disk (`shards-hf-mpv3-full` is an 8.3G subset of the 17G 110M shards).
-- **Decontamination is already handled** by the existing prep
-  (`--exclude-eval-canonical` against puzzles.csv 10k + hard-misses263 +
-  blindspots.epd + CB bag). Any new substrate (mined/Lichess/distill boards)
-  must reuse it; DeepMind-10k positions must never enter training.
+
+### 2.1 Reproduce the control
+
+The v4 prep excluded exact canonical evaluation keys. A second route to
+the same input remained open through the file flip in `training/loss.py`
+when castle and EP are both zero. Among 150,782,122 raw training rows we
+found zero direct hits on the 56,473 keys from all DeepMind puzzle lines,
+803 eligible mirror hits, and 1,374 exact matches to HF validation in the
+other sources. Of the 803 rows, 317 map to 267 decision positions across
+127 puzzles. For example, zero-based row 9807 in the puzzles shard mirrors
+to the first decision of `0MJaA`. These are possible exposures. The original
+augmentation draws and effect on solves are unknown.
+
+`prep_v2_holdout` collects all validation files before scanning training.
+The index protects the complete DeepMind lines, hard263, the blindspot EPD,
+the ChessBench test bag and all four validation sets under the same mirror
+rule. A separate pass checked the direct and mirrored form of every retained
+record against the original holdouts. It found **zero remaining matches**.
+Of 12,721 exclusions, 8,285 were direct and 4,436 were mirror-only.
+
+| Source | Raw rows | Excluded | Multiplier |
+|---|---:|---:|---:|
+| HF MultiPV | 110,000,000 | 9,602 | 1 |
+| AV full | 40,686,208 | 3,028 | 1 |
+| Puzzles | 56,266 | 7 | 6 |
+| Self-play | 39,648 | 84 | 2 |
+
+This leaves 150,769,401 rows and 151,090,260 weighted rows. The CUDA
+loader fills excluded slots from the retained tail of each shard, then
+uses complete 128-row chunks as before (151,084,928 weighted rows per
+pass). The CPU fallback filters before shuffling. Source shards stay
+unchanged. This split protects training against holdouts, without
+deduplicating training rows across different providers.
+
+Run from the repository root. Use the local test EPD only as an exclusion
+list. The equipment-specific paths below refer to the existing dataset.
+
+```bash
+BASE=/mnt/games/lily_v4flash
+DATA="$BASE/shards-hf-mpv3-110m,$BASE/shards-av-full,$BASE/shards-puzzles-v4clean*6,$BASE/shards-selfplay-v4clean*2"
+PZ=/mnt/games/linn-trackb/data/puzzles.csv
+V5=/mnt/games/lily_v5flash
+OUT="$V5/runs/a0-10m"
+INDEX="$V5/holdout-v1.json"
+mkdir -p "$V5/runs"
+```
+
+The local index already exists. To rebuild it after any input changes,
+choose a new `INDEX` path and run the following once.
+
+```bash
+cargo build --release --locked --bin prep_v2_holdout
+target/release/prep_v2_holdout --data "$DATA" --out "$INDEX" \
+    --puzzles "$PZ,regression/hard-misses263.csv" \
+    --epd /mnt/data/lily/blindspots.epd \
+    --bag /mnt/games/lily_v3/chessbench/test_action_value.bag
+```
+
+Pass `--holdout-index` in **every v5 training run**. Apply the same
+holdouts before mining or generating teacher targets. Rebuild the index
+for each new shard mix. Legacy runs without this flag retain their old
+split. The trainer checks paths, sizes and mtimes,
+records the index SHA-256 and arguments in checkpoints, and rejects a
+different index on resume. For the local control the digest is
+`571b96cefba741bb1c3026c5f82c4b79785feeae552bf8c9e3c7c560baa7e397`.
+
+For a repeat, set `OUT` to a fresh directory. To rescore the existing
+control, skip the training block. The historical `ab10m-h6`
+65.14% was the final uncompiled Python evaluation. On the old data,
+`ab10m-h6compile/ema_final.pt` scored 65.38% FP32 and 65.39% INT8 in
+Rust. Use the clean A0 below for pilot comparisons.
+
+```bash
+mkdir "$OUT" && python -u training/train.py --data "$DATA" --holdout-index "$INDEX" \
+    --out "$OUT" --positions 10000000 --seed 0 --compile --batch 1024 \
+    --dim 96 --layers 7 --heads 6 --mlp-mult 1.5 --pol-include-negs \
+    --w-neg-pol 0.2 --neg-pol-min-gap 0.12 --neg-pol-max-margin 2.8 \
+    --tau-pol 0.25 --sharp-alpha 1.0 --w-v-scalar 0.5 --w-mlh 0.05 \
+    --muon-lr 0.012 --adam-lr 3e-3 --lr-min 0.05 --thermal-guard \
+    --eval-every 4000 --puzzles "$PZ" --puzzle-limit 2000 2>&1 | tee "$OUT/train.log"
+```
+
+Evaluate the EMA using the same Rust binary and legal move set. The
+trainer’s Python puzzle line uses 4,096 slots and omits underpromotions.
+PAWN1 alone still allows runtime quantization and BF16 attention.
+
+```bash
+cargo build --release --locked --bin puzzles_fast
+python training/export.py "$OUT/ema_final.pt" "$OUT/fp.bin" --stage1
+python training/export.py "$OUT/ema_final.pt" "$OUT/int8.bin" --stage1 --int8
+LINN_NO_INT8=1 LINN_NO_BF16=1 target/release/puzzles_fast "$OUT/fp.bin" "$PZ" \
+    --mode=s1 --workers=4 --misses-out="$OUT/fp-misses.csv"
+target/release/puzzles_fast "$OUT/int8.bin" "$PZ" \
+    --mode=s1 --workers=4 --misses-out="$OUT/int8-misses.csv"
+```
+
+### 2.2 A0 results
+
+Use the **Stage-1 EMA INT8 score of 6,587/10,000** as the reference
+for 10M policy screens. Report FP32 alongside it. For T1 use the EMA
+validation losses below (§15.1). The local run is
+`/mnt/games/lily_v5flash/runs/a0-10m/`. Both exports have 742,795
+parameters. The older log label `stripped=722,727` describes Stage 0.
+
+| Rust s1, seed 0 | Solved | Accuracy | Paired comparison file |
+|---|---:|---:|---|
+| FP32, PAWN1 with INT8 and BF16 disabled | 6,604 | 66.04% | `fp-misses.csv` |
+| INT8, PAWN2 with default kernels | 6,587 | 65.87% | `int8-misses.csv` |
+
+The INT8 export gained 51 puzzles and lost 68 against FP32. Match
+`miss<index>` identifiers only for identical puzzle files in the same
+order. Against the historical compiled INT8 run, A0 gained 735 and
+lost 687. Filtering changed the chunk permutation and the sampled
+positions, so the +0.48 point difference cannot isolate the effect of
+excluding holdouts. The Python EMA puzzle score was 65.93%.
+
+| HF validation | Policy loss | Accuracy | SF bins | WDL | Q | Error head |
+|---|---:|---:|---:|---:|---:|---:|
+| Final raw | 1.8087 | 46.67% | 2.0096 | 0.4577 | 0.4373 | 0.0788 |
+| Final EMA | 1.8075 | 46.65% | 2.0060 | 0.4563 | 0.4365 | 0.0783 |
+
+The compiled run completed 9,765 steps × 1,024 = 9,999,360 positions
+in 19.1 minutes. The median of all 97 logged 100-step intervals was
+9,751 positions/s and the peak was 10,109. Including compilation,
+validation and puzzle checks, the trainer averaged about 8,725 positions/s
+with zero thermal pauses. Budget roughly 19 minutes for another A0 on
+this host, plus export and Rust evaluation. Use the same interval length
+and evaluation schedule when measuring the cost of a feature.
 
 ## 3. Tier 1 — tactical-geometry pack (the proposal)
 
-All channels are computed **inside `forward` from the board tokens**
-(never precomputed in shards — this makes the existing horizontal-mirror
-augmentation in `loss.py` automatically correct, and keeps one code path
-for train/infer). Channels enter through the existing GAB machinery:
-GAB `mix` predicts per-head coefficients for learned templates *and* fixed
-channels; bias = `templates(z_learned) + Σ_m z_fixed[h,m]·mask[m]`
-(TinyPawn `model.py` GAB). Our GAB already has exactly this shape
-(`blocks.*.gab.mix`, shared `templates` Linear); the change is
-`mix_out = heads × (gab_templates + n_channels)` and adding the fixed term.
+Compute ray and attack channels **inside forward from the augmented board**
+and reuse them across blocks. I1 uses the four masks already stored in
+the shard, with the same mirror applied to masks and boards. At inference
+recompute those masks from the live board (§11.6).
+
+The pilot adds fixed maps to the learned GAB bias on the square submatrix.
+Use a separate zero-initialized projection from the 32-dimensional
+board vector for the first test. The coupled variant grows `mix` to
+`heads × (gab_templates + n_channels)` and normalizes all coefficients
+together. Compare it as a separate change (§3.4).
 
 Our encoding is token-identical to TinyPawn's (STM-canonical: own PNBRQK =
 1–6, opp = 7–12, black-to-move flipped `sq^56`, always "up the board"), so
@@ -118,7 +245,7 @@ their mask code ports near-verbatim. Reference implementations to port
 (`train/model.py` in Xtardy/tinypawn): `build_rays`, `los_masks`,
 `build_leaper_masks`, `attack_matrix`.
 
-### 3.1 Graded LOS + xray channels (6)
+### 3.1 LOS and x-ray channels (four standard, two optional)
 
 For each ordered pair (i,j) on a common ray (orthogonal or diagonal), let
 n = pieces strictly between i and j (occupancy only). Channels:
@@ -132,17 +259,14 @@ n = pieces strictly between i and j (occupancy only). Channels:
 | 4 | orthogonal, n ≥ 2 |
 | 5 | diagonal, n ≥ 2 |
 
-David ships ch0–3 only; ch4–5 (double-screen batteries) are the extension.
+Use channels 0–3 as in David. Reserve channels 4–5 for a separate ablation.
 Computation (their trick): rays table `(64,8,7)`; occupancy gathered along
 rays `(B,64,8,7)`, `before = cumsum − self` gives n per target; indexed
 assignment into `(64,65)` then slice `:64`. Symmetric, zero params.
 
-*Why it should help:* "is j visible from i, and through how many pieces" is
-a per-pair board-content fact that pooled GAB features cannot represent and
-attention otherwise needs multi-layer circuits to derive — at 7 layers /
-d96 those circuits compete with tactics. Giving it exact in every block
-(L0 especially) is the LOS hypothesis; David's adoption is evidence it
-survives actuation, magnitude unknown.
+The hypothesis is that giving every block the exact blocker count category
+for each ray frees capacity for other tactics. David uses these channels,
+but the gain on Flash still needs a controlled comparison.
 
 ### 3.2 Attack-mask channels (2) — not in David
 
@@ -151,9 +275,9 @@ survives actuation, magnitude unknown.
 `los_orth·[i∈{R,Q}] + los_diag·[i∈{B,Q}] + leapers·[type matches]`
 with leaper channels for knight / king / own-pawn-capture / opp-pawn-capture
 (pawn directions are canonical-frame constants — static tables).
-Channels: `att` and `attᵀ` (attacked-by vs attacks). Pins are represented
-implicitly: a pinned piece still "attacks" along its ray up to the blocker,
-and the king-ray channel (§5.1) marks the line itself.
+Use `att` for attacks and `attᵀ` for attacked-by. Include geometric attacks
+by pinned pieces. Legal mobility requires a separate check. The optional
+king-ray channel (§5.1) marks the line itself.
 
 ### 3.3 Attack-count input embeddings (1,536 params) — not in David
 
@@ -166,12 +290,14 @@ policy and all value/Q heads. Cost at d96: 2·8·96 = 1,536 params.
 
 ### 3.4 Pack cost and integration constraints
 
-- Params: mix growth per block = `32·heads·n_ch` weights (+bias). Pack =
-  LOS6 + attack2 = 8ch → per block 32·6·8 = 1,536 (+48 bias) ×7 ≈ **+11.1k**;
-  + attack-counts 1,536 ⇒ stage-1 ≈ **757k** (still < David 880k; see §4 to
-  get back under 742,795).
-- `norm2` in GAB normalizes over `templates+channels` jointly per head —
-  mirror TinyPawn exactly (coupled normalization is part of the recipe).
+- For the coupled variant each added channel costs `(32+1)×6 + 2 = 200`
+  parameters per block, including the two shared LayerNorm affine terms.
+  LOS4 and both attack directions add 8,400 over seven blocks. The separate
+  linear projection adds 8,316 instead. The original eight-channel proposal
+  plus two count tables adds 12,736 with joint normalization.
+- Extending `norm2` changes the original channels’ mean and variance even
+  when the extra rows start at zero. Test baseline parity with the separate
+  projection, preserving existing tensors and their initialization.
 - Bias applies to the 64×64 square submatrix only; think tokens get zero
   fixed-channel bias (pad as today). Both attention paths (Triton hd32 and
   SDPA hd16) consume the summed bias unchanged — cast to Q dtype as today.
@@ -180,10 +306,10 @@ policy and all value/Q heads. Cost at d96: 2·8·96 = 1,536 params.
 - Rust (`pawn_net.rs`): compute channels **once per forward** from the
   `(B,64)` board tokens (ray walks: 64×8×7 steps + attack matrix; trivial
   vs matmuls), reuse across all blocks with per-block coefficients.
-  Loader must derive `n_fixed = mix_rows/heads − gab_templates` from tensor
-  dims (the .bin carries no cfg) and keep loading legacy bins with
-  `n_fixed = 0` — regression-test v2/v3/Flash bins still load and score
-  bit-identically.
+  Encode map identity, order and normalization with explicit metadata or
+  versioned tensor names. Six maps can mean LOS6 or LOS4 plus two attacks.
+  Validate shapes and reject unknown combinations. For legacy weights
+  without geometry tensors, check bit-identical scores on v2/v3/Flash.
 - Python parity gate (required before any pilot is trusted): mask tensors
   from Python vs Rust equal on random boards; mirrored-board property
   (`masks(mirror(b)) == mirror(masks(b))`); end-to-end logit parity
@@ -200,18 +326,30 @@ frees 65,807.** Absolute-square bias information is still available via the
 square embedding and the board-pooled GAB coefficients; David's results are
 evidence rel loses little at this scale (not proof for our recipe — pilot).
 
-Stage-1 param arithmetic (pack ≈ +12.6k incl. attack-counts):
+These proposed Stage-1 totals assume coupled normalization unless noted.
+The first block has one fewer parameter because it lacks `vr_logit`.
+Count all exported tensors again after implementation.
 
-| Combo | Change | Stage-1 params |
-|---|---|---|
-| S (smallest) | rel-GAB + pack, L7 mlp1.5 | **~691k** — smaller than Flash |
-| M (under cap) | S + mlp 1.5→1.75 (+48,384) | ~736k — under 742,795 |
-| B (biggest < David) | S + 8th block (+90,049) | ~778k — still < 880k |
+| Configuration | Parameters | Space under 742,795 |
+|---|---:|---:|
+| Flash L7, absolute GAB | 742,795 | 0 |
+| L7 absolute, LOS4 + attack2 | 751,195 | −8,400 |
+| L7 relative, LOS4 + attack2 | 685,388 | 57,407 |
+| L8 relative, FFN 120, LOS4 + attack2 | 721,341 | 21,454 |
+| Same + shared T1 + one-block T2 | 739,797 | 2,998 |
+| Same + I1 full (four binary tables) | 740,565 | 2,230 |
+| Original S, L7 relative, eight maps + counts | 689,724 | 53,071 |
+| Original M, S with FFN 168 | 738,108 | 4,687 |
+| Original B, S with an eighth block | 781,373 | −38,578 |
 
-Rust cost of rel-GAB: templates matmul emits 225/template; bias construction
+A separate linear projection without fixed-channel LayerNorm saves another
+12 parameters per block for six maps. Check runtime separately. Fitting
+the parameter cap does not guarantee Flash latency.
+
+For relative GAB the template projection emits 225 values per head and bias construction
 gathers via rel table. Touches the AVX512/VNNI templates kernel
-(`templates_t`/`templates_q` layouts in `pawn_net.rs`) — winner-only work,
-after the pack pilots prove the channels.
+(`templates_t`/`templates_q` layouts in `pawn_net.rs`). Verify the Rust
+gather against the Python implementation before scoring P4.
 
 ## 5. Tier 3 — extensions beyond the TinyPawn menu
 
@@ -219,8 +357,9 @@ after the pack pilots prove the channels.
 masks further masked to pairs where one endpoint is a king (own-king line,
 opp-king line). `att` cannot express "piece between slider and king"
 because the pinned piece blocks the attack edge; this channel marks the
-pin line / check ray / skewer directly. ~5 lines on top of §3 machinery,
-both sides. Pilot P3 only if P2 > P1.
+king line with one intervening piece. An actual pin also requires
+the appropriate enemy slider and friendly blocker. ~5 lines on top of §3 machinery,
+both sides. Defer until the six-map pack shows a gain.
 
 5.2 **In-check evasion channel (1ch).** When the STM king is in check by a
 slider, squares on the ray between checker and king, plus the checker
@@ -234,7 +373,7 @@ shows ray information is valuable and bias channels saturate.
 
 ## 6. Parked (second wave, not v5 scope)
 
-- **Looped blocks + step embeddings** (TinyPawn flag, also off in David):
+- **Full-stack looping with step embeddings** (David uses distinct blocks):
   fewer unique blocks × more passes. Compare at *equal compute*, not equal
   positions — a looped×2 pilot doubles train time per position.
 - **Deep supervision**: policy/value heads applied at intermediate blocks
@@ -247,74 +386,90 @@ shows ray information is valuable and bias channels saturate.
 - **Ternary/BitNet blocks**: deployment is already INT8; accuracy risk at
   our scale, no claim to chase.
 
-## 7. Pilot plan (geometry first, distillation second)
+## 7. Pilot queue
 
-All pilots: Flash config (d96 L7 H6 mlp1.5, `split_vh=False`), current
-`train.py` loss flags (`--pol-include-negs` etc. as in `full1`), same
-data slice/seed, `--compile`. Eval: Rust `puzzles_fast s1` **full-10k**
-(SE ≈0.5pt at p≈0.65, n=10k; puzzles-1000 SE ≈1.5pt is too noisy for
-sub-point effects — use 1000/hard263 only as secondary reads).
+This is the active sequence for Flash. Keep the data, index, seed, optimizer,
+schedule, export and evaluator in §2.1 fixed. Capture the exact arguments
+and index digest for each run. Match the number of positions and training
+schedule to the control, report compute cost and save per-puzzle misses.
+The architecture variants beyond A0 need implementation.
 
-| Pilot | Change | Cost | Gate to proceed |
-|---|---|---|---|
-| A0 (control, exists) | `ab10m-h6`, 10M pos | — | 65.14% full-10k (verify flags match current recipe; rerun if not) |
-| P1 | + LOS-graded 6ch, 10M | ~15–20 min | ≥ A0 +1.0pt |
-| P2 | P1 + attack masks(2) + attack counts, 10M | ~15–20 min | ≥ P1 +0.5pt |
-| P3 | P2 + king-ray(2ch), 10M | ~15–20 min | only if P2 > P1 |
-| P4 | winner + rel-GAB swap, 10M then 40M | ~20 / ~65 min | rel ≥ absolute −0.3pt ⇒ take the 65.8k savings |
+| Stage | Change | Primary decision |
+|---|---|---|
+| A0, 10M | Unmodified Flash, compiled, filtered data | [Complete](#22-a0-results) · 65.87% INT8, 66.04% FP32 |
+| T2, 10M | Last-block attention skip, forward and reverse, centered | Rust s1 on 10k, Q loss, no unstable gradients |
+| I1, 10M | No masks, pinned + escape, all four masks, each with square BCE on/off | Isolate input benefit and cost of copying the input |
+| I4, 10M | Absolute, king-relative, both | Reuse A0 for absolute only |
+| T1, 10M | Shared think concat | EMA value, Q and error, then Mode C if promising |
+| P1/P2, 10M | LOS4, then LOS4 + attack2, decoupled first | Measure the incremental benefit, then compare joint normalization |
+| P4, 10M then 40M | Relative versus absolute GAB on the same candidate | Confirm loss ≤0.3 points at 40M before spending the savings |
+| B, 40M | Fresh matched control versus combined winner | ≥0.8 points on 10k and no supported Mode C or game regression |
+| C | L8 with FFN 120 versus funded L7 | Compare under the parameter and throughput limits |
 
-Before P1: Python flags (`--los-channels 6`, `--attack-masks`,
-`--attack-counts`, all default-off for Flash/v4 parity) + Rust channel
-computation + parity tests (§3.4) + pos/s smoke. Rust-first is deliberate:
-screening 4 pilots in Python (legal-move puzzle eval) is slower than
-implementing the masks once in Rust, which shipping requires anyway.
+Reuse A0 for the no-mask, square-BCE-on cell. Use `--no-aux-sq` to
+disable only the square BCE. Keep the global flag and reply supervision
+and their schedule identical. Optional follow-ups include counts with or
+without least-valuable-attacker flags, king zones, passed pawns, wider
+heads and looping. Keep distillation separate through the first decision.
 
-Full-run gates (unchanged from the external plan, endorsed): searchless
-full-10k float+int8 reported separately; Mode C@400 puzzles-1000 and
-hard263; SF fixed-node ladder + searchless h2h vs Flash v4 (games, not
-puzzles alone — v4's tail lesson: +0.05 puzzle pts, −42±29 Elo h2h);
-ms/eval 1T; exact stage-1 params. **Kill the whole direction if searchless
-10k or h2h regresses even if hard263 rises.**
+**Evidence.** Compare gains and losses on the same puzzles. Use a paired
+interval or McNemar test and repeat borderline wins with a second seed.
+The historical compiled EMA recovered 728 and lost 678 against uncompiled
+EMA in INT8, a +0.50 point difference with a rough paired 95% interval
+of ±0.73 points. That interval excludes seed variance. Ten-million runs
+are screens. Reserve independent positions and games to confirm decisions
+after repeated selection on the public 10k.
 
-## 8. Stacking with distillation (training-side lever, unchanged)
+**Release gates.** Report Stage-1 FP32 and INT8 separately, Mode C at
+400 on puzzles-1000 and hard263, the fixed-node SF ladder, searchless
+and equal-clock Mode C matches against Flash, single-thread latency,
+training throughput and exact exported parameters. Enforce the 742,795
+cap for a Flash release. Compare with a current, matched baseline.
+Do not ship on an improvement in hard263 alone.
 
-Geometry (architecture) and distillation (training signal) are orthogonal:
-the v5 student can be distill-trained *with* the pack. Sequencing matters
-for attribution — do not stack both into the first full run.
+## 8. Distillation experiments
+
+A geometry student can learn from a teacher without geometry features.
+Keep the first geometry and distillation runs separate for attribution.
 
 - Distill pilot design (from external plan, endorsed with corrections):
   A hard-label control vs B distill-from-v4-pre-tail vs C distill-from-
   v4-tail (soft policy over legal moves + WDL + action-Q), same 40–60M
-  slice. Pre-tail vs tail is the key question: puzzle-tied, but pre-tail
-  held up in games (teacher game strength is what transfers).
-- **Correction to the external plan:** no distillation path exists in
-  `train.py`/`loss.py` today (hard labels only). The gating work is
-  teacher-label generation: legal-move enumeration for KL targets is the
-  expensive substrate step in Python. Cheapest robust route: precompute
-  top-k (k=8–16) teacher labels with a batched GPU teacher forward over
-  shard boards (boards already stored; legal top-k via factorized
-  pq·pk logits), decontaminated by the existing canonical exclusion.
-  Pilot-slice labels generated once, reused across B/C/D variants.
-- If distill pilot B does not beat control A by ≥+0.8pt at pilot scale,
-  debug temperature/label format before scaling (external plan's kill
-  criterion, endorsed). If the full run lands <76% searchless, say David
-  still leads searchless; the Mode C + speed + smaller-size story remains
-  ours (David has no search at all).
+  slice. Both teacher checkpoints exist. On 10k the tail recovers 134
+  and loses 129 puzzles relative to pre-tail. The 100-game searchless files
+  scored 50% pre-tail and 44% tail against v2, and 51% and 60% against v3.
+  The −42 Elo figure is the tail result against v2. These comparisons
+  do not establish a direct pre-tail versus tail winner.
+- Implement teacher labeling separately. Share decontaminated boards
+  and legal move indices across arms, generate distinct targets for each
+  checkpoint, and preserve the exact teacher identifier. Enumerate legal
+  moves including castling and underpromotions before selecting top-k.
+  A factorized policy alone cannot tell which moves are legal.
+- For truncated labels, store the retained mass and define whether the
+  residual is a separate target or whether both distributions are
+  renormalized on the same support. Compare the choice against dense legal
+  targets on a sample. Mask padding, mirror move indices alongside the
+  board, and keep WDL and Q in the side-to-move frame. Hard-label loss
+  terms need explicit masks on unlabeled boards. The current trainer
+  handles supervised SF labels only.
+- Compare B and C independently with A. If neither reaches +0.8 points,
+  check temperature, legal support and label format before scaling. Use
+  David’s precision-matched published scores from §1 when reporting results.
 
 ## 9. Risks and honest unknowns
 
-- LOS/xray gain at our recipe is **unmeasured**; GAB's board-pooled bias
-  may already capture the coarse part. The pack's value is the pair-specific
-  blocker information pooled features structurally cannot carry — but only
-  the pilot (§7) decides. Everything here is cheap to falsify (~1 h GPU).
+- LOS/x-ray gains are unmeasured. Pooled features may already encode
+  enough blocker information to leave little room for improvement.
+  Budget each cell separately, including compilation and evaluation.
 - Attack counts could interact with mirror augmentation or INT8 mix
   quantization unexpectedly — parity + int8-drop gates catch both.
 - Rel-GAB may cost absolute-square bias (center control, king zones) that
   square embeddings only partly replace. P4 is gated at −0.3pt tolerance
   precisely because the 65.8k saving is worth a small loss.
-- Puzzle metrics saturate at the top (v2 978 / v4 981–983 /1000 @400 Mode C)
-  and decouple from game strength (Flash: hard263 92 vs v3 25, yet −89±43
-  Elo equal-clock). No architecture change ships on puzzles alone.
+- The Mode C puzzle results are near saturation. Flash improved hard263
+  over v3 but scored −89±43 Elo in a historical fixed-budget comparison.
+  Later four-thread clock results used different time management. Measure
+  strength in games on the same search build and time control.
 
 ## 10. Sources
 
@@ -322,10 +477,10 @@ for attribution — do not stack both into the first full run.
 - TinyPawn code (model flags, LOS/xray/attack implementations, GAB):
   https://github.com/Xtardy/tinypawn (`train/model.py`, `docs/ARCHITECTURE.md`)
 - Lily Flash provenance + param counts: `nets/lily_v4_flash.bin.provenance.txt`,
-  `docs/v4-flashlite-2026-12-13.md` (10M A/B control 65.14%, full-run log refs)
-- v4-large gates (81.69/81.64, Mode C 981/983, hard263 116, h2h tail/pre-tail):
-  `docs/v4-readiness-2026-12-14.md` + run artifacts under
-  `/mnt/games/lily_v4flash/runs/{v4-main1,v4-main1-tail}/`
+  `docs/v4-flashlite-2026-12-13.md` (historical H3/H6 comparison and full-run logs)
+- v4-large gates (81.69/81.64, Mode C 981/983, hard263 116, separate matches against v2/v3):
+  local EMA files under `/mnt/games/lily_v4flash/runs/{v4-main1,v4-main1-tail}/`
+  and `/tmp/opencode/v4{main,tail}EMA-vs-v{2,3}-searchless.jsonl` on the audit machine.
 - External v5 plan (2026-12-15, user-supplied): distillation-first lever
   ranking, pilot-then-full-run structure, kill criteria — adopted in §7–8
   with the two corrections in §2.
@@ -338,35 +493,28 @@ emerged: **compute new features inside `forward` from board tokens**
 (stencils, rays, king offsets — no shard regeneration), except features
 already stored in every shard record (the aux masks + halfmove bucket).
 
-### 11.1 Stockfish NNUE (SFNNv10–v20) — the idea is validated at the top
+### 11.1 Stockfish NNUE feature families
 
-- **HalfKA king buckets** (`HalfKAv2_hm`, core since 2020; `K32Q2`/`K32H3`
-  in v18/v19): features are indexed by *own king square* (32 buckets after
-  horizontal mirroring), i.e. everything is king-relative. Our square
-  embedding is absolute — the net must re-learn every pattern for all 64
-  king positions. → candidate I4 below.
-- **FullThreats** (SFNNv10, Nov 2025; retained through SFNNv20): input
-  features are *typed attack pairs* — (attacker type+color, attacked
-  type+color, from-square, to-square) for every pseudo-legal attack, with
-  redundancy dedup (e.g. rook-attacks-queen ⇒ queen-attacks-rook dropped).
-  This is our attack-mask channel (§3.2) made *typed*. Stockfish-scale
-  evidence: typed pairs beat untyped in their ablation-driven development.
-  → candidate I3 (typed/grouped attack channels) if plain att (§3.2) works.
-- **SFNNv14 "opposed-pawn features"** added to FullThreats; **SFNNv20**
-  adds pawn-layout (`PP_3Wide`) layer-stack selection and phase/material
-  routing. Pawn-structure features arrived *late*, after the net saturated
-  on piece features — i.e. passed/opposed pawn status is exactly the kind
-  of fact a small net struggles to derive from piece tokens alone.
-  → candidate I5.
-- Queen-presence buckets (v18): material-composition conditioning of
-  feature interpretation. Our GAB mix is board-conditioned already; the
-  cheap analog is material-count scalars in the input (skip unless pilots
-  suggest phase confusion).
+The local Stockfish 19 sources under `src/nnue/features/` suggest three
+experiments. Each differs from the corresponding Stockfish feature.
+
+- `HalfKAv2_hm::make_index` combines an oriented piece-square index with
+  a king bucket. I4 would instead encode file and rank differences to
+  both kings. Compare these offsets with absolute squares and with both.
+- `FullThreats` encodes selected attacker and target combinations. For
+  example, pawn diagonal threats target knights and rooks in this build.
+  I3 splits Lily’s geometric attack map by attacker class. That map
+  includes empty destinations and omits the target type.
+- `PP_3Wide` indexes pawn pairs alongside the threat features. I5 uses
+  a specific pawn-structure predicate. The corrected probe (§12) shows
+  that Flash already learns a useful passed-pawn signal in one block.
+
+None of these design choices establishes how much the corresponding
+feature would help Lily. Keep I4 in the first round and defer I3 and I5.
 
 ### 11.2 Lc0 — input-localization and target lessons
 
-- 112 planes = 8 history boards × 12 piece planes + aux planes. Two aux
-  choices worth copying: **castling localized to the rook squares**
+- Two ideas from Lc0’s input format are **castling localized to the rook squares**
   (newer formats mark the actual rook squares holding rights, vs our
   global castle embedding broadcast to all 64 tokens) → candidate I7
   (zero params); **hectoplies plane** (halfmove clock ÷100 as a scalar
@@ -383,52 +531,25 @@ already stored in every shard record (the aux masks + halfmove bucket).
 - **Policy targets are MCTS visit fractions**, value targets are
   search+outcome WDL, plus an MLH (moves-left) head. Our SF-MultiPV labels
   are the supervised analog of visit targets. A *Mode C visit* distillation
-  variant (§8) is the Lc0-faithful version — costed there, phase-2.
+  variant requires search labels and a separate throughput estimate (§15.4).
 
-### 11.3 KataGo — decompose the target, localize credit
+### 11.3 KataGo and auxiliary supervision
 
-- Auxiliary **ownership + score-belief** heads: ablation in *Accelerating
-  Self-Play Learning in Go* (Wu et al.) prices them at **1.65× learning
-  efficiency** (and game-specific features 1.55×, global pooling removal
-  1.60×). The stated mechanism: predicting sub-events of the outcome
-  localizes gradient credit assignment ("which region was mispredicted")
-  instead of guessing from a binary result.
-- Our `aux_sq` head is already this pattern (per-square BCE on 4 tactical
-  bitboards). The v5 strengthening is to feed those bitboards as **inputs**
-  (I1), making the sub-events usable rather than merely predicted.
-- Short-term value heads (λ-averaged future values at ~6/16/50-ply horizons)
-  are the Go analog of multi-horizon value targets; our shards have no
-  horizon labels (SF cp now + game WDL blended). Phase-2 distill variant.
-- KataGo explicitly *augments* symmetries but refuses to hard-enforce
-  equivariance (constraint worsens optimization). We already mirror-augment
-  without constraining — keep it that way; do not tie weights by symmetry.
+KataGo’s ownership and score targets in *Accelerating Self-Play Learning
+in Go* motivate a question about local supervision. Lily already predicts
+four tactical bitboards with square BCE. I1 tests whether supplying them
+as inputs helps, and whether predicting those same bits still helps once
+the model can copy them. Future value targets at multiple horizons would
+require new labels. Keep file mirroring as data augmentation under §2.1.
 
-### 11.4 Human GM cognition — recognition first, candidates from patterns
+### 11.4 Candidate moves and pattern recognition
 
-- De Groot (1946), Gobet & Simon (1996, Kasparov simul at ~30 s/move loses
-  only slightly vs tournament conditions), Connors (2011 replication):
-  **expert skill is predominantly recognition, not look-ahead breadth.**
-  GMs and weaker masters examine a similar *number* of candidate moves
-  (~2–4); what differs is the candidate quality and evaluation, driven by
-  a pattern library.
-- Template theory (Gobet & Simon): chunks evolve into templates — a core
-  pattern plus *slots* for variable piece/feature values — accessed through
-  a perceptual discrimination net testing simple features, and linked to
-  candidate moves, plans and tactical motifs (pins, batteries, weak squares).
-- Translation for a searchless net: it *is* a recognition machine; there is
-  no search to compensate. Precomputed perceptual features (attack maps,
-  pins, checking squares, king-relative offsets, pawn structure) play the
-  role of the discrimination-net tests and template slots — exact answers
-  to questions 7×d96 layers would otherwise spend capacity approximating.
-  "Instincts" to encode are precisely the GM's forcing-move reflexes:
-  checks/captures/threats first (candidate generation), capture-vs-trap
-  discrimination (SEE/de Fendedness), king safety (escape squares, pawn
-  shield), passed-pawn ambition.
-- Known failure analog: the Einstellung (set) effect — a familiar pattern
-  fixates attention and blocks the better move (Bilalic et al.). Our search
-  already fights the net-side version (prior starvation mitigations in
-  Mode C); no new feature here, noted to avoid over-teaching priors (§11.5 I9
-  is gated on games for this reason).
+The pattern-recognition work of de Groot and Gobet & Simon motivates
+testing features that could help a player select candidate moves quickly.
+Examples include checking moves, loose pieces, king escapes and pins.
+Treat the analogy as motivation only. A bias toward forcing moves can
+also hide a quiet defense. Compare I9 in games and inspect failures where
+the correct move had a low prior.
 
 ### 11.5 Instinct pack — ranked candidates beyond §3–5
 
@@ -440,96 +561,72 @@ in selfplay.
 
 | # | Candidate | Source | Params | Data/eng status | Rust inference cost |
 |---|---|---|---|---|---|
-| I1 | **Aux masks as inputs**: embed the 4 stored bitboards per square (`gives_check` = squares with a checking legal move; `unsafe_check` = checking-from squares whose landing square is attacked after; `pinned` = absolute pins, both colors; `escape` = safe king-flight squares, both kings). Note asymmetry: first pair is STM-relative, second both-colors absolute. | ours (prep already computes); KataGo decomposition logic | ~768 (4×Embedding(2,d)) | **zero data work** — masks in every record; Python: pass `masks_u8` into forward (already unpacked for aux loss); mirror aug already flips them | recompute at encode time via refactored prep helpers from cozy Board (legal-move plays for gives/unsafe_check — measure; gate ≤10% eval-time overhead). `pinned`/`escape` are bitboard-cheap |
+| I1 | **Aux masks as inputs**: embed the 4 stored bitboards per square (`gives_check` = squares with a checking legal move; `unsafe_check` = checking-from squares whose landing square is attacked after; `pinned` = absolute pins, both colors; `escape` = king-adjacent squares outside friendly occupancy and current enemy attacks, both kings). Note asymmetry: first pair is STM-relative, second both-colors absolute. | ours (prep already computes); KataGo decomposition logic | ~768 (4×Embedding(2,d)) | **zero data work** — masks in every record; Python: pass `masks_u8` into forward (already unpacked for aux loss); mirror aug already flips them | recompute at encode time via refactored prep helpers from cozy Board (legal-move plays for gives/unsafe_check — measure; gate ≤10% eval-time overhead). `pinned`/`escape` are bitboard-cheap |
 | I4 | **King-relative offsets**: per square, factorized (Δrank, Δfile) embeddings to own king and to opp king (15+15 per king) | SF HalfKA king buckets; GM king-safety | ~5,760 (4×15×d) | in-forward from tokens (argmax king codes); mirror-safe (recomputed post-mirror) | trivial (find kings in token array) |
 | I2 | **Tiered attack counts**: attacker-class counts (P/N/B/R/Q × own/opp = 10 channels, clamped) projected at input, replacing/augmenting plain counts (§3.3) | SF FullThreats typing; GM exchange instinct ("capture or trap") | ~1,056 (Linear 10→d) | needs att matrix from §3.2 (same machinery) | rides attack-matrix compute |
-| I5 | **Passed-pawn flags**: own/opp pawn with no enemy pawn ahead on same+adjacent files (canonical "up"); optionally isolated-pawn flag | SFNNv14 opposed pawns, v20 pawn layout | ~384–768 (binary embeddings) | in-forward via cumsum over pawn grids; no shard change | trivial loops over tokens |
+| I5 | **Passed-pawn flags**: own/opp pawn with no enemy pawn ahead on same+adjacent files (higher ranks for own pawns, lower for opponents); optionally isolated-pawn flag | SFNNv14 opposed pawns, v20 pawn layout | ~384–768 (binary embeddings) | in-forward via cumsum over pawn grids; no shard change | trivial loops over tokens |
 | I7 | **Castling localized**: apply castle embedding only at king/rook squares holding rights (rook squares per right), not broadcast to all tokens | Lc0 castling planes | 0 (same table, selective add) | in-forward from boards+castle aux | selective add in token loop, trivial |
 | I3 | **Typed attack channels**: §3.2 split by attacker class (6ch) | SF FullThreats | ~+8k mix (7 blocks) | rides §3.2 machinery | rides attack-matrix compute |
 | I9 | **Forcing-move search prior** (no retrain): env-gated Mode C prior modulation by move class at expansion (capture/check computed Rust-side from Board) | GM candidate generation | 0 | Rust-only experiment on existing Flash net; gate on matches, never puzzles (Einstellung risk: double-counting policy) | per-expansion flags, ~free |
 | I8 | **SEE-at-gather**: static-exchange value per legal move as additive policy/Q term | SF search core; GM capture-vs-trap | ~0 (1–2 learned weights) | **phase-2**: needs legal-move + SEE substrate (Rust distill-label generation); Python-batch SEE is the blocker | cheap in Rust (board present) |
 | — | Rule50/halfmove input | Lc0 hectoplies | — | **blocked**: hm_bucket ≈ constant 0 on static shards (measured) | — |
 
-### 11.6 Revised pilot order (instincts interleaved with §7)
+### 11.6 Mask semantics and inference
 
-I1 is the cheapest experiment in the whole plan (data ready, ~15 min @10M)
-and I4 needs no mask machinery — run both first, in parallel with the
-§3.4 Rust mask work:
+`pinned_both` detects absolute pins. `king_zone_escape` uses the current
+attack map and can include captures. A king move may uncover a slider,
+so the mask approximates legal flight squares. Preserve the stored
+definition at inference. `gives_check` and `unsafe_check` both flag
+**origin** squares. A square can have several checking moves, only one
+of which needs an attacked destination for the unsafe bit. Reuse the
+Rust prep helpers for live boards. Check the Python puzzle path too,
+since it only supplies board and aux tokens today.
 
-1. **I1** @10M vs A0 — masks-as-inputs. Gate ≥ +1.0pt.
-2. **I4** @10M vs A0 — king-relative offsets. Independent, can stack.
-3. **P1/P2** (§7) — LOS-graded, then +attack channels; **I2** replaces
-   plain attack counts in P2 if P1 shows the att matrix earns its compute.
-4. **I5** flags on the winner; **I7** as a zero-param micro-pilot whenever
-   a slot is free; **I9** env-gated on Flash any time (no training).
-5. **P4** rel-GAB (§4) on the accumulated winner.
+## 12. What can a linear probe read?
 
-Everything else unchanged: Rust parity gates, full-10k reads, games-based
-full-run selection, kill criteria (§7). The instinct pack and the geometry
-pack are the same bet from two directions — SF (FullThreats + king buckets),
-KataGo (aux decomposition), Lc0 (localized aux planes), and GM cognition
-(recognition-dominant templates) all point at *exact tactical perception*
-as the thing small nets cannot afford to re-derive.
+The original probe subtracted an unflipped pawn grid while the cumulative
+sum was still reversed. This changed 28,085 labels among 83,745 own pawns.
+The corrected implementation reverses the sum back before subtraction,
+matching a direct scan of all higher ranks. The first block is
+`model.blocks[0]`. The earlier hook used index 1 and measured two blocks.
 
-## 12. Will it actually work here? Probes, interactions, removals (2026-12-15)
+Run `python training/probe_tactical.py --seed 0` for the Flash tail EMA.
+It fits a linear classifier on all squares of the first 12,288 HF rows
+and scores eligible squares in the next 4,096. It captures the actual
+input to the first block, its output, and the final normalized features.
+Equal scores share a rank. Entries below give ROC AUC / average precision.
 
-Probe evidence first (executed; script `training/probe_tactical.py`):
-linear probes on frozen tokens, 16,384 HF-shard rows, per-square targets.
-Flash = `full1-tail/ema_final.pt`, v4 = `v4-main1-tail/ema_final.pt`.
+| Target and eligible squares | Prevalence | Input | First block | Final |
+|---|---:|---:|---:|---:|
+| Passed pawn, own pawns | 3.46% | .7524 / .1504 | .8965 / .5371 | .6472 / .1184 |
+| Pinned, occupied | 0.73% | .5630 / .0087 | .7160 / .0222 | .6192 / .0157 |
+| Gives check, own pieces | 5.62% | .9220 / .4295 | .9430 / .5080 | .9272 / .3880 |
+| Unsafe check, own pieces | 4.34% | .9000 / .3717 | .9198 / .3766 | .9081 / .2643 |
+| Escape, empty squares adjacent to either king | 77.50% | .6312 / .8423 | .7271 / .8902 | .7547 / .9095 |
+| Opponent attacks, all | 47.03% | .8068 / .7897 | .9570 / .9612 | .9533 / .9542 |
+| Own attacks, all | 46.89% | .8133 / .7930 | .9557 / .9617 | .9371 / .9229 |
 
-| target (prevalence/sq) | Flash L0in → blk1 → final (lin) | v4-large L0in → blk1 → final (lin) |
-|---|---|---|
-| gives_check (0.9%) | .988 → .981 → .986 | .989 → .990 → .981 |
-| unsafe_check (0.7%) | .987 → .991 → .985 | .990 → .993 → .978 |
-| pinned (0.3%) | .829 → .939 → .798 | .905 → .977 → .835 |
-| escape (8.1%) | .840 → .983 → .896 | .842 → .994 → .890 |
-| opp_attacks_sq (47%) | .806 → .981 → .956 | .806 → .995 → .942 |
-| own_attacks_sq (47%) | .811 → .988 → .940 | .812 → .995 → .949 |
-| passed_own_pawn (2.9%) | .991 → .992 → .970 | .990 → .994 → .957 |
-
-MLP probes on Flash *final* tokens: pinned .991 (occupied-only .978),
-opp_attacks .997, gives_check .995 (occupied-only .983).
-
-**Reading:** at both scales the backbone computes the tactical facts
-essentially exactly by block 1–2, and retains them at the final layer in
-nonlinear form. The linear-probe drop at the final layer is an encoding
-rotation for the heads, not information loss. Consequences:
-
-1. Input/bias injection is **not new knowledge** for this architecture
-   (unlike NNUE, whose single FT layer genuinely cannot derive attack
-   pairs — the SF FullThreats result does not transfer quantitatively).
-   Expected mechanisms of any gain: (a) sample efficiency — gains at 10M
-   pilots will *overstate* 150M gains; (b) capacity freed in early blocks;
-   (c) linear persistence to the shallow heads (pq/pk are linear maps;
-   pinned is only .64 linear-AUC among occupied squares at the final layer
-   despite .98 MLP-AUC).
-2. Decision pilots must run at **40M+** with a same-scale control; a 10M
-   win is a screening signal only.
-3. Bigger net ⇒ smaller expected gain (v4 block-1 probes ≥ Flash everywhere).
-   Features are a *student-size* lever. Distillation across architectures
-   is legal (teacher need not share the student's features), so featureless
-   v4-large can teach a featured Flash student.
+Passed-pawn average precision rises from .1504 to .5371 after one block.
+The old 37% prevalence and the conclusion that the net barely improves
+on rank and piece identity are withdrawn. Pin detection remains difficult,
+which motivates testing I1 with pinned and escape alone. These probes
+use one seed and a split of training data. A weak linear readout can
+coexist with useful nonlinear information. Only the pilots can show
+whether adding any feature helps policy, value or games.
 
 ### 12.1 Architecture fit — where each feature belongs
 
-- **Pair facts → attention bias** (LOS/xray/attack/king-ray). Blockers and
-  attack relations are (i,j) facts; input embeddings are per-square and
-  cannot express them except through the rank-32 `pq·pk` head. Conversely
-  square facts in the bias would waste the 64×64 structure.
-- **Square facts → input embeddings** (masks, attack counts, passed-pawn,
-  king-relative offsets). Added to the residual stream; early blocks can
-  still transform them (probe: L0in linear decodability is already high for
-  gives_check/passed — those facts are mostly piece+square determined).
-- **Global facts → think tokens** (phase/material/rule50): value reads the
-  mean of think tokens; broadcasting globals to all 64 squares dilutes.
-- **Zero-init gating for every injection** (embedding tables initialized
-  at/near zero, TinyPawn looped-model `inj_scale` pattern): the pilot model
-  starts identical to control; gradients decide usage. This makes features
-  safe-by-construction and attributes gains cleanly. Non-zero random init
-  of count embeddings at d96 scale can swamp piece identity early in
-  training — a real harm path for §3.3-style plain counts.
+- **Pair facts → attention bias** (LOS, x-ray, attack and king-ray). A
+  fixed pair map lets the model access blocker information in one block.
+- **Square facts → input embeddings** (masks, counts, passed pawns and
+  king-relative offsets). Early blocks can transform these features.
+- **Global facts → think tokens.** Phase and material are candidates.
+- **Zero initialization.** Preserve shared weights, initialize additive
+  embeddings or output projections to zero, and check the initial logits.
+  Do not zero both factors of a multiplicative injection. Coupled LayerNorm
+  and replacing an existing embedding change the starting function.
 - **GAB coefficient bottleneck:** mix predicts `heads×(16+n_ch)` coeffs
-  from a 32-dim `z`. At n_ch=8 (Tier-1 pack) that's 144 outputs from 32
+  from a 32-dim `z`. At n_ch=8 (optional pack) that's 144 outputs from 32
   dims per block — workable; at n_ch≥20 (typed attack + king-ray + …) coeff
   prediction noise grows and `norm2` (over templates+channels jointly)
   dilutes learned-template coefficients. Alternative for fixed channels:
@@ -545,16 +642,16 @@ rotation for the heads, not information loss. Consequences:
 - **Rank-32 pair bottleneck:** `pq·pk` and `aq·ak` are rank-32 bilinear
   forms. Even perfect pair bias in the backbone must pass pair decisions
   through a 32-dim dot product at the head. `policy_dim` 32→48 costs
-  ~3k params (Flash) — a removal/expansion ablation candidate (§12.3),
-  orthogonal to features.
+  7,760 exported parameters including `pk_under`. Widening Q too adds
+  another 3,168 for `aq`, `ak` and `promo_q`.
 
 ### 12.2 Flash vs full model
 
 | | Flash (d96 L7 H6 hd16) | v4-large (d192 L8 H6 hd32) |
 |---|---|---|
-| Probe headroom (blk1→final lin) | larger (pinned .94→.80) | smaller (.98→.84) |
-| Expected feature gain @equal data | moderate | small |
-| 40M pilot cost | ~65 min | ~1.7 h (6.6k pos/s) |
+| Pinned linear AUC, first block → final | .7160 → .6192 | corrected probe pending |
+| Feature gain at equal data | unmeasured | unmeasured |
+| Estimated 40M training time before evaluation | 67–69 min at 9.7–10k positions/s | ~1.7 h at 6.6k positions/s |
 | GAB templates share | 69,632 = 9.4% (rel-GAB matters) | 2.5% (rel-GAB minor) |
 | Mask recompute overhead in Rust | ~fixed µs vs 0.52 ms eval — gate ≤10% | same µs vs 1.26 ms — negligible |
 | Role in v5 | **the product** — pilot here | teacher (featureless OK); one confirmation pilot only if a future full run is planned |
@@ -568,8 +665,8 @@ attack counts derived free once the attack matrix exists; masks-as-inputs
 questions, no duplication.
 
 **Duplicate (same fact, two channels — factorial-test, don't stack blind):**
-pinned-as-input (I1) vs king-ray bias channel (§5.1): same pin fact at
-square and pair level — plausible complement, plausible redundancy.
+Pinned inputs (I1) and one-blocker king rays (§5.1) overlap. Only the
+pin mask checks the attacker and blocker types and colors.
 `gives_check` mask (I1) vs in-check evasion channel (§5.2): related but
 different players' perspective; evasion channel is about the *defender*.
 Absolute square embedding vs king-relative offsets (I4): overlapping
@@ -577,10 +674,9 @@ position codes — cell {square only} × {king-rel only} × {both} required;
 "both" may just slow learning (double-described position).
 
 **Oppose / mutual harm (design around):**
-- **Masks-as-inputs ⇒ aux_sq loss becomes trivial.** The aux head can copy
-  the input bit; its gradient vanishes and the 0.08-weight aux term turns
-  into dead compute + a false sense of supervision. I1 pilots *must* be
-  2×2 {masks-in × aux-loss on/off}; expect aux-off ≥ aux-on when masks are in.
+- **Auxiliary supervision.** I1 can make some square labels trivial to
+  copy. Test the three input subsets with and without square supervision
+  (§7). Keep flag and reply supervision in every cell.
 - **Many fixed channels vs norm2 + 32-dim mix bottleneck** (§12.1): cap
   Tier-1 at 8 channels until the static-scalar variant is compared.
 - **Count embeddings at random init** can dominate piece embeddings early
@@ -596,17 +692,18 @@ position codes — cell {square only} × {king-rel only} × {both} required;
 
 ### 12.4 Remove / tune-down candidates (things possibly confusing the model now)
 
-Cheap train-only ablations (no inference change), each one 10M cell:
+Optional 10M comparisons include training-only losses and changes to the
+exported model. Benchmark inference again for the latter.
 - `aux_sq` loss when masks are inputs (above); also `aux_w` 0.08→0.01
   schedule without masks-in (is the current aux weight pulling capacity?).
 - `rep_q/rep_k` reply aux (`w_reply=0.15`, 6,208 train params): helps or
   steals? Ablate off.
-- Castle broadcast → localized (I7, zero params, already queued).
+- Localize the castle broadcast (I7, zero extra parameters).
 - Square embedding (6,144) under king-rel factorial (§12.3).
 - Absolute GAB templates under LOS channels: once exact geometry channels
   exist, learned absolute templates may be the redundant component —
   rel-GAB swap (P4) becomes *more* attractive stacked, not less.
-- `policy_dim/q_dim` 32→48 widening (+~3k): tests the rank bottleneck (§12.1).
+- `policy_dim/q_dim` 32→48 widening (+10,928 exported): tests the rank bottleneck (§12.1).
 - `v2` scalar head: dead at inference when `v_wdl` present (Rust overrides
   wp), trained at weight 0.5 — 65 params, negligible; leave.
 - EP embedding: ep≠∅ in only 0.2% of sampled rows — table is mostly
@@ -623,21 +720,11 @@ Cheap train-only ablations (no inference change), each one 10M cell:
 | halfmove/rule50 | aux[2] stored | **degenerate ≈0 static shards** | n/a | board clock ✓ but data-blocked |
 | SEE (I8) | not stored; needs legal-move gen | — | — | Rust-only; phase-2 distill substrate |
 
-### 12.6 Revised experimental design
+### 12.6 Decision rule
 
-- **Stage A (10M screening, ~15 min/cell):** I1 × {aux on, aux off};
-  I4 {square, king-rel, both}; static-vs-board-dependent channel coeffs
-  on P1 if P1 screens positive. Treat wins as provisional (sample-efficiency
-  inflation, §12 preamble).
-- **Stage B (40M decision):** control @40M (does not exist — run it,
-  ~65 min) vs stacked winner. Gate: ≥+0.8pt full-10k *and* no Mode C /
-  games regression. This is the first result allowed to influence the
-  full-run recipe.
-- **Stage C:** rel-GAB swap on the Stage-B winner; policy_dim widening
-  cell; one dim192 confirmation pilot *only* if a successor full run is
-  actually planned (teacher-side features otherwise unnecessary).
-- Zero-init gating on all injections (§12.1) in every cell, so each pilot
-  differs from control by one gated pathway.
+Use the queue in §7. Test individual features at 10M, then run the
+combined winner against a matched 40M control. Track the size and speed
+of the combined export even when each feature passes on its own.
 
 ## 13. Previously parked variants revisited: think-concat + layer-0 threats
 
@@ -648,36 +735,21 @@ this doc. Corrected here.
 
 ### 13.1 Layer-0 pin-aware threat inputs — counted, but adopt the original definitions
 
-Original lean set (readiness §2): **pin-masked attacker/defender counts**,
-**hanging** (own piece attacked more than defended — count comparison, no
-SEE), **Chebyshev≤2 king-zone flags for both kings**. Explicitly *not*
-pawn-structure flags in v5a. Rationale stated then and confirmed by §12
-probes: transformer can learn rays; the win is *depth saved*, largest for
-long-range pins and the king ring. Original implementation plan: single
-source of truth in Rust prep (`prep_v2.rs` already computes `pinned_both` /
-`king_zone_escape` into every record; extend for counts, augment shards
-once or REC v3, reuse same functions in inference `encode_board`), parity
-gate on battery / EP-pin / Chess960 cases before training.
+The proposed inputs are pin-masked attacker and defender counts,
+a comparison for hanging pieces, and Chebyshev-distance ≤2 zones around
+both kings. I1 already covers pins and some king-adjacent squares. The
+two wider zone embeddings add 384 parameters at d96. The checking masks
+go beyond those features.
 
-Mapping to this doc's candidates: I1 (stored masks as inputs) covers
-pinned + escape ⊂ king-zone; I2 (tiered counts) is the counts item but
-*unmasked* — adopt **pin-masked counts** (attackers in the pinned mask do
-not count; definition to freeze before the pilot, EP/battery cases in the
-parity gate); hanging is then a derived comparison the count embeddings
-can represent (or an explicit flag, §5/I5-style). King-zone Cheb≤2 flags
-broader than `escape`: add zone-membership binary embeddings for own-king
-and opp-king (2×~192 params) to the I5 cell. `gives_check`/`unsafe_check`
-as inputs (§11 I1) go beyond the original lean set — free from stored
-masks, keep, but they are the reason I1 is not *identical* to layer-0
-threats.
+Treat removing every pinned attacker as a heuristic. A pinned slider can
+still move along the pin. Keep the raw attack matrix intact, apply masking
+only for the counts experiment and test along-pin captures, batteries,
+en passant and Chess960 before training. A simple count comparison omits
+piece values and recapture sequences.
 
-Implementation-route decision: original = Rust-prep single source +
-shard augmentation (offline pass over 151M rows, bitboard-cheap, no SF
-relabeling; hours-scale parallel) vs §12's in-forward GPU compute (pilot
-fastest; third copy of the logic to keep in parity). Recommendation stands:
-pilot in-forward behind parity tests; if a feature ships, prefer the
-Rust-prep single source for the *stored-mask* features (already true for
-I1) and keep in-forward only where parity tests are cheap (tokens→counts).
+Pilot counts in the forward pass with parity tests. Reuse prep logic for
+the stored masks at inference (§11.6). Evaluate gains independently of
+the optional pawn-structure features.
 
 ### 13.2 Think-concat — not counted; add as value-head ablation
 
@@ -694,28 +766,22 @@ but that probes retrained heads on frozen v3 features for one blindspot
 pattern, not a from-scratch training ablation. Readiness gate was a 10M
 dim192 ablation + Rust dump parity; for the Flash student use dim96.
 
-Costs: shared-concat variant (concat into existing shared `v1`):
-Flash `v1` 96×64 → 384×64 = **+18,368 params**; v4-large +36,864.
-Per-head variant (3 projections): Flash ≈ +67k over current — needs
-rel-GAB savings (§4) to stay under David. Rust: pooled-vector construction
-(mean → concat copy) + loader must accept `[64, 4·dim]` projection shapes
-(loud shape-validation failure until updated — the readiness note's point).
-Interaction with §12: concat is the value-side analog of the linear-readout
-gap — it gives WDL/err/SF-bins heads per-token linear access instead of a
-mean. Independent of the feature pack (different pathway: pooling, not
-inputs); stackable, test as its own cell.
+Shared concat changes `v1` from 96×64 to 384×64 and adds **18,432**
+parameters for Flash or 36,864 for v4-full. A three-projection Flash
+export adds 67,712 including biases relative to a single shared
+projection. The training-only moves-left projection is stripped.
 
-### 13.3 Updated pilot queue (additions only)
+For an initial parity check concatenate normalized think tokens in token
+order. Set the new weight to four copies of the old matrix divided by
+four, and copy the bias once. Keep the d-wide mean for `aux_flag`.
+Update the Rust loader, pooling and value projection together. Accept
+only the supported input shapes and compare scalar, WDL, SF bins, Q
+and error outputs with the Python reference. See §15.1 for selection.
 
-- **T1** shared think-concat @10M dim96 vs A0 (screen), then @40M if
-  positive. Per-head variant only if shared shows signal.
-- **I2′** pin-masked tiered counts (replaces plain counts in P2) +
-  king-zone Cheb≤2 membership embeddings added to the I5 cell.
-- Everything in §12.6 otherwise unchanged. Layer-0 threats as originally
-  scoped = I1 + I2′ + king-zone flags + hanging derivation — i.e. the
-  instinct pack *is* the layer-0 threats program, plus gives/unsafe-check
-  inputs and the §3 geometry channels; think-concat is the one genuinely
-  separate item recovered here.
+### 13.3 Pilot placement
+
+T1 is a standalone value experiment. Compare pin-masked counts and
+king-zone membership later, after the pack and input ablations (§7).
 
 ## 14. External review adjudication (2026-12-15)
 
@@ -723,45 +789,20 @@ Review by a second model, adjudicated point-by-point against measured
 local numbers. Verdicts: **accept** / **partial** / **reject**, with the
 doc/pilot changes each causes.
 
-### 14.1 Probe class-imbalance — reviewer right; corrected numbers executed
+### 14.1 Eligible-square probes
 
-Eligible-squares-only linear AUC/AP (Flash, cache from §12 probes;
-eligible = own pieces for gives/unsafe_check, occupied for pinned, own
-pawns for passed, king-adjacent empties for escape):
-
-| target (eligible prev) | L0in AUC/AP | block1 AUC/AP | final AUC/AP |
-|---|---|---|---|
-| gives_check (5.6%) | .922/.443 | .940/.538 | .931/.393 |
-| unsafe_check (4.3%) | .930/.474 | .909/.362 | .917/.296 |
-| pinned (0.7%) | .464/.006 | .878/.157 | .621/.014 |
-| escape (77.5%) | .643/.858 | .709/.851 | .778/.921 |
-| opp_attacks (47%) | .807/.789 | .982/.982 | .956/.957 |
-| passed_own_pawn (37%) | .828/.725 | .841/.727 | .751/.625 |
-
-Revised reading (supersedes §12 preamble's "essentially exactly"):
-attacks and gives_check are genuinely computed by block 1. **Pinned,
-escape, and passed-pawn have real headroom**: block-1 eligible AUC is
-.878/.709/.841, and passed-pawn at L0in (.828) is barely improved by
-block 1 (.841) — the net mostly rides the piece+rank prior. Pinned's
-final-layer linear readout is genuinely weak (.621, AP 2× base) despite
-MLP .978. This *strengthens* the case for I1/I5/king-zone specifically,
-and for the attention-skip (§14.2 S1) which targets exactly the
-linear-readout gap. All-squares AUCs in §12 should be read as inflated;
-layer *comparisons* survive.
+See §12 for the corrected GPU measurements and eligibility definitions.
+The earlier all-square and second-block results are superseded.
 
 ### 14.2 Pushbacks
 
-1. **Probe mirage — ACCEPT** (above). §12 numbers corrected by this table;
-   pilot gates unchanged (40M decision).
-2. **David gap decomposition — ACCEPT.** Geometry prior +0.8–1.5pt at full
-   scale (→ ~75.5–76.2% alone); distillation + unique boards carry the
-   rest. Already the §1/§9 framing; §12.6 Stage-B gate (+0.8pt @40M) is
-   calibrated to this.
-3. **Drop ch4–5; decouple norm2 — ACCEPT.** Default pack = LOS ch0–3 +
-   att/attᵀ = 6 channels; n≥2 channels become an optional add-on cell
-   only. Fixed-channel coefficients get a decoupled variant (separate
-   norm, or unconstrained zero-init linear from `z`) tested against the
-   coupled TinyPawn design in the same pilot slot.
+1. **Probe class imbalance — ACCEPT.** Use §12 and the 40M decision gate.
+2. **David gap.** A 0.8–1.5 point gain from geometry is a planning
+   estimate. Neither a gain of that size nor a further gain from
+   distillation has been measured on Lily.
+3. **Default maps.** Use LOS0–3 plus att and its transpose. Add the
+   two deeper screens only in a separate experiment. Compare separate
+   and coupled coefficients as specified in §3.4.
 4. **Rust tax on gives_check recompute — PARTIAL.** Measure first: gate is
    ≤10% eval overhead using the *existing* prep helpers (single source,
    §13.1). The suggested bitboard ray-intersection shortcut is incomplete
@@ -769,28 +810,23 @@ layer *comparisons* survive.
    knight/pawn check-givers are not king-ray intersections; a correct
    bitboard version must reproduce the prep definition exactly and keep
    parity. Optimize only if the measurement demands it.
-   **Combo arithmetic — ACCEPT with exact numbers:** rel-GAB frees 65,807;
-   8 blocks at mlp1.25 (hid120, block = 83,137) → 46,646 non-block +
-   665,096 blocks + 9,504 (6ch mix growth ×8) + ~2.5k feature embeddings
-   ≈ **724k**, under the 742,795 cap with ~19k spare (mlp1.33 lands
-   ~742k — too tight once embeddings count). Depth-via-8-blocks is
-   affordable under cap; whether depth beats width is a pilot cell (§14.3),
-   not an assumption.
+5. **Depth budget.** Eight blocks at FFN 120 use 665,095 parameters
+   before channel growth. With 46,646 non-block parameters and 9,600
+   for six coupled channels the export totals 721,341. The equivalent
+   FFN 128 model reaches 739,773 before extra inputs or concat. Use
+   `4/3` as a numeric multiplier in code for 128. The literal 1.33
+   truncates to 127 at d96. See §4.
 
 ### 14.3 Suggestions
 
 - **S1 Attention-to-policy skip — ACCEPT (new pilot T2, high priority).**
-  Last block's pre-softmax logits `(H,64,64)` (QK + GAB bias incl. any
-  LOS/att channels) weighted per-head (zero-init, 6 params policy + 6 Q;
-  24 for last-2-blocks variant as a cell) added to pq·pk policy logits
-  and aq·ak Q logits. Directly bypasses the rank-32 bottleneck (§12.1)
-  and the final-layer linear-readout gap (§14.1). Python cost: last block
-  needs explicit QK^T+bias (SDPA/Triton don't expose logits) — one block
-  of manual attention, measure pos/s. Rust cost: scores already
-  materialize per-row in `attn_head_*` scratch before in-place softmax
-  (`pawn_net.rs:1893+`); accumulate `w_h·scores` into a (64,64) buffer
-  for tapped blocks, attach to the forward output for the legal/Q gather.
-  Feasible, moderate plumbing, zero-init safe.
+  Use the last block’s pre-softmax QK scores with GAB bias. Each
+  direction gets separate weights for policy and Q (24 parameters for
+  H6, 48 for two tapped blocks). The skip bypasses the 32-dimensional
+  head bottleneck. SDPA and Triton do not expose raw scores directly.
+  Benchmark recomputing the tapped QK scores against manual attention.
+  In Rust, accumulate separate policy and Q contributions from the
+  existing scratch before softmax. See §§15.2 and 16.1.
 - **S2 LVA / en-prise flags — ACCEPT as I2b, merged into the counts cell.**
   Min-attacker-class per square from the att matrix (masked-min over
   attackers, pin-masked per §13.1) + `attacked_by_lesser` /
@@ -799,52 +835,27 @@ layer *comparisons* survive.
   it captures hanging + lesser-attacker facts. It overlaps tiered counts
   (counts-by-class ⊃ LVA implicitly) — pilot cell is {counts} vs
   {counts+LVA flags} vs {LVA flags only}, not a blind stack.
-- **S3 Mode-C shallow-search distillation — PARTIAL, pilot-gated.**
-  Direction accepted (search-backed labels on a mined sharp subset is our
-  structural advantage over TinyPawn); reviewer's throughput is optimistic
-  against measured numbers: sustained T4 = 7,126 evals/s (8-thread
-  heat-soaks; §AGENTS) → 16-node ≈ 445 boards/s → 10M boards ≈ 6.2 h
-  (32-node ≈ 12.5 h), not ~4 h. Bigger concern is label quality: at
-  16 nodes over ~35 legal root moves the visit distribution is
-  noise-dominated. Required pilot before any overnight run: same mined
-  slice (e.g. 2M boards from the labeling pass), labels = {v4-large
-  forward} vs {ModeC@32 visits+Q} vs {forward + search-relabel only where
-  they disagree}, distill pilots at equal student compute. Base pass cost
-  check: 250M forward-only boards at batch 2048 — measure pos/s first
-  (training does 6.6k/s *with* backward; forward-only should be several×
-  that; "couple of hours" is plausible but unmeasured). Needs a Rust
-  label-dump tool (root visits/Q at fixed nodes over a board list) —
-  moderate eng, reuse `fast_search`. Decontamination per §2 applies to the
-  Lichess substrate.
+- **S3 Mode C distillation.** Compare a forward-only teacher, search
+  labels at 64 evaluations, and selective search on disagreements.
+  Use the same mined boards and equal student compute. Build a Rust
+  dumper for root visits and Q, measure its throughput, and apply
+  the holdouts in §2.1 before mining. See §§15.4 and 16.2.
 - **S4 Single-block loop (B3 twice) — ACCEPT as Stage-C cell, ranked below
   the funded distinct 8th block.** +192 params (2-step embedding), +14%
   compute (0.52→0.59 ms). But rel-GAB already funds a *distinct* 8th
-  block under cap (§14.2.4); a looped block is the fallback if params are
+  block under cap (§14.2, item 5). A looped block is the fallback if params are
   needed for width instead. Cells: (a) 8 distinct mlp1.25 rel-GAB,
   (b) 7 mlp1.5 rel-GAB + B3 loop. David ships no looping (unique=layers).
-- **S5 H=4 hd24 after LOS — PARTIAL, one cell.** Corrections: hd24 does
-  **not** take the Triton path (requires hd==32, `model.py` Block) —
-  training falls back to compiled SDPA (Flash H6-hd16 precedent: 11.1k
-  pos/s compiled, acceptable); Rust QK flops are head-split-invariant
-  (only bias traffic drops ~33%, mix saves ~7–10k params, not a speed
-  lever). The capacity question (4 wider heads + exact geometry vs 6
-  heads that had to self-learn rays) is legitimate and cheap: one @40M
-  cell after the pack lands.
+- **S5 H=4, head dimension 24.** Treat this as a capacity experiment.
+  It uses SDPA because the training Triton path requires head dimension
+  32. Rust BF16 also requires a multiple of 16, so measure latency
+  instead of inferring it from the smaller bias tensor.
 
-### 14.4 Updated pilot queue
+### 14.4 Pilot queue
 
-- **Stage A (10M screening):** T1 think-concat (shared), **T2 attn-skip**,
-  I1 masks×{aux on/off}, I4 king-relative {square/king-rel/both}.
-  (T2 joins T1 as first-class: both target head bottlenecks, zero data work.)
-- **Stage B (40M decision):** control@40M vs stacked winner; pack cell =
-  LOS4+att2 with {coupled norm2 vs decoupled coeffs}; counts cell =
-  {pin-masked tiered counts} × {±LVA flags}; passed-pawn + king-zone cell.
-- **Stage C:** rel-GAB depth cells (a) 8-block mlp1.25 / (b) B3-loop;
-  H=4 cell; policy_dim cell.
-- **Distill track (parallel):** forward-labels pilot B/C (§8) first;
-  search-label variant gated on the §14.3-S3 equal-compute pilot.
-  Geometry expectations reset per §14.2.2: pack alone landing ~75.5–76.2%
-  is success, not failure — distillation is the remaining gap.
+§7 consolidates the proposal and all three review rounds. The 75.5–76.2%
+geometry estimate is an untested prior. Measure the distillation gain
+separately with the two teachers in §8.
 
 ## 15. Review round 2 — pilot-metric corrections (2026-12-15)
 
@@ -858,13 +869,11 @@ Verified: think-concat changes only the pooled vector feeding
 `v_sf_bins` anchor). The policy path (`pq/pk` on square tokens) is
 untouched except via trunk gradients, so `puzzles_fast s1` (pure policy
 argmax) can false-negative a real value-side win. **T1 screening metrics:**
-held-out `val_vsf` + `val_vwdl` from the standard eval block (primary),
-with the `err` loss added to `evaluate()` output as part of the T1 pilot
-implementation (it is computed per training batch — `loss` metrics
-`"err"` — but not currently in the eval log line or `run_sum`), then a
-ModeC@400 puzzles-1000/hard263 check if value metrics move (err_hat feeds
-`err_cpuct_scale=0.5` by default; SF-bins anchor feeds Q). `s1` reported
-as sanity only. Same caution applies to any future value-pooling variant.
+use `ema_val_vsf` and `ema_val_vwdl` as primary metrics, with
+`ema_val_err` and `ema_val_q` as diagnostics. The trainer now records
+these in `metrics.jsonl` and `ema_final.pt`. Unprefixed `val_*` entries
+belong to the raw model. Check Mode C@400 on puzzles-1000 and hard263
+if the EMA value metrics improve. Report s1 as a sanity check.
 
 ### 15.2 T2 (attention-skip) implementation details
 
@@ -873,7 +882,14 @@ as sanity only. Same caution applies to any future value-pooling variant.
   not symmetric (a head may naturally flow to→from); the transposed tap
   costs one extra weighted add of the same buffer — in Rust the same
   scores loop scatter-adds `w_rev[h]·score[i,j]` into `[j,i]`.
-  Python: `w_f·A + w_r·Aᵀ` per head-set, both zero-init.
+  Use separate zero-initialized forward and reverse weights for policy
+  and Q, with centered scores as in §16.1.
+- **Where to add the skip.** Add the policy term after scaling the dot
+  product. Share the square-pair term across the queen and underpromotion
+  slots while retaining their distinct base logits. For Q, add the skip
+  to the scaled bilinear `r` before `eps_adv − softplus(−r)`. This preserves
+  the dueling upper bound. Test all 4,288 policy slots, legal gathers,
+  padded Q slots, both colors, castling and promotions in Python and Rust.
 - **Row-centering (adopted over the reviewer's monitor-only suggestion):**
   attention logits are invariant to per-row constants `c[i]` (softmax over
   keys), but the global (from,to) policy softmax is not — raw taps inject
@@ -886,30 +902,24 @@ as sanity only. Same caution applies to any future value-pooling variant.
 
 ### 15.3 I1 Plan B: pinned+escape subset if Rust latency bites
 
-Evidence (eligible probes, §14.1): `gives_check` is already .922 AUC at
-L0in and `unsafe_check` AP *drops* L0in→block1 (.474→.362), while pinned/
-escape carry the headroom. But marginal input value ≠ probe AUC, so decide
-by measurement: Stage A runs **I1-full (4 masks)** and **I1-pe2
-(pinned+escape)** cells in Python (mask-subset flag; both free in
-training). Ship rule: if I1-full Python ≈ I1-pe2, or if full-mask Rust
-recompute breaches the ≤10% eval-overhead gate (§14.2.4), ship pe2 —
-`pinned_both`/`king_zone_escape` are pure bitboard ops with no
-legal-move playback, single-source from existing prep functions. The
-gives/unsafe recompute (legal plays) is the only expensive part and is
-dropped only on measured evidence, per §14.2.4.
+The first-block AP is .5080 for giving check and .0222 for pins on
+their respective eligible sets (§12). Compare I1-full and I1-pe2 via
+the §7 ablation. Prefer the pinned and escape subset if it ties the
+full version or if computing all four masks costs more than 10%
+latency. The subset must pass its own game and latency checks.
+The two checking masks require legal move playback under the existing
+definition. Include that work in the inference benchmark.
 
 ### 15.4 S3 (Mode-C distillation) budget/target fixes
 
-Adopted: concentrate the same CPU budget — **64 nodes × ~2M sharpest
-mined boards** (≈128M evals ≈ 5 h at measured 7,126 evals/s T4; 128-node
-variant ≈ 10 h, only if the 64-node pilot shows label quality still
-node-starved) — instead of 16 nodes × 10M. Targets: **softmax(Q_root/T)**
-primary (backed-up root Q stabilizes far earlier than visit proportions;
-T≈0.05 wp units as pilot start), visit distribution as secondary arm.
-Mining unchanged (err_hat spike / policy entropy / disagreement with
-Lichess SF best during the forward labeling pass). Equal-compute pilot
-gate from §14.3-S3 stands: search labels must beat forward labels per
-mined board before any full-budget run.
+Start with 64 evaluations per board on a sharp subset. At two
+million boards that is 128M evaluations. A five-hour estimate assumes
+Flash’s measured four-thread rate. A larger teacher needs its own
+benchmark. Compare softmax over visited root Q values (initial T of
+0.05 in win-probability units) with visit proportions. Try 128 only if
+low coverage prevents a useful comparison at 64. Mine using predicted
+error, policy entropy or disagreement with the Lichess SF best move.
+Confirm a gain over forward labels at equal student compute before scaling.
 
 ## 16. Review round 3 — centering order, Q-space, Leela BT evidence (2026-12-15)
 
@@ -921,8 +931,8 @@ For tapped head `h`, square submatrix `A[h] ∈ R^{64×64}` of pre-softmax
 logits (keys = first 64 of T=68 scores):
 
 ```
-A_c[h] = A[h] − mean_j A[h,i,j]        # row-center over keys FIRST
-skip   = Σ_h w_fwd[h]·A_c[h] + w_rev[h]·A_c[h]ᵀ
+A_c[h,i,j] = A[h,i,j] − mean_k A[h,i,k]   # square keys k=0..63
+skip = Σ_h (w_fwd[h]·A_c[h] + w_rev[h]·A_c[h]ᵀ)
 ```
 
 Centering after transposing centers over the wrong axis: the row
@@ -931,42 +941,37 @@ transpose removes `c[i]` from both taps (each transposed element carries
 its source row's centering with it). Rust: per row `i`, center
 `scores[0..64]`, then scatter-add `w_fwd·s` to `[i,j]` and `w_rev·s` to
 `[j,i]` in the same loop — **before** `softmax_exp512` overwrites the
-scratch in place. Implementation trap: both attention paths
+scratch in place. Compute the centered difference in a register or
+separate buffer. Keep the original scores intact because the four
+think keys remain part of the 68-key softmax. Implementation trap: both attention paths
 (`attn_head_avx512` packed-row kernel and the scalar fallback) must
 accumulate identically; parity-test the skip contribution on both paths.
 
 ### 16.2 S3: Q-space verified + entropy-calibrated temperature
 
-Mode C values are win probabilities in `[0,1]`, STM-at-node
-(`fast_search.rs:14,1226`; root edge Q is parent-STM wp in `[0,1]`), so
-§15.4's `T≈0.05` is in wp units — the feared 2× swing only bites if
-[-1,1] were assumed. Still adopt the calibration procedure: on the pilot
-slice, grid `T` and pick the value whose target entropy matches the
-teacher forward policy's mean entropy (prevents near-one-hot collapse
-into hard labels at low node counts). Assert Q range ∈ [0,1] in the
-labeler (loud failure if a future backup change alters the space).
+Visited root-edge values are win probabilities in [0,1] from the
+root player’s perspective. Assert the range on search labels. Sweep
+temperature on the pilot slice and compare mean target entropy with
+the forward policy. Check for collapsed targets explicitly.
 
-### 16.3 Leela BT3/BT4 evidence (primary source checked)
+An unvisited root edge has no search-backed sample. In `edge_q_c` its
+fallback can be a child estimate or first-play urgency, which may fall
+outside the probability range. Export a visit mask and use only visited
+edges for the search target. Exclude rows with fewer than two visited
+moves from the policy KL. Normalize the student and comparison teacher
+on the same support when calibrating entropy. A teacher-filled target
+for unvisited moves is a separate arm. Benchmark the actual network
+and labeler before committing to a CPU budget.
 
-Lc0 transformer blog (Monroe & Chalmers, Feb 2024; BT4 = Chessformer,
-ICLR 2026): (a) "very little performance gain from increasing the FFN
-expansion ratio from 1× to 4×"; (b) best with small head depths —
-improvement up to hd=8 with smolgen on (BT3/BT4 shipped hd32 only because
-many heads train faster); (c) smolgen (dynamic per-head attention bias
-from a compressed board vector — the direct analog of our GAB + fixed
-channels) ≈ +2% policy accuracy, "plays as if 50% larger"; its static
-predecessor logit-gating added knight/bishop/rook-reachability biases —
-the same lineage as our LOS/attack channels; (d) BT3's global-board
-input embedding (flattened 64×12 board → per-square projection,
-concatenated pre-embedding) ≈ "15% larger" at +5% latency.
+### 16.3 Leela transformer evidence
 
-Scale caveat: BT models are d768–1024, L15, 100–200M params trained by
-self-play MCTS — transfer to d96/L7 supervised is a prior, not proof.
-Implications adopted: (i) Stage-C `8L @ mlp1.25` prior strengthened —
-FFN width is the documented-safe place to take params from;
-(ii) H4/hd24 cell demoted — Lc0 evidence + our H6>hd32-H3 @10M result
-favor keeping many small heads (H6 hd16) once geometry channels exist;
-(iii) new Stage-C candidate noted: low-rank global-board input embedding
-(832→32→96 ≈ 29k params Flash-scale, zero-init gated) — the BT3-embedding
-analog, only if Stage A/B leave budget/headroom questions open.
+The [Lc0 transformer report](https://lczero.org/blog/2024/02/transformer-progress/)
+describes small gains from widening the FFN, favorable results for
+small attention heads with smolgen and a global board embedding. The
+models and self-play training regime differ substantially from Flash.
 
+Use those observations to prioritize a distinct eighth block at FFN
+width 120 and keep H6 for the first screen. Measure H4 separately if
+needed (§14.3). A low-rank global board embedding remains optional.
+Even a shared 832→32→96 projection would cost about 30k parameters,
+well beyond the remaining space in the combined example in §4.

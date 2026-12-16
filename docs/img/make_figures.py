@@ -185,7 +185,7 @@ def fig_tokens():
     W, H = 1000, 390
     b = []
     head(b, "How one Lily token is built",
-         "A sum of learned vectors, same recipe on every square, empty ones included.")
+         "A sum of learned vectors, same recipe on every square — empty ones included.")
     pos = fen_pos(ITALIAN)
     b.append(board(46, 100, 22, pos, marks={(4, 3): (AMBER, 0.9)}))
     b.append(text(132, 322, "one square: e4", 15, 700, INK, "middle"))
@@ -222,9 +222,9 @@ def fig_gab():
     W, H = 1000, 450
     b = []
     head(b, "Geometric attention bias: geometry, learned per head",
-         "Flash ships absolute GAB, a bias for every square pair. Shading below is schematic.")
+         "Flash ships absolute GAB — a bias for every square pair. Shading below is schematic.")
     # white knight on d4 (solid white fill + ink outline via board());
-    # kings dropped, they were just noise.
+    # kings dropped — they were just noise.
     pos = fen_pos("8/8/3p4/4p3/3Np3/8/8/8 w - - 0 1")
     cx, cy = 3, 3  # d4 (0-indexed file/rank)
 
@@ -300,7 +300,7 @@ def fig_modec():
     W, H = 1000, 470
     b = []
     head(b, "Mode C: the tree survives the move",
-         "Persistent PUCT, batch-of-one leaves. A played move re-roots the tree, so search starts warm.")
+         "Persistent PUCT, batch-of-one leaves. A played move re-roots the tree — search starts warm.")
     tree_panel(b, 30, "your move: grow the tree", {1, 2})
     b.append(arrow(272, 240, 322, 240, CORAL, 3.5))
     b.append(text(297, 224, "play it", 13, 800, CORAL, "middle"))
@@ -364,7 +364,7 @@ def fig_puzzles():
     W, H = 1000, 540
     b = []
     head(b, "Searchless puzzles vs parameter count",
-         "DeepMind 10k, one forward pass per move. Log scale. One step right is roughly 10× the parameters.")
+         "DeepMind 10k, one forward pass per move. Log scale — one step right is roughly 10× the parameters.")
     x0, x1, y0, y1 = 90, 950, 110, 440  # plot box
 
     def X(p):
@@ -398,7 +398,7 @@ def fig_puzzles():
         b.append(text(cx + dx, cy + dy, name, 14, 800 if col != MUTED else 600,
                       INK if col == MUTED else col, anch))
         b.append(text(cx + dx, cy + dy + 17, f"{v:g}% · {p:g}M", 12, 500, MUTED, anch))
-    b.append(text(500, 514, "Mode C @400 is not plotted: Flash 96.8% · v2 97.4% · v4-full 98.1%  (1k subsets, except v2 full 10k)",
+    b.append(text(500, 514, "Not plotted — Mode C @400: Flash 96.8% · v2 97.4% · v4-full 98.1%  (1k subsets, except v2 full 10k)",
                   14, 600, INK, "middle"))
     b.append(rect(x0, y0, x1 - x0, y1 - y0, "none", 0, EDGE, 2))
     return canvas(W, H, "".join(b), "Searchless puzzles vs parameters")

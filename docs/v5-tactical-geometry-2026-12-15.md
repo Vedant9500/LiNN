@@ -4,7 +4,9 @@
 Flash architecture scored **65.87% INT8** and **66.04% FP32** on DeepMind
 10k. Start with T2 in [the pilot queue](#7-pilot-queue). The holdout index,
 corrected probes, square-loss switch and EMA metrics are implemented.
-The v5 architecture variants and distillation pipeline are still proposals.
+The v5 architecture pilots are complete (see
+[v5-pilots-2026-12-15.md](v5-pilots-2026-12-15.md)); the forward-distillation
+screens found no ≥0.8pp gain at 10M.
 
 Goal — close the searchless gap to TinyPawn David while staying at or below
 742,795 exported parameters. Preserve Flash v4’s Mode C result of 968/1,000

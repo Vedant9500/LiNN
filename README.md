@@ -2,19 +2,19 @@
 
 [![Searchless puzzles vs parameter count](docs/img/puzzles.svg)](docs/img/puzzles.svg)
 
-Lily plays chess with a small transformer over the 64 squares. Its headline model, **Lily Flash v4**, has **742,795 parameters (0.74M)** in **917 KiB** — 21% smaller than [Pawn](https://github.com/d3xvn/pawn) (0.94M) — and solves **74.34%** of DeepMind's 10,000 puzzles from a single forward pass, with no search. With Mode C search that rises to **96.8%** on a 1,000-puzzle subset (~2,680 Elo).
+Lily plays chess with a small transformer over the 64 squares. Its headline model, **Lily Flash v4**, has **742,795 parameters (0.74M)** in **917 KiB**, 21% smaller than [Pawn](https://github.com/d3xvn/pawn) (0.94M), and solves **74.34%** of DeepMind's 10,000 puzzles from a single forward pass, with no search. With Mode C search that rises to **96.8%** on a 1,000-puzzle subset (~2,680 Elo).
 
 To our knowledge, Flash v4 is the smallest non-weight-shared chess transformer to exceed 74% searchless accuracy on that benchmark.
 
-The champion default, **Lily v2 (3.16M)**, solves **80.4%** of the 10k puzzles searchless and **97.4%** with search, and beats Blunder 8.5.5 by 65.1% at 10+0.1 (~2,770–2,800 Blitz Elo). A newer candidate, **v4-full (2.75M)**, already leads on puzzles — **81.69%** searchless, **116/263** on the hard-miss set — but it stays a candidate until its Mode C game gates pass. See [Numbers](#numbers).
+The champion default, **Lily v2 (3.16M)**, solves **80.4%** of the 10k puzzles searchless and **97.4%** with search, and beats Blunder 8.5.5 by 65.1% at 10+0.1 (~2,770–2,800 Blitz Elo). A newer candidate, **v4-full (2.75M)**, already leads on puzzles (**81.69%** searchless, **116/263** on the hard-miss set) but it stays a candidate until its Mode C game gates pass. See [Numbers](#numbers).
 
 ## Play it
 
-- **[Play Lily Flash in your browser](https://colossen.com/work/linn/)** — runs locally on your device.
+- **[Play Lily Flash in your browser](https://colossen.com/work/linn/)** (runs locally on your device).
 - **[Lily Flash v4 weights (MIT)](https://huggingface.co/vedant95/lily-v4-flash)**
 - **[Default v2 + candidate v4-full weights](https://github.com/Vedant9500/LiNN/releases/tag/nets-2026-12-15)**
 
-`nets/*.bin` is gitignored — put downloads under `nets/`.
+`nets/*.bin` is gitignored, so put downloads under `nets/`.
 
 ## Run it
 
@@ -45,28 +45,28 @@ UCI options: `Net`, `Threads` (1–64, default `1`), `Hash`, `Search` (`c` = Mod
 
 ## Numbers
 
-All puzzle scores are on DeepMind's 10,000-puzzle benchmark: exact-sequence match, or any alternative checkmate, with zero lookahead — unless a row says otherwise.
+All puzzle scores are on DeepMind's 10,000-puzzle benchmark: exact-sequence match, or any alternative checkmate, with zero lookahead, unless a row says otherwise.
 
 | Net | Params | Searchless (10k) | Mode C @400 | Hard-miss (263) | Speed (1T, B=1) | Elo / games |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | **Flash v4** | **0.74M** | 74.34% *(74.51% FP32)* | **96.8%** *(968 / 1,000)* | 90 | **~0.51 ms** (~1,950/s; ~7,100/s @4T) | ≈2,680 *(anchored)* |
-| **v2 — champion** | 3.16M | **80.40%** *(80.6% FP32)* | **97.4%** *(9,737 / 10,000)* | 110–111 | ~1.42 ms (~700/s) | **65.1% vs Blunder 8.5.5**, 10+0.1 (86g) |
-| **v3 — experimental** | 3.16M | 77.73% *(77.8% FP32)* | **97.6%** *(976 / 1,000)* | 25 | ~1.42 ms (~700/s) | ≈2,770 *(anchored)* |
-| **v4-full — candidate** | 2.75M | **81.69%** | **98.1%** *(981 / 1,000)* | **116** | ~1.26 ms (~790/s) | Searchless MLE 2157; Mode C gates pending |
+| **v2 (champion)** | 3.16M | **80.40%** *(80.6% FP32)* | **97.4%** *(9,737 / 10,000)* | 110–111 | ~1.42 ms (~700/s) | **65.1% vs Blunder 8.5.5**, 10+0.1 (86g) |
+| **v3 (experimental)** | 3.16M | 77.73% *(77.8% FP32)* | **97.6%** *(976 / 1,000)* | 25 | ~1.42 ms (~700/s) | ≈2,770 *(anchored)* |
+| **v4-full (candidate)** | 2.75M | **81.69%** | **98.1%** *(981 / 1,000)* | **116** | ~1.26 ms (~790/s) | Searchless MLE 2157; Mode C gates pending |
 
 ### How Lily compares to other small models
 
 | Model | Params | Searchless (10k) | With search | Notes |
 | --- | ---: | ---: | ---: | --- |
 | **Lily Flash v4** | **0.74M (743K)** | **74.34%** *(74.51% FP32)* | **96.8%** *(Mode C @400)* | 917 KiB INT8, ~0.51 ms/eval (1T), ~2,680 Elo |
-| [TinyPawn David](https://github.com/Xtardy/tinypawn) | 0.88M | 77.5% *(77.1% INT8)* | — *(searchless)* | d96 × 8L + line-of-sight/x-ray masks, distilled from Goliath; runs on ESP8266 |
+| [TinyPawn David](https://github.com/Xtardy/tinypawn) | 0.88M | 77.5% *(77.1% INT8)* | none (searchless) | d96 × 8L + line-of-sight/x-ray masks, distilled from Goliath; runs on ESP8266 |
 | [Pawn](https://github.com/d3xvn/pawn) | 0.94M (942K) | 74.6% | 95.0% *(PUCT @256)* | 8 layers × dim 96, MLX |
-| [Chessformer GAB-2.5M](https://arxiv.org/abs/2605.19091) | 2.5M | 61.5% | — | Geometric Attention Bias reference |
+| [Chessformer GAB-2.5M](https://arxiv.org/abs/2605.19091) | 2.5M | 61.5% | none | Geometric Attention Bias reference |
 | **Lily v3** | 3.16M | 77.7% *(77.8% FP32)* | **97.6%** *(Mode C @400)* | ~1.42 ms/eval (1T), ≈2,770 Elo |
 | **Lily v2 (champion)** | 3.16M | **80.4%** *(80.6% FP32)* | **97.4%** *(Mode C @400)* | ~1.42 ms/eval (1T), 65.1% vs Blunder 8.5.5 |
 | **Lily v4-full (candidate)** | 2.75M | **81.69%** | **98.1%** *(Mode C @400)* | dim192 × 8L mlp1.5; searchless SF-ladder MLE 2157; Mode C gates pending |
-| [TinyPawn Goliath](https://github.com/Xtardy/tinypawn) | 6.2M | 83.6% *(INT8)* | — *(searchless)* | d192 × 16L, ESP32-S3; David's distillation teacher |
-| [DeepMind Searchless](https://arxiv.org/abs/2402.04494) | 9M | 85.5% | — | Searchless Chess (270M variant ≈ 2895 Lichess Blitz) |
+| [TinyPawn Goliath](https://github.com/Xtardy/tinypawn) | 6.2M | 83.6% *(INT8)* | none (searchless) | d192 × 16L, ESP32-S3; David's distillation teacher |
+| [DeepMind Searchless](https://arxiv.org/abs/2402.04494) | 9M | 85.5% | none | Searchless Chess (270M variant ≈ 2895 Lichess Blitz) |
 
 Smaller still, by raw count alone: [Kern 0](https://brimkern.com/kern) (244K, and 69K Nano) reuses a single transformer block 6 times (weight-sharing), and [Maia-1900](https://github.com/CSSLab/maia-chess) (0.87M) targets human move prediction rather than best play. Neither reports a DeepMind 10k searchless score.
 
@@ -76,16 +76,16 @@ So **TinyPawn David (0.88M, 77.5%)** is currently the strongest sub-1M model on 
 
 - **Puzzle counts.** Mode C counts for v3, Flash and v4-full are 1,000-puzzle subsets. v2's is the full 10,000 (978 / 1,000 on that same subset with current kernels). Searchless baselines before the BF16 attention + INT8 head optimizations: Flash 74.56%, v3 77.76%, v2 80.65%.
 - **Hard-miss set.** 263 puzzles the champion originally missed, kept as a regression set (`regression/hard-misses263.csv`).
-- **Elo anchoring.** v3/Flash Elo comes from a fixed-node Stockfish 19 ladder anchored to the Blunder match — see `docs/v4-flashlite-2026-12-13.md`.
+- **Elo anchoring.** v3/Flash Elo comes from a fixed-node Stockfish 19 ladder anchored to the Blunder match; see `docs/v4-flashlite-2026-12-13.md`.
 - **Threads and time management.** With `Threads=4` and Smooth TM + smart pruning (see `docs/smooth-tm-smart-pruning-2026-12-14.md`), Flash reaches ~7,100 evals/s and beats baseline 4-thread v3 at equal `10+0.1` wall-clock by **+62.93 ± 30.21 Elo** (100.00% LOS, 240 games, `8moves_v3.pgn`).
-- **Searchless ladder.** v4-full's searchless SF-ladder MLE is 2157 (400 games, seed 42; v2 2150, v3 2102, Flash 1973 on the same protocol — see `docs/searchless-elo-2026-12-14.md`). Searchless head-to-head vs v2 is even within noise at 100 games.
-- **v5 data audit.** The audit found zero exact puzzle-line matches in the v4 training shards. Mirror augmentation could produce decision positions from 127 puzzles; the effect on v4 results is unknown. The v5 control filters both orientations when eligible — see [docs/v5-tactical-geometry-2026-12-15.md](docs/v5-tactical-geometry-2026-12-15.md#21-reproduce-the-control).
+- **Searchless ladder.** v4-full's searchless SF-ladder MLE is 2157 (400 games, seed 42; v2 2150, v3 2102, Flash 1973 on the same protocol; see `docs/searchless-elo-2026-12-14.md`). Searchless head-to-head vs v2 is even within noise at 100 games.
+- **v5 data audit.** The audit found zero exact puzzle-line matches in the v4 training shards. Mirror augmentation could produce decision positions from 127 puzzles; the effect on v4 results is unknown. The v5 control filters both orientations when eligible; see [docs/v5-tactical-geometry-2026-12-15.md](docs/v5-tactical-geometry-2026-12-15.md#21-reproduce-the-control).
 
 ## How it works
 
 [![Lily architecture](docs/img/architecture.svg)](docs/img/architecture.svg)
 
-**The model** is a transformer over the 64 squares with geometric attention bias and a bilinear policy head scoring all 4,096 from-to move pairs. Flash (dim 96 × 7 layers, 6 heads) picks the exact DeepMind solution in 74.3%–74.6% of puzzles from a single forward pass — sub-1M chess intelligence with zero search.
+**The model** is a transformer over the 64 squares with geometric attention bias and a bilinear policy head scoring all 4,096 from-to move pairs. Flash (dim 96 × 7 layers, 6 heads) picks the exact DeepMind solution in 74.3%–74.6% of puzzles from a single forward pass, sub-1M chess intelligence with zero search.
 
 [![How one Lily token is built](docs/img/tokens.svg)](docs/img/tokens.svg)
 
@@ -101,13 +101,13 @@ So **TinyPawn David (0.88M, 77.5%)** is currently the strongest sub-1M model on 
 
 ## The nets
 
-- **Flash v4 — the 0.74M model.** 742,795 parameters (dim 96 × 7 layers, 6 heads), 917 KiB on disk (~0.89 MB resident). Trained on 150M positions: Stockfish MultiPV plus an action-value slice, puzzles and self-play with exact canonical exclusions. At ~0.51 ms/eval (~1,950/s single-core, ~7,100/s on 4 threads) it solves hard tactics far better than v3 (90 vs 25 on the hard-miss set). Try it: `./target/release/uci --net=nets/lily_v4_flash.bin` — weights: [huggingface.co/vedant95/lily-v4-flash](https://huggingface.co/vedant95/lily-v4-flash) (SHA-256 in `nets/lily_v4_flash.bin.sha256`).
+- **Flash v4: the 0.74M model.** 742,795 parameters (dim 96 × 7 layers, 6 heads), 917 KiB on disk (~0.89 MB resident). Trained on 150M positions: Stockfish MultiPV plus an action-value slice, puzzles and self-play with exact canonical exclusions. At ~0.51 ms/eval (~1,950/s single-core, ~7,100/s on 4 threads) it solves hard tactics far better than v3 (90 vs 25 on the hard-miss set). Try it: `./target/release/uci --net=nets/lily_v4_flash.bin`. Weights: [huggingface.co/vedant95/lily-v4-flash](https://huggingface.co/vedant95/lily-v4-flash) (SHA-256 in `nets/lily_v4_flash.bin.sha256`).
 
-- **v4-full — candidate.** 2.75M parameters, dim 192 × 8 layers, mlp 1.5, trained 2026-12-14/15 on 250M positions with the audited Flash recipe (HF MultiPV≥3 + action-value contrast negatives + puzzles/self-play with exact canonical exclusions, negative-aware policy loss; see `docs/v4-flashlite-2026-12-13.md`, `docs/v4-readiness-2026-12-14.md`). Try it: `./target/release/uci --net=nets/lily_v4.bin` — weights: [huggingface.co/vedant95/lily-v4-full](https://huggingface.co/vedant95/lily-v4-full) (SHA-256 in `nets/lily_v4.bin.sha256`, see `nets/lily_v4.bin.provenance.txt`).
+- **v4-full (candidate).** 2.75M parameters, dim 192 × 8 layers, mlp 1.5, trained 2026-12-14/15 on 250M positions with the audited Flash recipe (HF MultiPV≥3 + action-value contrast negatives + puzzles/self-play with exact canonical exclusions, negative-aware policy loss; see `docs/v4-flashlite-2026-12-13.md`, `docs/v4-readiness-2026-12-14.md`). Try it: `./target/release/uci --net=nets/lily_v4.bin`. Weights: [huggingface.co/vedant95/lily-v4-full](https://huggingface.co/vedant95/lily-v4-full) (SHA-256 in `nets/lily_v4.bin.sha256`, see `nets/lily_v4.bin.provenance.txt`).
 
-- **v2 — champion (UCI default).** 8-layer, 3.16M-parameter transformer (dim 192 × 8) with geometric attention bias and a bilinear policy head over all 4,096 from-to pairs. Trained in one pass on Stockfish MultiPV evaluations with win-probability targets. Still the strongest Lily net in single-threaded games with search.
+- **v2 (champion, UCI default).** 8-layer, 3.16M-parameter transformer (dim 192 × 8) with geometric attention bias and a bilinear policy head over all 4,096 from-to pairs. Trained in one pass on Stockfish MultiPV evaluations with win-probability targets. Still the strongest Lily net in single-threaded games with search.
 
-- **v3 — experimental.** Same 3.16M size class as v2, with Dueling-Q and error heads built for Mode C. Kept as the reference point the smaller models are measured against.
+- **v3 (experimental).** Same 3.16M size class as v2, with Dueling-Q and error heads built for Mode C. Kept as the reference point the smaller models are measured against.
 
 ## Limits and next steps
 
@@ -130,10 +130,10 @@ Two open fronts:
 <details>
 <summary>Net files (published weights, provenance, checksums)</summary>
 
-- `nets/lily_v2.bin` — 3.16M champion net, UCI default; gitignored in-repo, published at [huggingface.co/vedant95/lily-v2](https://huggingface.co/vedant95/lily-v2), see `nets/lily_v2.bin.provenance.txt`
-- `nets/lily_v3.bin` — 3.16M experimental v3 net, local-only, see `nets/lily_v3.bin.provenance.txt`
-- `nets/lily_v4_flash.bin` — 0.74M (742,795-param) Flash v4 net; gitignored locally and published at [huggingface.co/vedant95/lily-v4-flash](https://huggingface.co/vedant95/lily-v4-flash), see `nets/lily_v4_flash.bin.provenance.txt`
-- `nets/lily_v4.bin` — 2.75M v4-full candidate net; gitignored in-repo, published at [huggingface.co/vedant95/lily-v4-full](https://huggingface.co/vedant95/lily-v4-full), see `nets/lily_v4.bin.provenance.txt`
+- `nets/lily_v2.bin`: 3.16M champion net, UCI default; gitignored in-repo, published at [huggingface.co/vedant95/lily-v2](https://huggingface.co/vedant95/lily-v2), see `nets/lily_v2.bin.provenance.txt`
+- `nets/lily_v3.bin`: 3.16M experimental v3 net, local-only, see `nets/lily_v3.bin.provenance.txt`
+- `nets/lily_v4_flash.bin`: 0.74M (742,795-param) Flash v4 net; gitignored locally and published at [huggingface.co/vedant95/lily-v4-flash](https://huggingface.co/vedant95/lily-v4-flash), see `nets/lily_v4_flash.bin.provenance.txt`
+- `nets/lily_v4.bin`: 2.75M v4-full candidate net; gitignored in-repo, published at [huggingface.co/vedant95/lily-v4-full](https://huggingface.co/vedant95/lily-v4-full), see `nets/lily_v4.bin.provenance.txt`
 
 </details>
 
@@ -141,10 +141,10 @@ Legacy training code and old nets were archived to `/mnt/data/LiNN-Archive-20261
 
 ## Credits
 
-- [Pawn](https://github.com/d3xvn/pawn) and [TinyPawn](https://github.com/Xtardy/tinypawn) — the small searchless-transformer lineage Lily is measured against.
+- [Pawn](https://github.com/d3xvn/pawn) and [TinyPawn](https://github.com/Xtardy/tinypawn): the small searchless-transformer lineage Lily is measured against.
 - DeepMind's 10,000-puzzle benchmark and [Searchless Chess](https://arxiv.org/abs/2402.04494).
-- Stockfish — MultiPV training labels, the fixed-node Elo ladder, and the live-play opponent.
-- `cozy-chess` — move-generation ground truth.
-- Figures in `docs/img/` are generated by `docs/img/make_figures.py` (plain SVG, no dependencies) — edit the script, not the SVGs.
+- Stockfish: MultiPV training labels, the fixed-node Elo ladder, and the live-play opponent.
+- `cozy-chess`: move-generation ground truth.
+- Figures in `docs/img/` are generated by `docs/img/make_figures.py` (plain SVG, no dependencies); edit the script, not the SVGs.
 
 License: MIT.

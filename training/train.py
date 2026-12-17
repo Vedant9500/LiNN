@@ -434,6 +434,53 @@ class AsyncGPURingLoaderV2:
         self.fds.clear()
 
 
+def cycle_boundaries(total_steps: int, cycles: int, hold_frac: float):
+    """Per-cycle (start, length, decay_start_local, decay_len, hold) for cyclic WSD.
+
+    Each cycle: constant LR, then linear decay over its final 25% (legacy formula
+    ``max(lr_min, 1 - frac)``), then — except after the last cycle — a low-LR hold
+    at ``lr_min``. ``cycles=1`` reproduces legacy WSD exactly (decay over the
+    final 25% of the run, no hold)."""
+    cycles = max(1, cycles)
+    base = total_steps // cycles
+    out = []
+    for c in range(cycles):
+        start = c * base
+        length = base if c < cycles - 1 else total_steps - start
+        hold = int(hold_frac * length) if c < cycles - 1 else 0
+        hold = min(hold, length // 4)
+        eff = length - hold
+        decay_start = int(0.75 * eff)
+        out.append((start, length, decay_start, max(1, eff - decay_start), hold))
+    return out
+
+
+def cycle_layout(step: int, total_steps: int, cycles: int, hold_frac: float,
+                 ramp_steps: int, lr_min: float):
+    """Cyclic-WSD state at ``step``: (lr_factor, cycle_idx, in_decay, decay_frac).
+
+    Cycles after the first ramp linearly from ``lr_min`` back to 1.0 over
+    ``ramp_steps`` (capped at a quarter of the constant phase so tiny smoke
+    runs still exercise the ramp). ``in_decay`` spans decay + hold."""
+    bounds = cycle_boundaries(total_steps, cycles, hold_frac)
+    c = 0
+    for i, (start, length, _, _, _) in enumerate(bounds):
+        if step >= start:
+            c = i
+    start, length, decay_start, decay_len, hold = bounds[c]
+    local = step - start
+    if local >= decay_start + decay_len:  # hold at lr_min
+        return lr_min, c, True, 1.0
+    if local >= decay_start:
+        frac = (local - decay_start) / decay_len
+        return max(lr_min, 1.0 - frac), c, True, min(1.0, frac)
+    if c > 0:
+        ramp = min(ramp_steps, max(1, decay_start // 4))
+        if local < ramp:
+            return lr_min + (1.0 - lr_min) * (local / ramp), c, False, 0.0
+    return 1.0, c, False, 0.0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", required=True)
@@ -480,6 +527,9 @@ def main():
     ap.add_argument("--puzzle-limit", type=int, default=2000)
     ap.add_argument("--ema-decay", type=float, default=0.995)
     ap.add_argument("--lr-min", type=float, default=0.05)
+    ap.add_argument("--lr-cycles", type=int, default=1, help="Cyclic WSD cycles: constant->decay repeated, reheating to max LR between cycles (1=legacy single WSD)")
+    ap.add_argument("--lr-cycle-hold-frac", type=float, default=0.05, help="Fraction of each non-final cycle held at lr-min after its decay")
+    ap.add_argument("--lr-cycle-ramp-steps", type=int, default=500, help="Steps to ramp lr-min -> max at the start of each cycle after the first")
     ap.add_argument("--tail-positions", type=int, default=0)
     ap.add_argument("--tail-lr-start", type=float, default=0.05)
     ap.add_argument("--resume", default=None)
@@ -544,9 +594,14 @@ def main():
     total_steps = max(1, args.positions // args.batch)
     warmup = min(500, max(1, total_steps // 10))
     decay_start = int(0.75 * total_steps)
+    if args.lr_cycles < 1:
+        raise ValueError("--lr-cycles must be >= 1")
+    cycle_bounds = cycle_boundaries(total_steps, args.lr_cycles, args.lr_cycle_hold_frac)
+    snapshot_steps = {start + length: c for c, (start, length, _, _, _) in enumerate(cycle_bounds[:-1])}
     print(
         f"train: dev={dev} files={len(train_files)} rows={total_rows:,} eff_rows={eff_rows:,} "
-        f"steps={total_steps:,} batch={args.batch} warmup={warmup} decay={decay_start}"
+        f"steps={total_steps:,} batch={args.batch} warmup={warmup} decay={decay_start} "
+        f"lr_cycles={args.lr_cycles} cycle_bounds={cycle_bounds if args.lr_cycles > 1 else 'single'}"
     )
 
     cfg = PawnV3Config(
@@ -603,6 +658,7 @@ def main():
                                  weight_decay=0.0, fused=(dev == "cuda"))
 
     ema_sd: dict[str, torch.Tensor] | None = None
+    ema_cycle = -1
     start_step = 0
     best_val = float("inf")
     loader_state = {"pass": 0, "cursor": 0, "batch": 0, "ring": 0}
@@ -617,6 +673,7 @@ def main():
         best_val = float(ckpt.get("best_val", best_val))
         loader_state = ckpt.get("loader", loader_state)
         ema_sd = {k: v.to(dev) for k, v in ckpt["ema_sd"].items()} if "ema_sd" in ckpt else None
+        ema_cycle = int(ckpt.get("ema_cycle", -1))
         print(f"resumed at step {start_step}, best_val={best_val:.4f}")
 
     is_tail = args.tail_positions > 0
@@ -632,16 +689,17 @@ def main():
             return max(args.lr_min, args.tail_lr_start * (1.0 - frac))
         if s < warmup:
             return (s + 1) / warmup
-        if s < decay_start:
-            return 1.0
-        return max(args.lr_min, 1.0 - (s - decay_start) / max(1, total_steps - decay_start))
+        f, _, _, _ = cycle_layout(s, total_steps, args.lr_cycles,
+                                  args.lr_cycle_hold_frac, args.lr_cycle_ramp_steps, args.lr_min)
+        return f
 
     def aux_weight(s: int) -> float:
         if is_tail:
             return 0.01
-        if s < decay_start:
+        _, _, in_decay, frac = cycle_layout(s, total_steps, args.lr_cycles,
+                                            args.lr_cycle_hold_frac, args.lr_cycle_ramp_steps, args.lr_min)
+        if not in_decay:
             return 0.08
-        frac = min(1.0, (s - decay_start) / max(1, total_steps - decay_start))
         return 0.08 - 0.07 * frac
 
     def set_lrs(s: int):
@@ -740,6 +798,7 @@ def main():
         payload_extra = {
             **provenance,
             "step": step,
+            "ema_cycle": ema_cycle,
             "best_val": best_val,
             "opt_muon": opt_muon.state_dict(),
             "opt_adam": opt_adam.state_dict(),
@@ -838,15 +897,33 @@ def main():
             opt_muon.step()
             opt_adam.step()
 
-            # EMA over final 25% WSD cooldown tail
-            if step >= decay_start:
+            # EMA over each cycle's decay phase (final 25% for legacy single-cycle WSD).
+            # Resets at every cycle's decay start; the pre-reheat EMA is snapshotted
+            # to ema_cycle{c}.pt at the cycle boundary so reheating cannot pollute it.
+            if is_tail:
+                ema_cyc, in_ema_window = 0, step >= decay_start
+            else:
+                _, ema_cyc, in_ema_window, _ = cycle_layout(
+                    step, total_steps, args.lr_cycles,
+                    args.lr_cycle_hold_frac, args.lr_cycle_ramp_steps, args.lr_min)
+            if in_ema_window:
                 with torch.no_grad():
-                    if ema_sd is None:
+                    if ema_sd is None or ema_cycle != ema_cyc:
                         ema_sd = {k: v.detach().clone() for k, v in model.state_dict().items()}
+                        ema_cycle = ema_cyc
                     else:
                         d = args.ema_decay
                         for k, v in model.state_dict().items():
                             ema_sd[k].mul_(d).add_(v.detach(), alpha=1.0 - d)
+
+            if not is_tail and (step + 1) in snapshot_steps and ema_sd is not None:
+                cyc_done = snapshot_steps[step + 1]
+                snap_model = PawnV3Transformer(copy.copy(cfg), use_triton_attn=not args.no_triton).to(dev)
+                snap_model.load_state_dict(ema_sd)
+                snap_path = os.path.join(args.out, f"ema_cycle{cyc_done}.pt")
+                save_v3_checkpoint(snap_model, snap_path, {**provenance, "step": step + 1, "cycle": cyc_done})
+                print(f"[cycle {cyc_done}] EMA snapshot saved to {snap_path} at step {step + 1}", flush=True)
+                del snap_model
 
             if thermal is not None:
                 thermal.check(step)

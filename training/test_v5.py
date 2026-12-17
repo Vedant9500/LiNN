@@ -538,5 +538,54 @@ class DistillationTests(unittest.TestCase):
             self.assertTrue((fwd_mm["retained_mass"] > 0.99).all())
 
 
+class LrCycleTests(unittest.TestCase):
+    """Cyclic WSD layout: cycles=1 must reproduce legacy WSD; cycles>1 reheats."""
+
+    def test_single_cycle_matches_legacy_wsd(self):
+        from train import cycle_layout
+
+        for total in (9765, 39062, 1000):
+            decay_start = int(0.75 * total)
+            for s in range(0, total, 37):
+                f, c, in_decay, frac = cycle_layout(s, total, 1, 0.05, 500, 0.05)
+                legacy = 1.0 if s < decay_start else max(0.05, 1.0 - (s - decay_start) / max(1, total - decay_start))
+                self.assertAlmostEqual(f, legacy, places=12)
+                self.assertEqual(c, 0)
+                self.assertEqual(in_decay, s >= decay_start)
+
+    def test_two_cycles_decay_hold_and_reheat(self):
+        from train import cycle_boundaries, cycle_layout
+
+        total, cycles = 39062, 2
+        bounds = cycle_boundaries(total, cycles, 0.05)
+        self.assertEqual(len(bounds), 2)
+        (s0, l0, d0, dl0, h0), (s1, l1, d1, dl1, h1) = bounds
+        self.assertEqual((s1, h1), (l0, 0))
+        self.assertGreater(h0, 0)
+        # Cycle 0 decays to lr_min and holds there until the boundary.
+        f_end0, c0, in0, _ = cycle_layout(s0 + l0 - 1, total, cycles, 0.05, 500, 0.05)
+        self.assertEqual((c0, f_end0), (0, 0.05))
+        self.assertTrue(in0)
+        # Reheat: cycle 1 starts at lr_min and ramps back toward 1.0.
+        f_start1, c1, _, _ = cycle_layout(s1, total, cycles, 0.05, 500, 0.05)
+        f_ramp, _, _, _ = cycle_layout(s1 + 250, total, cycles, 0.05, 500, 0.05)
+        f_plateau, _, in_p, _ = cycle_layout(s1 + d1 - 1, total, cycles, 0.05, 500, 0.05)
+        self.assertEqual((c1, f_start1), (1, 0.05))
+        self.assertTrue(0.05 < f_ramp < 1.0)
+        self.assertEqual((f_plateau, in_p), (1.0, False))
+        # Final step decays to lr_min inside cycle 1 decay.
+        f_last, c_last, in_last, frac_last = cycle_layout(total - 1, total, cycles, 0.05, 500, 0.05)
+        self.assertEqual((c_last, f_last), (1, 0.05))
+        self.assertTrue(in_last)
+        # Last loop step is total-1, one step before frac reaches 1.0.
+        self.assertAlmostEqual(frac_last, (dl1 - 1) / dl1, places=12)
+        # Disabling cycles (the pre-change behavior) never reheats: this is the
+        # regression guard — forcing cycles=1 must fail the reheat assertions above.
+        f_no_reheat, c_no, _, _ = cycle_layout(s1, total, 1, 0.05, 500, 0.05)
+        self.assertEqual(c_no, 0)
+        self.assertEqual(f_no_reheat, 1.0)  # legacy still plateauing at max LR
+        self.assertNotEqual(f_no_reheat, f_start1)  # cycles=2 reheated to lr_min
+
+
 if __name__ == "__main__":
     unittest.main()

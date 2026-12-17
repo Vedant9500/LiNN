@@ -118,6 +118,52 @@ class GeometryTables(nn.Module):
         self.register_buffer("oppcap_m", build_leaper_mask([(-1, -1), (-1, 1)]), persistent=False)
         self.register_buffer("sq_r", torch.arange(64, dtype=torch.long) // 8, persistent=False)
         self.register_buffer("sq_f", torch.arange(64, dtype=torch.long) % 8, persistent=False)
+        # Bitboard popcount LOS tables (int64 bit patterns; bit 63 sign is fine
+        # for AND/popcount): between_mask[i, j] has bits of squares strictly
+        # between i and j when i, j share a ray, else 0.
+        import numpy as _np
+
+        between = _np.zeros((64, 64), dtype=_np.uint64)
+        orth_m = _np.zeros((64, 64), dtype=bool)
+        diag_m = _np.zeros((64, 64), dtype=bool)
+        for i in range(64):
+            ri, ci = divmod(i, 8)
+            for j in range(64):
+                if i == j:
+                    continue
+                rj, cj = divmod(j, 8)
+                dr, dc = rj - ri, cj - ci
+                if dr == 0 or dc == 0:
+                    orth_m[i, j] = True
+                elif abs(dr) == abs(dc):
+                    diag_m[i, j] = True
+                else:
+                    continue
+                step_r = (dr > 0) - (dr < 0)
+                step_c = (dc > 0) - (dc < 0)
+                dist = max(abs(dr), abs(dc))
+                bits = _np.uint64(0)
+                for k in range(1, dist):
+                    bits |= _np.uint64(1) << _np.uint64((ri + step_r * k) * 8 + (ci + step_c * k))
+                between[i, j] = bits
+        self.register_buffer("between_mask", torch.from_numpy(between.astype(_np.int64)), persistent=False)
+        self.register_buffer("orth_mask_buf", torch.from_numpy(orth_m), persistent=False)
+        self.register_buffer("diag_mask_buf", torch.from_numpy(diag_m), persistent=False)
+        self.register_buffer("sq_pow2", torch.tensor(1, dtype=torch.int64) << torch.arange(64), persistent=False)
+        self.register_buffer(
+            "popcount_lut", torch.tensor([bin(x).count("1") for x in range(256)], dtype=torch.int64),
+            persistent=False,
+        )
+        self.register_buffer("knight_b", self.knight_m > 0, persistent=False)
+        self.register_buffer("king_b", self.king_m > 0, persistent=False)
+        self.register_buffer("owncap_b", self.owncap_m > 0, persistent=False)
+        self.register_buffer("oppcap_b", self.oppcap_m > 0, persistent=False)
+
+
+def _popcount64(x: torch.Tensor, lut: torch.Tensor) -> torch.Tensor:
+    """Popcount of int64 bit patterns via byte LUT: `(...,)` int64 -> `(...,)` int64 in [0, 64]."""
+    b = x.contiguous().view(torch.uint8).reshape(*x.shape, 8)
+    return lut[b.long()].sum(-1)
 
 
 def compute_los_channels(
@@ -125,34 +171,24 @@ def compute_los_channels(
     tables: GeometryTables,
     need_n2: bool = False,
 ) -> dict[str, torch.Tensor]:
-    """Compute LOS/x-ray `(B, 64, 64)` float32 maps from STM-canonical `boards` `(B, 64)`."""
-    B = boards.shape[0]
-    dev = boards.device
-    occ = torch.cat([boards != 0, torch.ones((B, 1), dtype=torch.bool, device=dev)], dim=1)
-    o = occ[:, tables.rays].to(torch.int8)
-    before = torch.cumsum(o, dim=-1, dtype=torch.int8) - o  # (B, 64, 8, 7)
-    valid = tables.valid_rays
+    """Compute LOS/x-ray `(B, 64, 64)` bool maps from STM-canonical `boards` `(B, 64)`.
 
-    cats = [((before == 0) & valid), ((before == 1) & valid)]
-    if need_n2:
-        cats.append((before >= 2) & valid)
-    n_cats = len(cats)
-    # Stack (B, n_cats, 64, 8, 7) -> single scatter into (B, 2 * n_cats, 64 * 65)
-    vis = torch.stack(cats, dim=1).float()  # (B, n_cats, 64, 8, 7)
-    out = torch.zeros((B, 2 * n_cats, 64 * 65), device=dev, dtype=torch.float32)
-    out[:, 0::2, tables.flat_orth] = vis[:, :, :, 0:4, :].reshape(B, n_cats, -1)
-    out[:, 1::2, tables.flat_diag] = vis[:, :, :, 4:8, :].reshape(B, n_cats, -1)
-    out = out.view(B, 2 * n_cats, 64, 65)[..., :64]
-
+    Blocker count between i and j is `popcount(occ_bitboard & between_mask[i, j])`
+    (exact integer math, identical categories to the ray-walk definition); no
+    gather/scatter, so the whole computation fuses under torch.compile."""
+    occ_bb = ((boards != 0).to(torch.int64) * tables.sq_pow2).sum(1)  # (B,) disjoint bits
+    cnt = _popcount64(occ_bb[:, None, None] & tables.between_mask[None], tables.popcount_lut)
+    orth = tables.orth_mask_buf
+    diag = tables.diag_mask_buf
     res = {
-        "los_orth0": out[:, 0],
-        "los_diag0": out[:, 1],
-        "los_orth1": out[:, 2],
-        "los_diag1": out[:, 3],
+        "los_orth0": orth & (cnt == 0),
+        "los_diag0": diag & (cnt == 0),
+        "los_orth1": orth & (cnt == 1),
+        "los_diag1": diag & (cnt == 1),
     }
     if need_n2:
-        res["los_orth2"] = out[:, 4]
-        res["los_diag2"] = out[:, 5]
+        res["los_orth2"] = orth & (cnt >= 2)
+        res["los_diag2"] = diag & (cnt >= 2)
     return res
 
 
@@ -162,22 +198,24 @@ def compute_attack_matrix(
     los_diag0: torch.Tensor,
     tables: GeometryTables,
 ) -> torch.Tensor:
-    """Compute `(B, 64, 64)` `att[i, j] = 1` iff piece on `i` geometrically attacks `j`."""
+    """Compute `(B, 64, 64)` bool `att[i, j]` iff piece on `i` geometrically attacks `j`.
+
+    `los_orth0`/`los_diag0` are bool maps from `compute_los_channels`."""
     has = boards > 0
     typ = (boards - 1) % 6  # 0=P, 1=N, 2=B, 3=R, 4=Q, 5=K (when has)
-    rq = (((typ == 3) | (typ == 4)) & has).float().unsqueeze(-1)
-    bq = (((typ == 2) | (typ == 4)) & has).float().unsqueeze(-1)
-    kn = ((typ == 1) & has).float().unsqueeze(-1)
-    kg = ((typ == 5) & has).float().unsqueeze(-1)
-    op = (boards == 1).float().unsqueeze(-1)
-    ep = (boards == 7).float().unsqueeze(-1)
+    rq = (((typ == 3) | (typ == 4)) & has).unsqueeze(-1)
+    bq = (((typ == 2) | (typ == 4)) & has).unsqueeze(-1)
+    kn = ((typ == 1) & has).unsqueeze(-1)
+    kg = ((typ == 5) & has).unsqueeze(-1)
+    op = (boards == 1).unsqueeze(-1)
+    ep = (boards == 7).unsqueeze(-1)
     return (
-        los_orth0 * rq
-        + los_diag0 * bq
-        + tables.knight_m * kn
-        + tables.king_m * kg
-        + tables.owncap_m * op
-        + tables.oppcap_m * ep
+        (los_orth0 & rq)
+        | (los_diag0 & bq)
+        | (tables.knight_b & kn)
+        | (tables.king_b & kg)
+        | (tables.owncap_b & op)
+        | (tables.oppcap_b & ep)
     )
 
 
@@ -185,8 +223,12 @@ def compute_geo_maps(
     boards: torch.Tensor,
     channels: tuple[str, ...],
     tables: GeometryTables,
+    dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    """Compute `(B, len(channels), 64, 64)` float32 geometry bias maps."""
+    """Compute `(B, len(channels), 64, 64)` geometry bias maps in `dtype`.
+
+    Maps are built as bool (exact 0/1) and cast once at the end, so requesting
+    bf16 avoids materializing fp32 intermediates entirely."""
     ch_set = set(channels)
     need_n2 = ("los_orth2" in ch_set) or ("los_diag2" in ch_set)
     maps = compute_los_channels(boards, tables, need_n2=need_n2)
@@ -198,15 +240,15 @@ def compute_geo_maps(
             maps["att_t"] = att.transpose(-1, -2)
 
     if ("king_ray_own" in ch_set) or ("king_ray_opp" in ch_set):
-        xray1 = maps["los_orth1"] + maps["los_diag1"]
+        xray1 = maps["los_orth1"] | maps["los_diag1"]
         if "king_ray_own" in ch_set:
-            is_ok = (boards == 6).float()
-            maps["king_ray_own"] = xray1 * (is_ok[:, :, None] + is_ok[:, None, :]).clamp_max(1.0)
+            is_ok = boards == 6
+            maps["king_ray_own"] = xray1 & (is_ok[:, :, None] | is_ok[:, None, :])
         if "king_ray_opp" in ch_set:
-            is_ek = (boards == 12).float()
-            maps["king_ray_opp"] = xray1 * (is_ek[:, :, None] + is_ek[:, None, :]).clamp_max(1.0)
+            is_ek = boards == 12
+            maps["king_ray_opp"] = xray1 & (is_ek[:, :, None] | is_ek[:, None, :])
 
-    return torch.stack([maps[c] for c in channels], dim=1)
+    return torch.stack([maps[c] for c in channels], dim=1).to(dtype)
 
 
 def compute_king_rel_indices(

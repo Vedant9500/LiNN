@@ -413,12 +413,12 @@ class PawnV3Transformer(nn.Module):
         x = self._embed_inputs(boards, aux, masks=masks)
         x = torch.cat([x, self.think.unsqueeze(0).expand(B, -1, -1)], dim=1)
         use_bf16 = self.cfg.backbone_bf16 and x.device.type == "cuda"
-        geo_maps = compute_geo_maps(boards, self.geo_channels, self.geo_tables) \
-            if self.geo_channels else None
+        geo_maps = compute_geo_maps(
+            boards, self.geo_channels, self.geo_tables,
+            dtype=torch.bfloat16 if use_bf16 else torch.float32,
+        ) if self.geo_channels else None
         if geo_maps is not None:
             geo_maps = geo_maps.reshape(B, len(self.geo_channels), 64 * 64)
-            if use_bf16:
-                geo_maps = geo_maps.bfloat16()
         tpl_wb = (self.templates.weight[self.rel_idx], self.templates.bias[self.rel_idx]) \
             if (self.templates is not None and self.rel_idx is not None) else None
 

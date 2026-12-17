@@ -587,5 +587,88 @@ class LrCycleTests(unittest.TestCase):
         self.assertNotEqual(f_no_reheat, f_start1)  # cycles=2 reheated to lr_min
 
 
+class GeoPopcountTests(unittest.TestCase):
+    """Popcount LOS/attack maps must match an independent ray-walk reference exactly."""
+
+    @staticmethod
+    def _reference(boards_np, tables):
+        B = boards_np.shape[0]
+        out = {name: np.zeros((B, 64, 64), dtype=bool) for name in GEO_CHANNELS}
+        knight = tables.knight_m.cpu().numpy() > 0
+        king = tables.king_m.cpu().numpy() > 0
+        owncap = tables.owncap_m.cpu().numpy() > 0
+        oppcap = tables.oppcap_m.cpu().numpy() > 0
+        for b in range(B):
+            tok = boards_np[b]
+            occ = tok != 0
+            for i in range(64):
+                ri, ci = divmod(i, 8)
+                for j in range(64):
+                    if i == j:
+                        continue
+                    rj, cj = divmod(j, 8)
+                    dr, dc = rj - ri, cj - ci
+                    orth = dr == 0 or dc == 0
+                    diag = abs(dr) == abs(dc)
+                    if not (orth or diag):
+                        continue
+                    sr = (dr > 0) - (dr < 0)
+                    sc = (dc > 0) - (dc < 0)
+                    cnt = 0
+                    for k in range(1, max(abs(dr), abs(dc))):
+                        if occ[(ri + sr * k) * 8 + (ci + sc * k)]:
+                            cnt += 1
+                    pre = "los_orth" if orth else "los_diag"
+                    out[f"{pre}0" if cnt == 0 else f"{pre}1" if cnt == 1 else f"{pre}2"][b, i, j] = True
+                    t = int(tok[i])
+                    typ = (t - 1) % 6 if t > 0 else -1
+                    is_att = (
+                        (orth and cnt == 0 and typ in (3, 4))
+                        or (diag and cnt == 0 and typ in (2, 4))
+                    )
+                    out["att"][b, i, j] = bool(is_att)
+                # leapers (static tables define the offsets)
+                t = int(tok[i])
+                if t > 0:
+                    typ = (t - 1) % 6
+                    if typ == 1:
+                        out["att"][b, i] |= knight[i]
+                    elif typ == 5:
+                        out["att"][b, i] |= king[i]
+                    if t == 1:
+                        out["att"][b, i] |= owncap[i]
+                    elif t == 7:
+                        out["att"][b, i] |= oppcap[i]
+            out["att_t"][b] = out["att"][b].T
+            xray1 = out["los_orth1"][b] | out["los_diag1"][b]
+            for name, ktok in (("king_ray_own", 6), ("king_ray_opp", 12)):
+                is_k = tok == ktok
+                out[name][b] = xray1 & (is_k[:, None] | is_k[None, :])
+        return out
+
+    def test_popcount_maps_match_reference(self):
+        from geometry import compute_geo_maps
+
+        rng = np.random.default_rng(7)
+        boards_np = rng.integers(0, 13, size=(5, 64))
+        # Guarantee kings present so king_ray channels are exercised.
+        boards_np[:, 0] = 6
+        boards_np[:, 63] = 12
+        tables = GeometryTables()
+        ref = self._reference(boards_np, tables)
+        got = compute_geo_maps(torch.from_numpy(boards_np), GEO_CHANNELS, tables)
+        self.assertEqual(got.dtype, torch.float32)
+        for ci, name in enumerate(GEO_CHANNELS):
+            self.assertTrue(
+                np.array_equal(got[:, ci].numpy() > 0, ref[name]),
+                f"channel {name} mismatch",
+            )
+        got_bf16 = compute_geo_maps(
+            torch.from_numpy(boards_np), GEO_CHANNELS, tables, dtype=torch.bfloat16
+        )
+        self.assertEqual(got_bf16.dtype, torch.bfloat16)
+        self.assertTrue(torch.equal(got_bf16.float(), got))
+
+
 if __name__ == "__main__":
     unittest.main()

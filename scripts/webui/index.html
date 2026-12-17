@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
   <title>Stockfish 19 vs Lily — live</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>♞</text></svg>">
   <link rel="stylesheet" href="/style.css">
@@ -13,45 +14,63 @@
     <div class="wrap header-inner">
       <div class="title-group">
         <h1 id="title">Stockfish 19 <span class="vs">vs</span> Lily</h1>
-        <span class="pill" id="statuspill">idle</span>
+        <span class="pill" id="statuspill" aria-live="polite">idle</span>
         <span class="pill" id="clockpill">10+0</span>
-        <span class="pill" id="elapsedpill">⏱ 0:00.0</span>
+        <span class="pill" id="elapsedpill">0:00.0</span>
       </div>
       <div class="actions">
-        <button id="settingsbtn" title="Game settings">⚙ Settings</button>
-        <button id="livebtn" disabled>● live</button>
+        <button id="settingsbtn" title="Game settings" aria-expanded="false" aria-controls="settingspanel" aria-haspopup="dialog"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>Settings</button>
+        <button id="livebtn" disabled><span class="livedot" aria-hidden="true"></span>Live</button>
         <button id="stopbtn" disabled>Stop</button>
         <button id="startbtn" class="primary">Start game</button>
       </div>
-    <div class="settings card" id="settingspanel" hidden>
+    <div class="settings card" id="settingspanel" hidden role="dialog" aria-label="Game settings">
       <div class="settings-head">
         <div>
-          <h2>⚙ Settings</h2>
+          <h2>Settings</h2>
           <div class="snote">Game clock · search mode · per-move limits · opening — applied on next Start (restart the game after changing)</div>
         </div>
-        <button id="settingsclose" title="Close settings (Esc)">✕</button>
+        <button id="settingsclose" title="Close settings (Esc)" aria-label="Close settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
-      <div class="sgrid">
-        <label>Clock minutes<input id="set_clock_min" type="number" step="0.5" min="0.25" max="120"></label>
-        <label>Increment sec<input id="set_inc_sec" type="number" step="1" min="0" max="120"></label>
-        <label>Lily color<select id="set_lily_color"><option value="w">White</option><option value="b">Black</option></select></label>
-        <label>Lily net<select id="set_lily_net"><option value="lily_v3.bin">lily_v3.bin</option><option value="lily_v2.bin">lily_v2.bin (champion)</option><option value="lily_v4_flash.bin">lily_v4_flash.bin (flash)</option></select></label>
-        <label>Lily threads<select id="set_lily_threads"><option value="1">1 (classic)</option><option value="2">2</option><option value="4">4 (recommended)</option><option value="8">8</option></select></label>
-        <label>Lily search<select id="set_search_mode"><option value="c">Mode C (PUCT)</option><option value="d">Mode D (student AB)</option><option value="ab">AB</option></select></label>
-        <label>Mode C backup<select id="set_recursive_mode"><option value="b0">recursive β0 (default)</option><option value="b6">recursive β6</option><option value="off">classic mean</option></select></label>
-        <label>Clock TM<select id="set_clock_tm"><option value="smooth16">Smooth TM 1.6 (default)</option><option value="smooth13">Smooth TM 1.3</option><option value="smooth10">Smooth TM 1.0</option><option value="off">classic (off)</option></select></label>
-        <label>Mode D node cap<input id="set_d_nodes" type="number" step="50000" min="1000"></label>
-        <label>Lily per-move limit<select id="set_lily_limit_mode"><option value="clock">clock</option><option value="nodes">nodes</option><option value="depth">depth</option><option value="movetime">movetime ms</option></select></label>
-        <label>Lily limit value<input id="set_lily_limit_value" type="number" min="1"></label>
-        <label>SF per-move limit<select id="set_sf_limit_mode"><option value="clock">clock</option><option value="nodes">nodes</option><option value="depth">depth</option><option value="movetime">movetime ms</option></select></label>
-        <label>SF limit value<input id="set_sf_limit_value" type="number" min="1"></label>
-        <label>SF threads<input id="set_sf_threads" type="number" min="1" max="16"></label>
-        <label>SF hash MB<input id="set_sf_hash" type="number" min="1" max="1024"></label>
-        <label>Opening plies<input id="set_opening_plies" type="number" min="0" max="30"></label>
-        <label>Opening seed (blank = random)<input id="set_opening_seed" type="number"></label>
-        <label>Opening window cp<input id="set_opening_window_cp" type="number" min="0" max="500"></label>
-        <label>Max plies (0 = unlimited)<input id="set_max_plies" type="number" min="0" max="400"></label>
-      </div>
+      <fieldset class="sgroup">
+        <legend>Game clock &amp; result</legend>
+        <div class="sgrid">
+          <label>Clock minutes<input id="set_clock_min" type="number" step="0.5" min="0.25" max="120"></label>
+          <label>Increment sec<input id="set_inc_sec" type="number" step="1" min="0" max="120"></label>
+          <label>Lily color<select id="set_lily_color"><option value="w">White</option><option value="b">Black</option></select></label>
+          <label>Max plies (0 = unlimited)<input id="set_max_plies" type="number" min="0" max="400"></label>
+        </div>
+      </fieldset>
+      <fieldset class="sgroup">
+        <legend>Lily</legend>
+        <div class="sgrid">
+          <label>Lily net<select id="set_lily_net"><option value="lily_v3.bin">lily_v3.bin</option><option value="lily_v2.bin">lily_v2.bin (champion)</option><option value="lily_v4_flash.bin">lily_v4_flash.bin (flash)</option></select></label>
+          <label>Lily threads<select id="set_lily_threads"><option value="1">1 (classic)</option><option value="2">2</option><option value="4">4 (recommended)</option><option value="8">8</option></select></label>
+          <label>Lily search<select id="set_search_mode"><option value="c">Mode C (PUCT)</option><option value="d">Mode D (student AB)</option><option value="ab">AB</option></select></label>
+          <label>Mode C backup<select id="set_recursive_mode"><option value="b0">recursive β0 (default)</option><option value="b6">recursive β6</option><option value="off">classic mean</option></select></label>
+          <label>Clock TM<select id="set_clock_tm"><option value="smooth16">Smooth TM 1.6 (default)</option><option value="smooth13">Smooth TM 1.3</option><option value="smooth10">Smooth TM 1.0</option><option value="off">classic (off)</option></select></label>
+          <label>Mode D node cap<input id="set_d_nodes" type="number" step="50000" min="1000"></label>
+          <label>Lily per-move limit<select id="set_lily_limit_mode"><option value="clock">clock</option><option value="nodes">nodes</option><option value="depth">depth</option><option value="movetime">movetime ms</option></select></label>
+          <label>Lily limit value<input id="set_lily_limit_value" type="number" min="1"></label>
+        </div>
+      </fieldset>
+      <fieldset class="sgroup">
+        <legend>Stockfish</legend>
+        <div class="sgrid">
+          <label>SF per-move limit<select id="set_sf_limit_mode"><option value="clock">clock</option><option value="nodes">nodes</option><option value="depth">depth</option><option value="movetime">movetime ms</option></select></label>
+          <label>SF limit value<input id="set_sf_limit_value" type="number" min="1"></label>
+          <label>SF threads<input id="set_sf_threads" type="number" min="1" max="16"></label>
+          <label>SF hash MB<input id="set_sf_hash" type="number" min="1" max="1024"></label>
+        </div>
+      </fieldset>
+      <fieldset class="sgroup">
+        <legend>Opening</legend>
+        <div class="sgrid">
+          <label>Opening plies<input id="set_opening_plies" type="number" min="0" max="30"></label>
+          <label>Opening seed (blank = random)<input id="set_opening_seed" type="number"></label>
+          <label>Opening window cp<input id="set_opening_window_cp" type="number" min="0" max="500"></label>
+        </div>
+      </fieldset>
       <div class="settings-actions">
         <button id="applysettings" class="primary">Apply settings</button>
         <span class="snote" id="settingsnote">Fixed limits send <code>go nodes/depth/movetime</code> with the value in that unit (milliseconds for movetime). Engines respawn with these options on the next Start; a running game is unaffected.</span>
@@ -62,7 +81,7 @@
   </header>
 
   <div class="wrap">
-    <div id="resultbar"></div>
+    <div id="resultbar" role="status" aria-live="polite"></div>
 
 
 
@@ -70,14 +89,22 @@
       <section class="boardcol">
         <div class="playerbar" id="clockb"><span class="pname" id="bhwho">Black</span><span class="clockt" id="tb">10:00.0</span></div>
         <div class="boardwrap" id="boardwrap">
-          <div class="evalbar" title="Evaluation (White perspective)"><div class="w" id="evalfill" style="height:50%"></div><div class="mid"></div></div>
-          <div class="board" id="board"></div>
+          <div class="evalbar" title="Evaluation (White perspective)"><div class="w" id="evalfill"></div><div class="mid"></div></div>
+          <div class="board" id="board" role="img" aria-label="Chessboard"></div>
+        </div>
+        <div id="viewbar">
+          <span id="viewtext" aria-live="polite"></span>
+          <span class="viewbtns">
+            <button id="prevbtn" type="button" aria-label="Previous move (Left arrow)" title="Previous move (←)">‹</button>
+            <button id="nextbtn" type="button" aria-label="Next move (Right arrow)" title="Next move (→)">›</button>
+            <button id="viewlive" type="button" hidden>Go live</button>
+          </span>
         </div>
         <div class="playerbar" id="clockw"><span class="pname" id="whowho">White</span><span class="clockt" id="tw">10:00.0</span></div>
         <div id="matline"></div>
         <div class="graphcard" id="graphcard">
-          <div class="cardlabel">Evaluation <span>(White perspective, ±1000 cp)</span></div>
-          <svg class="graph" id="graph" viewBox="0 0 600 90" preserveAspectRatio="none"></svg>
+          <div class="cardlabel evalhead"><span>Evaluation <span>(White perspective, ±1000 cp)</span></span><span id="evalnum" aria-hidden="true">—</span></div>
+          <svg class="graph" id="graph" viewBox="0 0 600 90" role="img" aria-label="Evaluation graph"></svg>
         </div>
       </section>
 

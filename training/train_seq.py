@@ -43,6 +43,10 @@ def main():
     ap.add_argument("--lr-min-frac", type=float, default=0.05)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--no-compile", action="store_true")
+    ap.add_argument("--ckpt-every", type=int, default=2000,
+                    help="eval-compatible checkpoint + resume state every N steps (0=off)")
+    ap.add_argument("--resume", default="",
+                    help="resume from <out>.resume.pt written by --ckpt-every")
     args = ap.parse_args()
     if args.history_moves > 12:
         sys.exit(f"--history-moves {args.history_moves} > 12 stored slots; rejected")
@@ -75,6 +79,42 @@ def main():
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95),
                               weight_decay=0.0, fused=(dev == "cuda"))
     steps_total = (n + args.batch - 1) // args.batch
+
+    def raw_model():
+        return model._orig_mod if hasattr(model, "_orig_mod") else model
+
+    start_step = 0
+    if args.resume:
+        # Local file we wrote ourselves; optimizer state needs full unpickle.
+        st = torch.load(args.resume, map_location="cpu", weights_only=False)
+        if st["history_moves"] != args.history_moves or \
+                st["history_mode"] != (args.history_mode if args.history_moves else "none"):
+            sys.exit("resume state history setup != args; refusing to mix arms")
+        raw_model().load_state_dict(st["sd"])
+        opt.load_state_dict(st["opt"])
+        start_step = int(st["step"])
+        if not 0 < start_step < steps_total:
+            sys.exit(f"resume step {start_step} out of range (total {steps_total})")
+        print(f"resumed at step {start_step} from {args.resume}", flush=True)
+        del st
+
+    def save_periodic(completed):
+        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+        ckpt = f"{args.out}.step{completed}.pt"
+        # save_v3_checkpoint copies each tensor to CPU; live model stays on GPU.
+        save_v3_checkpoint(raw_model(), ckpt + ".tmp",
+                           extra={"pilot": "seq-history" if args.history_moves else "seq-nohist",
+                                  "history_mode": args.history_mode if args.history_moves else "none",
+                                  "train_rows": int(n), "step": completed})
+        os.replace(ckpt + ".tmp", ckpt)
+        resume = f"{args.out}.resume.pt"
+        torch.save({"sd": {k: v.detach().cpu() for k, v in raw_model().state_dict().items()},
+                    "opt": opt.state_dict(), "step": completed,
+                    "history_moves": args.history_moves,
+                    "history_mode": args.history_mode if args.history_moves else "none"},
+                   resume + ".tmp")
+        os.replace(resume + ".tmp", resume)
+        print(f"checkpoint step {completed}: {ckpt} (+resume)", flush=True)
     warmup = 200
 
     def lr_at(step):
@@ -112,7 +152,7 @@ def main():
     model.train()
     t0 = time.time()
     run_pol = run_val = 0.0
-    for step in range(steps_total):
+    for step in range(start_step, steps_total):
         for g in opt.param_groups:
             g["lr"] = lr_at(step)
         idx = torch.from_numpy(order[step * args.batch:(step + 1) * args.batch]).to(dev)
@@ -146,8 +186,11 @@ def main():
                   f"ho_top1={float(acc):.4f} {((step+1)*args.batch)/el:.0f} pos/s "
                   f"junc={thermal.last_mem}C pauses={thermal.pause_events}", flush=True)
             run_pol = run_val = 0.0
+            if args.ckpt_every and (step + 1) % args.ckpt_every == 0 \
+                    and step + 1 < steps_total:
+                save_periodic(step + 1)
 
-    raw = model._orig_mod if hasattr(model, "_orig_mod") else model
+    raw = raw_model()
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     save_v3_checkpoint(raw.cpu(), args.out,
                        extra={"pilot": "seq-history" if args.history_moves else "seq-nohist",

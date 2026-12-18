@@ -30,6 +30,8 @@ def main():
     ap.add_argument("--net", required=True, help="LiNN PAWN bin (candidate)")
     ap.add_argument("--server", default=str(Path(__file__).resolve().parent.parent
                                              / "target/release/searchless_server"))
+    ap.add_argument("--history", action="store_true",
+                    help="send full move history (HA/HS protocol) so the server's repetition guard engages")
     ap.add_argument("--david", default="/tmp/opencode/tinypawn-david")
     ap.add_argument("--tinypawn-train", default="/tmp/opencode/tinypawn/train")
     ap.add_argument("--out", required=True)
@@ -49,9 +51,13 @@ def main():
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
     )
 
-    def linn_move(board, temp):
+    def linn_move(board, temp, moves=()):
         fen = board.fen()
-        req = f"S {temp} {fen}\n" if temp and temp > 0 else f"A {fen}\n"
+        if args.history:
+            hist = " ".join(moves)
+            req = f"HS {temp} {fen} | {hist}\n" if temp and temp > 0 else f"HA {fen} | {hist}\n"
+        else:
+            req = f"S {temp} {fen}\n" if temp and temp > 0 else f"A {fen}\n"
         server.stdin.write(req)
         server.stdin.flush()
         uci = server.stdout.readline().strip()
@@ -95,7 +101,7 @@ def main():
                     for i in grp:
                         if finished(boards[i]):
                             continue
-                        mv = linn_move(boards[i], t)
+                        mv = linn_move(boards[i], t, moves_hist[i])
                         moves_hist[i].append(mv.uci())
                         boards[i].push(mv)
         done = sum(1 for b in boards if finished(b))

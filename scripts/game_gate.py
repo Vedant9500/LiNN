@@ -74,6 +74,10 @@ def main():
                     help="also play TinyPawn David (default)")
     ap.add_argument("--no-david", dest="david", action="store_false",
                     help="skip the David pairing (weak candidates, pure A/B gates)")
+    ap.add_argument("--history", dest="history", action="store_true", default=True,
+                    help="play the David pairing history-aware (repetition guard; default, worth ~+34 Elo)")
+    ap.add_argument("--no-history", dest="history", action="store_false",
+                    help="play the David pairing with the plain stateless protocol")
     ap.add_argument("--ledger", default=DEFAULT_LEDGER)
     args = ap.parse_args()
 
@@ -115,10 +119,12 @@ def main():
     # --- vs TinyPawn David (absolute-strength tracking) ---
     if args.david:
         out_david = RUNS_DIR / f"gate-{tag(cand)}-vs-david.jsonl"
-        stdout = run([sys.executable, str(ROOT / "scripts/david_match.py"),
-                      "--net", cand, "--games", str(args.games),
-                      "--seed", str(args.seed), "--out", str(out_david)],
-                     "david_match")
+        cmd = [sys.executable, str(ROOT / "scripts/david_match.py"),
+               "--net", cand, "--games", str(args.games),
+               "--seed", str(args.seed), "--out", str(out_david)]
+        if args.history:
+            cmd.append("--history")
+        stdout = run(cmd, "david_match")
         mw, me = DAVID_WDL_RE.search(stdout), DAVID_ELO_RE.search(stdout)
         if not (mw and me):
             sys.exit(f"game_gate: could not parse david_match output:\n{stdout[-2000:]}")
@@ -126,7 +132,7 @@ def main():
         delo, dse = int(me.group(1)), int(me.group(2))
         record["vs_david"] = {
             "w": int(dw_), "d": int(dd_), "l": int(dl_),
-            "elo": delo, "se": dse, "out": str(out_david),
+            "elo": delo, "se": dse, "history": args.history, "out": str(out_david),
         }
         print(f"vs TinyPawn David:  +{dw_} ={dd_} -{dl_} "
               f"Elo {delo:+d} +- {dse} (1SE)")

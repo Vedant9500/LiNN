@@ -307,6 +307,33 @@ side and seed. Note the primary pair is draw-saturated (973/1000 draws,
 27 decisive games): its CI lower bound (−7 ≥ −10) passes the literal
 rule but carries little information.
 
+### Direct games vs b1-10M (`c-l8-ffn128`, production recipe)
+
+`eval_seq` gained pe2 mask support (commit `eded1b1`; validated:
+b1-10M python puzzles 70.49% vs Rust s1 FP32 70.52%). 1,000 paired
+games per orientation (temperature openings by model A, seed 42). The
+b1-generated orientation uses an identical opening set for every v6 arm
+(cleanest cross-arm comparison); v6-generated openings are much more
+punishing (opening-set/generator confound, ~100 Elo swing):
+
+| v6 arm | v6 opens (Elo vs b1) | b1 opens (Elo vs b1) | Pooled 2,000g (W–D–L) | Pooled Elo |
+|---|---:|---:|---|---:|
+| nohist | −221 (5–427–568) | −81 (135–501–364) | 140–928–932 | −146 |
+| k12const | −179 (4–517–479) | −68 (143–520–337) | 147–1037–816 | −121 |
+| k12real | −175 (14–507–479) | −64 (147–524–329) | 161–1031–808 | −117 |
+| k4real | −150 (2–589–409) | −61 (155–516–329) | 157–1105–738 | −104 |
+
+Read: (1) every pilot arm loses heavily to b1-10M in both orientations —
+the pilot nets are ~60–220 Elo below the production-recipe 10M screen,
+consistent with the 23pp puzzle gap; (2) under the common b1-generated
+opening set the ordering matches held-out accuracy exactly
+(k4 ≈ k12real > const > nohist, real arms ~+17–20 Elo over baseline at
+identical openings); (3) the constant arm's internal dominance does
+**not** transfer — vs b1 it sits with the real arms (−121 pooled),
+confirming the internal const anomaly is weak-net greedy-harness
+dynamics (feedback-immune play breaks drawish twin mirrors), not
+absolute strength.
+
 ### Verdict
 
 - **Prediction:** supported. History tokens carry real teacher signal
@@ -320,7 +347,8 @@ rule but carries little information.
 - **Decision:** the literal doc rule (accuracy CI excludes 0 AND primary
   match LB ≥ −10) passes for k12real, but the vs-control match failure
   and draw saturation mean **Rust parity is not justified** on this
-  evidence. The constant-token games anomaly is the follow-up worth
-  chasing (register/dummy tokens in the production net need Rust
-  80-token support; alternatively train history models with noisy/
-  own-move histories — scheduled sampling — to fix the feedback shift).
+  evidence. The constant-token internal anomaly did not transfer vs
+  b1-10M (above), so the register-token theory is refuted; the remaining
+  follow-up is training history models with noisy/own-move histories
+  (scheduled sampling) to fix the feedback shift, gated at production
+  recipe level if pursued at all.

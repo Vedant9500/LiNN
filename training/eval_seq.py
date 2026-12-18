@@ -27,7 +27,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from model import PawnV3Config, PawnV3Transformer  # noqa: E402
-from pawn_board import encode_fen, legal_move_indices  # noqa: E402
+from pawn_board import compute_aux_masks, encode_fen, legal_move_indices  # noqa: E402
 
 PROMO_CODE = {None: 0, chess.KNIGHT: 1, chess.BISHOP: 2, chess.ROOK: 3, chess.QUEEN: 4}
 REV_PROMO = "PNBRQK"
@@ -136,6 +136,20 @@ def encode_state(board: chess.Board, played_moves, K=12, mode="real"):
                 f ^= 56; t ^= 56
             hist[slot] = (f, t, PROMO_CODE[mv.promotion])
     return pieces, (castle, ep), hist
+
+
+def _masks_for(model, boards, idxs, dev):
+    """pe2/full input masks for models that need them (v6 arms: none -> None).
+
+    compute_aux_masks(board, flip) matches prep_v2 REC_DT_V2 bytes; only the
+    pinned/escape channels (indices 1,2) are consumed by pe2, so the costly
+    gives-check scan is skipped.
+    """
+    if model.cfg.input_masks == "none":
+        return None
+    m = np.stack([compute_aux_masks(boards[i], boards[i].turn == chess.BLACK,
+                                     need_checks=False) for i in idxs])
+    return torch.from_numpy(m).to(dev)  # uint8 packed bytes; see unpack_masks_to_sq
 
 
 @torch.no_grad()
@@ -278,6 +292,7 @@ def puzzles(model, path, batch=512):
                     hist[j] = h
                 pairs_list.append(legal_move_indices(boards[i], boards[i].turn == chess.BLACK))
             pol = model(torch.from_numpy(pieces).to(dev), torch.from_numpy(aux).to(dev),
+                        masks=_masks_for(model, boards, grp, dev),
                         history=torch.from_numpy(hist).to(dev) if K else None)["pol"][:, :4096]
             for j, i in enumerate(grp):
                 pairs = pairs_list[j]
@@ -321,6 +336,7 @@ def _model_moves(model, boards, played, idxs, temp, rng):
             hist[j] = h
         pairs_list.append(legal_move_indices(boards[i], boards[i].turn == chess.BLACK))
     pol = model(torch.from_numpy(pieces).to(dev), torch.from_numpy(aux).to(dev),
+                masks=_masks_for(model, boards, idxs, dev),
                 history=torch.from_numpy(hist).to(dev) if K else None)["pol"][:, :4096].float()
     out = []
     for j in range(B):

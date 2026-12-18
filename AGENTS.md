@@ -20,6 +20,14 @@
   `nets/lily_v4_flash.bin.sha256`, verified identical on download).
   Anyone can fetch it there instead of training; select via UCI `Net` /
   `LINN_NET` / `--net=nets/lily_v4_flash.bin`.
+- **v5 Flash net (default v5)**: `nets/lily_v5_flash.bin` (gitignored,
+  local-only; SHA256 + provenance in `nets/lily_v5_flash.bin.{sha256,provenance.txt}`).
+  Stage-1 INT8 export of the 250M+10M b1-recipe tail fine-tuned on 50k
+  SF-labelled self-play games (last block + heads, 512 steps). It is the
+  canonical v5 Flash net and the game-gate anchor
+  (`scripts/game_gate.py`); select via UCI `Net` / `LINN_NET` /
+  `--net=nets/lily_v5_flash.bin`. Not the UCI default (v2 remains
+  champion pending Mode C gates).
 - **v3 training runs** (checkpoints, logs, exported variants):
   `/mnt/games/lily_v3/runs/{s0-10m,s2-full,s2-tail}/` (`best.pt`,
   `ema_final.pt`, `final.pt`, `lily_v3_s*.bin`, `metrics.jsonl`),

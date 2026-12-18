@@ -1,0 +1,24 @@
+lily_v5_flash.bin — LiNN v5 Flash, Stage-1 PAWN2 INT8 export (740,061 params, 896K)
+Source: /mnt/games/lily_v5flash/runs/v5-selfplay50k-sf20-lastblock/final.pt
+  = last-block+heads fine-tune (512 steps, block lr 5e-5 / head lr 3e-5,
+  batch mix mistakes24/ordinary104/replay128) of
+  /mnt/games/lily_v5flash/runs/v5-main250m-tail/ema_final.pt
+  (250M-pos main + 10M tail, b1 recipe) on 341k positions sampled from 50k
+  searchless self-play games (champion both sides, temp 0.65 x12 plies),
+  labelled by Stockfish dev-20261213 (20k nodes MultiPV3, 100k deep recheck;
+  training/tune_selfplay.py + training/label_selfplay.py; data in
+  /mnt/games/lily_v5flash/selfplay50k-sf20/, all 366,572 labels verified).
+Config: dim96 L8 H6 mlp_hid128 rel_gab, geo los4_att2 decoupled, pe2
+input masks, eps_adv=0.05.
+Export: training/export.py --stage1 --int8 (strict load + eps_adv assert).
+SHA256 in lily_v5_flash.bin.sha256. nets/*.bin is gitignored in this repo
+(local-only file). Select via UCI Net option / LINN_NET /
+--net=nets/lily_v5_flash.bin. NOT the UCI default (v2 remains champion);
+this is the canonical/default v5 Flash net (game-gate anchor).
+
+Gates (2026-12-18, searchless): s1 full-10k 77.99% (pre-FT v5 tail 77.76%);
+game-gate pooled 1000g (seeds 42+43): vs v5 tail champion +1 Elo
+(+391 =222 -387), vs TinyPawn David-Float history-aware -36 Elo pooled
+(champion -56). A 2048-step variant was rejected (-119 vs David:
+self-play overfit). Details: docs/v5-selfplay-2026-12-18.md, game-gate
+ledger /mnt/games/lily_v5flash/runs/game-gate.jsonl.

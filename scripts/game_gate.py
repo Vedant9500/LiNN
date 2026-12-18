@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_ANCHOR = "/mnt/games/lily_v5flash/runs/v5-main250m-tail/int8.bin"
+DEFAULT_ANCHOR = str(ROOT / "nets/lily_v5_flash.bin")
 DEFAULT_LEDGER = "/mnt/games/lily_v5flash/runs/game-gate.jsonl"
 RUNS_DIR = Path("/mnt/games/lily_v5flash/runs")
 

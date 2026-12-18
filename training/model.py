@@ -65,6 +65,9 @@ class PawnV3Config:
     use_king_rel: bool = False
     think_concat: bool = False
     loop_block: int = -1
+    # Sequential/history pilot: K trailing-move tokens appended after think
+    # tokens (slot j = move played j+1 plies ago). 0 = legacy behavior.
+    history_moves: int = 0
 
     def __post_init__(self):
         self.attn_skip_layers = tuple(sorted({int(i) for i in self.attn_skip_layers}))
@@ -81,6 +84,8 @@ class PawnV3Config:
                 raise ValueError(f"attn_skip layer {li} out of range [0, {self.layers})")
         if self.loop_block >= self.layers or self.loop_block < -1:
             raise ValueError(f"loop_block {self.loop_block} out of range [-1, {self.layers})")
+        if self.history_moves < 0:
+            raise ValueError("history_moves must be >= 0")
 
 
 class RMSNorm(nn.Module):
@@ -257,6 +262,32 @@ class PawnV3Transformer(nn.Module):
         for emb in (self.piece, self.castle, self.ep):
             nn.init.normal_(emb.weight, std=0.02)
 
+        # History-move tokens (only when history_moves > 0; legacy checkpoints
+        # never create these modules). Token = proj(cat[from, to]) + promo + age,
+        # proj zero-init so the history arm starts functionally identical to
+        # the no-history twin; age embeddings break slot symmetry.
+        if cfg.history_moves > 0:
+            hd = d // 2
+            # Fork RNG so hist init does not shift the shared-module init
+            # stream (twin arms must share identical init for common weights).
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(12345)
+                self.hist_from = nn.Embedding(65, hd)  # 64 = pad
+                self.hist_to = nn.Embedding(65, hd)
+                self.hist_proj = nn.Linear(d, d)
+                self.hist_promo = nn.Embedding(5, d)  # 0 none, 1 N, 2 B, 3 R, 4 Q
+                self.hist_age = nn.Embedding(cfg.history_moves, d)
+                for emb in (self.hist_from, self.hist_to, self.hist_promo, self.hist_age):
+                    nn.init.normal_(emb.weight, std=0.02)
+            nn.init.zeros_(self.hist_proj.weight)
+            nn.init.zeros_(self.hist_proj.bias)
+        else:
+            self.hist_from = None
+            self.hist_to = None
+            self.hist_proj = None
+            self.hist_promo = None
+            self.hist_age = None
+
         # I1: Aux masks as input embeddings
         self.input_mask_idx = INPUT_MASK_INDICES[cfg.input_masks]
         for idx in self.input_mask_idx:
@@ -408,10 +439,22 @@ class PawnV3Transformer(nn.Module):
         x = x + (self.castle(aux[:, 0]) + self.ep(aux[:, 1]))[:, None]
         return x
 
-    def forward_backbone(self, boards, aux, masks=None, return_skips: bool = False):
+    def _embed_history(self, history):
+        """history: LongTensor (B, K, 3) = [from, to, promo] in STM frame,
+        slot j = move played j+1 plies ago, from=to=64 marks padding."""
+        ages = torch.arange(history.shape[1], device=history.device)
+        tok = self.hist_proj(torch.cat(
+            [self.hist_from(history[:, :, 0]), self.hist_to(history[:, :, 1])], dim=-1))
+        return tok + self.hist_promo(history[:, :, 2]) + self.hist_age(ages).unsqueeze(0)
+
+    def forward_backbone(self, boards, aux, masks=None, return_skips: bool = False, history=None):
         B = boards.shape[0]
         x = self._embed_inputs(boards, aux, masks=masks)
         x = torch.cat([x, self.think.unsqueeze(0).expand(B, -1, -1)], dim=1)
+        if self.cfg.history_moves > 0:
+            if history is None:
+                raise ValueError("history required when history_moves > 0")
+            x = torch.cat([x, self._embed_history(history)], dim=1)
         use_bf16 = self.cfg.backbone_bf16 and x.device.type == "cuda"
         geo_maps = compute_geo_maps(
             boards, self.geo_channels, self.geo_tables,
@@ -496,21 +539,24 @@ class PawnV3Transformer(nn.Module):
         return_aux: bool = False,
         q_idx: torch.Tensor | None = None,
         masks: torch.Tensor | None = None,
+        history: torch.Tensor | None = None,
     ):
         """When stripped (`use_v3_heads=False, return_aux=False`), returns `(pol_4096, val)`
         matching `PawnTransformer`. Otherwise returns a dict of v3 tensors."""
         B = boards.shape[0]
         if self.cfg.attn_skip_layers:
-            x, pol_skip, q_skip = self.forward_backbone(boards, aux, masks=masks, return_skips=True)
+            x, pol_skip, q_skip = self.forward_backbone(
+                boards, aux, masks=masks, return_skips=True, history=history)
         else:
-            x = self.forward_backbone(boards, aux, masks=masks, return_skips=False)
+            x = self.forward_backbone(boards, aux, masks=masks, return_skips=False, history=history)
             pol_skip = q_skip = None
 
         with torch.autocast(device_type=x.device.type, enabled=False):
             xn = self.norm(x.float())
             xn_sq = xn[:, :64]
-            xn_th_mean = xn[:, 64:].mean(1)
-            xn_th = xn[:, 64:].reshape(B, -1) if self.cfg.think_concat else xn_th_mean
+            think_end = 64 + self.cfg.n_think
+            xn_th_mean = xn[:, 64:think_end].mean(1)
+            xn_th = xn[:, 64:think_end].reshape(B, -1) if self.cfg.think_concat else xn_th_mean
 
             pd = self.cfg.policy_dim
             scale = pd ** -0.5

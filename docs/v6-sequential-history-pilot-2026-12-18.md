@@ -1,277 +1,259 @@
-# V6 sequential-history pilot — design + verification brief (2026-12-18)
+# V6 sequential-history pilot — design + verification brief (2026-12-18, post-review revision)
 
 **Purpose.** Test whether giving the PAWN transformer attention over the last
 12 played moves (history tokens) improves next-move prediction and searchless
 gameplay, training on *sequential game data* (Lc0 self-play games) instead of
-static per-position rows. This doc is written for an independent verifier:
-§7 is a checklist of the specific logic risks to audit. **No full training
-has been launched yet** — this doc + code are the pre-launch review artifact.
+static per-position rows.
 
-**Hypothesis / decision rule.** History tokens let squares attend to recent
-moves (plan continuation, repetition state — the board input carries neither:
-`rep_state`/`hm_bucket` are degenerate in the static shards). SF-best-move
-labels are Markovian by construction, so we *expect* any gain to be
-concentrated in repetition/plan coherence rather than raw best-move accuracy;
-literature history gains (+1.4pp Chessformer, +5.2pp Otter) are for human-move
-prediction and may not transfer. Promotion criterion for the history arm:
-paired held-out legal-gather accuracy delta > 0 with |z| > 2 **and** Python
-searchless games vs twin not worse than −10 Elo. Either metric alone is not
-sufficient (puzzles≠games dissociation is established in this repo).
+**Hypothesis (revised after review).** The teacher is Lc0's MCTS search: its
+policy targets were produced by a network whose inputs include a history
+stack (previous positions + repetition counters), so targets *can* carry
+history-dependent signal beyond the board alone — primarily repetition-state
+decisions (the board input carries neither repetition counts nor halfmove
+clock; both are degenerate in our static shards). The pilot measures whether
+a history-token student can represent teacher decisions a board-only twin
+cannot, and whether that transfers to games. Literature history gains
+(+1.4pp Chessformer, +5.2pp Otter) are for human-move prediction; transfer
+to a search-teacher target is the open question here.
 
-**Pilot shape.** Twin experiment: identical data/order/optimizer/architecture,
-one arm with `--history-moves 12`, one with `--history-moves 0`. ~10M
-positions single-pass. Primary comparison is twin-vs-twin; `c-l8-ffn128`
-(the b1-architecture 10M model, 70.40% INT8 / 70.52% FP32 on DM-10k) is a
-secondary reference only (different data mix/labels; not re-evaluated in
-Python because its `pe2` input masks aren't wired in the pilot eval).
+**Arms (all identical except history input; same seed/order/data):**
+
+| Arm | Tokens | Purpose |
+|---|---|---|
+| K=0 | 68 | Baseline (no history) |
+| K=12 constant | 80 | Extra capacity / padding-info control (placeholder a2a3 in real slots) |
+| K=12 real | 80 | Actual move-history benefit |
+| K=4 real | 72 | Cheaper history (verifier: 93% of repetition opportunities covered at 4 plies vs 98.8% at 12) |
+
+**Decision rule.** Primary: paired held-out legal-gather accuracy with
+**game-level bootstrap CI** (rows within a game are correlated; row-level
+McNemar overstates confidence). Secondary: Python searchless games with
+paired openings (same opening, colors reversed), Elo CI by resampling
+opening pairs. 500 games ≈ ±22 Elo (95%) — too wide for a −10 margin, so
+the gate uses 1,000 games and compares the CI lower bound to the margin.
+Metrics are reported separately (accuracy gate ≠ match gate), plus an
+exploratory repetition slice (§5). Promotion to Rust parity requires
+accuracy CI excluding 0 **and** match lower bound ≥ −10.
+
+**Status:** external review completed 2026-12-18 (findings in
+`target/v6-review/report.md`, probe scripts `check.py`/`bench.py`); all
+critical/high findings fixed and regression-verified (§7). Training not yet
+launched; tar conversion running.
 
 ---
 
 ## 1. Data source: Lc0 self-play training archives
 
 - **Origin:** `https://storage.lczero.org/files/training_data/test91/`
-  (run3/test91, live hourly tars, ~30–54MB each). 44 latest tars requested.
-  Many hourly tars are 10KB placeholders (pruned) — conversion skips <1MB files.
-  Yield measured on a 15MB prefix probe: **71,502 positions / 604 games
-  (~118 plies/game, ≈4,800 positions/MB)** → 44 tars ≈ 5–10M positions
-  depending on stub fraction; top up from `test80/` tars if short of 10M.
-- **Labels:** original chunks carry Lc0 MCTS records (binary protobuf `.gz`
-  per chunk). We do **not** parse chunks directly. The `lc0-rescorer` tool
-  (built from the `LeelaChessZero/lc0` repo, meson option `-Drescorer=true`)
-  converts chunks to Stockfish NNUE `.plain` text, **rescoring positions with
-  SF NNUE**: per position it emits the NNUE best move and best score.
-- **Rescorer build note (external, not in repo):** upstream lc0 aborts with
-  `FAILED TO LOAD SYZYGY` when no tablebase path is configured. Local patch
-  (one hunk in `src/trainingdata/rescorer.cc`, equivalent to Pawitt's
-  `rescorer-optional-syzygy.patch` which no longer applies cleanly): replace
-  the early `return` after the failed `tablebase.init(...)` with a warning
-  and continue. Downstream probe sites already guard by
-  `count <= tablebase->max_cardinality()` (0 when unloaded ⇒ probes skipped).
-  Binary at `/tmp/opencode/lc0-build/rescorer` (not committed).
+  (hourly tars ~30–54MB). 44 latest tars downloaded (2.0GB). Many hourly
+  tars are 10KB placeholders (pruned) — conversion skips <1MB files.
+  Yield measured on a 15MB probe prefix: **71,502 positions / 604 games
+  (~118 plies/game, ≈4,800 positions/MB)**.
+- **Labels — Lc0, not Stockfish (corrected after review).** The
+  `lc0-rescorer` tool (built from `LeelaChessZero/lc0`, meson
+  `-Drescorer=true`) serializes Lc0's own `best_idx`/`best_q` from the
+  training chunks into Stockfish NNUE *file format*; it performs **no
+  Stockfish inference** in this conversion mode. Independent verification
+  matched the full score sequence of 602 complete chunks (71,412 positions):
+  every converted score matches the converter's Q transform of Lc0 `best_q`,
+  every result matches `result_q`; played move ≠ best move on 28,234 rows
+  (39.5%). Zero-visit rows can fall back to the played move upstream (none
+  in the probe). Use complete archives (not tar prefixes) for training data.
+- **Value target calibration:** prep converts `score` to win-prob via pawn's
+  `cp_to_wp`, which differs from Lc0's native expected score `(best_q+1)/2`
+  by 0.0084 mean abs — a deliberate, documented calibration choice (shared
+  by all arms); native-Q preservation is a follow-up (§9).
+- **Rescorer build note (external):** upstream lc0 aborts with
+  `FAILED TO LOAD SYZYGY` without tablebases. Local fix (one hunk in
+  `src/trainingdata/rescorer.cc` ~L1346, equivalent to Pawitt's community
+  patch which no longer applies cleanly): warn and continue instead of
+  returning. Downstream probes already guard by
+  `count <= tablebase->max_cardinality()` (0 ⇒ skipped). Binary:
+  `/tmp/opencode/lc0-build/rescorer` (not committed).
 
 Plain block format (one per position, games back-to-back, `ply` resets):
 
 ```
 fen <fen>
-move <NNUE best move, UCI>     <- NOT the played move (verified on probe:
-                                  ply0 move=d2d4 while ply1 fen shows Nf3 played)
-score <cp int, side-to-move perspective>
+move <Lc0 MCTS best move, UCI>   <- NOT the played move; castling encoded
+                                   king-takes-rook (e1h1), knight promotion
+                                   UNSUFFIXED (Lc0 encoder convention)
+score <cp int, stm perspective>  <- Q transform of Lc0 best_q
 ply <int>
-result <-1|0|1>                <- side-to-move perspective outcome
+result <-1|0|1>                  <- stm perspective outcome (result_q)
 e
 ```
 
-Conversion driver: `/tmp/opencode/convert_tars.sh` (extract tar → rescorer
-`rescore --nnue-plain-file=... --nnue-best-score=true --nnue-best-move=true
---deblunder=false --threads=16` → delete chunks). Outputs to
-`/mnt/games/lily_v6seq/plain/*.plain`; raw tars in `/mnt/games/lily_v6seq/raw/`.
+Conversion: `training/convert_lc0.sh` (extract → rescorer → publish only on
+exit 0 **and** output ending with complete `e` terminator; partial outputs
+never masquerade as finished). Outputs `/mnt/games/lily_v6seq/plain/*.plain`.
 
-## 2. Prep: `training/prep_seq.py` (new)
+## 2. Prep: `training/prep_seq.py`
 
-Input: `.plain` files. Output: `train.npz` / `heldout.npz` in target dir.
+Input `.plain` files (streamed per file); output `train.npz`/`heldout.npz`.
 
 1. **Parse** blocks; split games where `ply` is non-increasing.
-2. **Derive played moves** by FEN diff: for consecutive rows, find the legal
-   move whose resulting `(board_fen, turn, castling_xfen)` equals the next
-   row. **Any failed link drops the whole game** (conservative; 9/300 games
-   dropped in smoke).
-3. **Encode board** with the existing `pawn_board.encode_fen` (unchanged):
-   STM-canonical piece codes 0–12 (own 1–6, opp 7–12; black-to-move ⇒ squares
-   `^56`, colors swapped), aux `[castle_bits, ep_file]` with castle bits
-   `ownK|ownQ<<1|oppK<<2|oppQ<<3` STM-relative.
-4. **Targets:** `best_idx` = rescorer best move mapped to STM frame
-   (`sq_uci_to_idx(..., flip)`), queen-frame `from*64+to` (underpromotion
-   best moves collapse to the queen slot — pawn convention; the specific promo
-   is kept in `best_promo`). `score_wp = sigmoid(0.00368208 * clip(cp,±1500))`
-   (pawn's `cp_to_wp`). `outcome_wp = (result+1)/2` (stm perspective).
-5. **History** `hist[N,12,3]` int16 `[from,to,promo]`: slot 0 = move played
-   1 ply ago … slot 11 = 12 plies ago; squares flipped by the *current row's*
-   `flip`; promo codes `0 none, 1 N, 2 B, 3 R, 4 Q`; padding slots
-   `from=to=64`. Games starting mid-game (shouldn't happen in test91
-   self-play) simply have shorter histories.
-6. **Decontamination:** drop rows whose `pos_key3` (placement+stm+castling)
-   appears anywhere along DM puzzle solutions (`puzzles.csv`, 56,488 keys in
-   smoke). **Split by game:** `blake2b(gid) % 50 == 0` → heldout (~2%),
-   so no game straddles train/heldout (positions can still collide across
-   games via transposition — accepted, standard).
-7. **Filters:** Chess960 games dropped (castling field ∉ KQkq−); games with
-   any broken FEN link dropped entirely.
+2. **Derive played moves** by FEN-diffing consecutive rows (legal-move search
+   on a board carried forward through the game). Any failed link drops the
+   whole game (probe: 23/603 dropped, all nonstandard starts).
+3. **Encode board** via existing `pawn_board.encode_fen` (unchanged):
+   STM-canonical codes 0–12, aux `[castle_bits, ep_file]` STM-relative,
+   plus `flip` stored per row.
+4. **Validate + normalize the label** (review fix): castling normalized with
+   `pawn_board.normalize_castle_uci` (Lc0 `e1h1` → `e1g1`) *before* indexing;
+   target checked against the canonical legal slots
+   (`legal_move_indices(board, flip)`); missing best move / unparseable
+   score / illegal target ⇒ **row dropped** (never slot-0, never fake draw).
+   Probe: 1,230/69,105 targets (1.78%) were illegal pre-fix, all castling;
+   post-fix illegal = 0 (verifier `check.py`). Unsuffixed pawn promotions
+   recovered as knight (`best_promo=1`; 6 such rows in probe).
+5. **History** `hist[N,12,3]` int16 `[from,to,promo]`: slot 0 = 1 ply ago …
+   slot 11 = 12 plies ago, flipped by the *current* row's flip; promo
+   `0 none, 1 N, 2 B, 3 R, 4 Q`; padding `from=to=64`.
+6. **Identity/split:** game id = blake2b(first fen + n_rows + last fen)
+   digest (content-based ⇒ stable across input reordering; identical games
+   group together). Split by `gid % 50 == 0` → heldout. Disjointness across
+   splits asserted in `main`. `gid` stored per row for game-level bootstrap.
+7. **Decontamination:** rows whose `pos_key3` appears along DM puzzle
+   solutions are dropped (56,488 keys). Chess960 games dropped.
 
-Output schema per split: `boards u8[N,64]`, `aux u8[N,2]`,
-`best_idx i32[N]`, `best_promo u8[N]`, `score_wp f32[N]`, `outcome_wp f32[N]`
-(unused by pilot loss; stored for analysis), `ply u8[N]`, `hist i16[N,12,3]`.
+Output schema: `boards u8[N,64]`, `aux u8[N,2]`, `flip u8[N,]`,
+`best_idx i32[N,]`, `best_promo u8[N,]`, `score_wp f32[N,]`,
+`outcome_wp f32[N,]` (unused by pilot loss), `ply u8[N,]`,
+`hist i16[N,12,3]`, `gid i64[N,]`. Exclusion set is a worker global
+(initializer), not re-pickled per task.
 
-Smoke result (300-game probe plain, 71,502 positions available):
-291/300 games kept → train 32,801 rows, heldout 177 rows (small-sample hash
-variance; full run ≈2%). *Fixed during review prep:* row-count print used
-first-game length (print-only bug; data was correct).
+Smoke (300-game probe): 291 games kept → 32,372 train + 606 heldout rows;
+~1.3% of rows dropped by label validation.
 
-## 3. Model changes: `training/model.py` (modified, backward compatible)
+## 3. Model changes: `training/model.py` (backward compatible)
 
-All gated on new `PawnV3Config.history_moves: int = 0`:
+Gated on `PawnV3Config.history_moves: int = 0` (validation ≥ 0; **K>12 is
+rejected at trainer/eval level** since prep stores 12 slots):
 
-- **New params (only if `history_moves > 0`, legacy checkpoints unaffected):**
-  `hist_from`/`hist_to` embeddings `(65, d/2)` (index 64 = pad),
-  `hist_proj` `Linear(d,d)` **zero-init**, `hist_promo` `(5,d)`,
-  `hist_age` `(K,d)`. Token = `proj(cat[from,to]) + promo + age[slot]`.
-  Zero-init projection ⇒ history arm starts functionally ≈ twin (age/promo
-  embeddings are small-random to break slot symmetry). Cost at d=96,K=12:
-  +17k params (smoke: 763,813 vs 746,629 at `input_masks=none`).
-- **`forward_backbone(..., history=None)`:** after appending the 4 think
-  tokens, appends K history tokens → sequence length 68+K (80). Attention
-  bias (GAB/geo) is computed on the 64 square tokens and zero-padded to
-  `(64+K+4)²` by the existing `F.pad` path (3D SDPA) / triton path (T≤128) —
-  history tokens get **zero geometry bias** (content-only attention).
-- **`forward(..., history=None)`** passes through. Value pooling changed from
-  `xn[:,64:]` to `xn[:,64:64+n_think]` — identical when K=0, think-only when
-  K>0 (history reaches the value head only via attention into think/square
-  tokens).
-- Unmodified: square embeddings, geo maps, GAB, policy/value heads, export
-  (`training/export.py` untouched — **no Rust parity for history model in
-  this pilot**; export would need hist tensors handled).
+- **New params (only if K>0):** `hist_from`/`hist_to` `(65, d/2)` (64=pad),
+  `hist_proj Linear(d,d)` **zero-init**, `hist_promo` `(5,d)`, `hist_age`
+  `(K,d)`. Token = `proj(cat[from,to]) + promo + age[slot]`, appended after
+  the 4 think tokens (sequence 68+K). RNG state (CPU+CUDA) is saved/restored
+  around hist construction so shared init is untouched — verified
+  bit-identical shared weights between arms.
+- **Attention:** GAB/geo bias is computed on the 64 square tokens and
+  zero-padded to full T by the existing path. Pilot cfg has head_dim 16
+  (dim96/heads6), so the **SDPA path** is used (custom triton kernel
+  requires head_dim 32) — bias padding there is explicit `F.pad`.
+- **Pooling:** `xn[:,64:64+n_think]` (identical to legacy at K=0; think-only
+  at K>0 — history reaches heads via attention).
+- Unmodified: export/Rust (no parity for history model in this pilot).
 
-## 4. Trainer: `training/train_seq.py` (new)
+## 4. Trainer: `training/train_seq.py`
 
-- Config cloned from `c-l8-ffn128` checkpoint (`dim=96, L=8, heads=6,
-  mlp_hid=128, rel_gab, geo_pack=los4_att2 decoupled`) with
-  **`input_masks="none"`** (deviation: pe2 needs per-board mask computation
-  in Python prep; dropped for both arms) and `history_moves` per arm.
-- Loss (identical both arms): hard CE on `pol[:4096]` vs `best_idx` +
-  `0.5 * BCE(val, score_wp)`. No Q/hinge/err/MLH aux losses (pilot
-  simplification, pawn-style CE+value).
-- Optimizer: AdamW lr 3e-3, betas (0.9,0.95), wd 0, warmup 200, cosine→5%,
-  single epoch, batch 1024, `torch.compile` (fallback graceful), grad-clip 5.
-  (Deviation from b1's MARSMuon split — identical for both arms; isolation of
-  the history variable is the point.)
-- Data resident on GPU as uint8 boards / int16 hist, cast per batch
-  (an int64 materialization at 10M rows ≈ 8GB would OOM the 8GB card —
-  fixed pre-review). `ThermalGuard` imported from `training/train.py`
-  (pause ≥103°C junction / resume <98°C), `check(step)` per step.
-- Held-out monitored every 500 steps by global-argmax top-1 on first 8192
-  held-out rows (monitoring only; final metric is legal-gather, §5).
+- Config cloned from `c-l8-ffn128` checkpoint with `input_masks="none"`
+  (pe2 dropped both arms — needs per-board masks) and per-arm
+  `history_moves` / `history_mode ∈ {real, constant}`.
+  Constant mode: every *real* slot → placeholder `(8,16,0)` (a2a3), padding
+  slots stay pad — same token count/compute, zero move information.
+- Loss (identical): hard CE on `pol[:4096]` vs `best_idx` +
+  `0.5*BCE(val, score_wp)`. AdamW 3e-3 cosine (no MARSMuon — identical both
+  arms; isolation over recipe fidelity for the pilot), batch 1024, single
+  epoch, `torch.compile` with fallback, grad-clip 5, `ThermalGuard` from
+  `train.py` (≥103°C pause / <98°C resume).
+- History slicing: stored 12 slots are recent-first; arm K uses `[:,:K]`.
+- Data GPU-resident as uint8 boards / int16 hist, cast per batch
+  (int64 materialization at 10M rows ≈ 8GB — would OOM; caught pre-launch).
+- Held-out monitoring every 500 steps is **chunked in 1024-row forwards**
+  (an 8192-row single forward, as first written, risks OOM).
 
-## 5. Eval: `training/eval_seq.py` (new, Python-only)
+## 5. Eval: `training/eval_seq.py` (Python-only)
 
-- **`heldout`:** legal-gather accuracy on prep held-out rows. Boards are
-  reconstructed in STM frame from packed codes (`board_from_packed`: own =
-  White, castle bits → K/Q/k/q in STM order, ep file → rank-6 square) so
-  legal-move indices are directly comparable to `best_idx`. Underpromotions
-  dropped (queen slot only, pawn convention). Reports per-model accuracy and
-  paired discordant counts (McNemar z) for 2 checkpoints.
-- **`puzzles`:** DM-10k solve loop batched lockstep. Protocol: apply
-  `Moves[0]` (opponent), then model must match odd-indexed solution moves;
-  any checkmating model move counts as solved (DM convention). History fed
-  to the model = moves played so far in the puzzle (empty at start).
-- **`games`:** Python searchless match, both checkpoints in-process,
-  lockstep batches: temp-0.5 sampling for first 8 plies (per-arm, split by
-  opening boundary), argmax after, python-chess `claim_draw=True`
-  adjudication, 400-ply cap. No hand repetition guard (pure learned play —
-  the guard is what the pilot is testing the net *learning*). History tokens
-  updated from the actual game move list each ply.
+All gathering uses `pawn_board.legal_move_indices(board, flip)` pairs —
+logits are STM-frame, move objects are absolute. (Pre-fix code gathered
+absolute slots for Black: 4,788/4,855 Black-to-play DM puzzles didn't even
+contain the correct slot. Regression: verifier's BlackOracle test passes.)
 
-## 6. Already landed earlier (context, NOT part of this pilot's diff)
+- **`heldout`:** legal-gather accuracy, vectorized masked argmax (one GPU
+  sync per batch). Reports per-model accuracy, paired discordants, and
+  **game-bootstrap CI** for the delta (resample whole games via stored
+  `gid`; row-level McNemar shown but not used for decisions).
+  **`--rep-slice`:** on held-out games, positions with wp>0.60 where both a
+  repeating move (returns to a previous position in the game) and a
+  non-repeating legal move exist: reports slice size, teacher repeat rate,
+  per-model repeat rate. (Probe reference: 935 such positions in 69k rows;
+  teacher repeated in 82; previous board within 4/8/12 plies for
+  872/908/924 — availability, not learnability.)
+- **`puzzles`:** DM-10k batched solve loop (opponent first move applied;
+  model moves must match the solution; any mating move counts). History =
+  moves played so far in the puzzle (empty at start), truncated/padded to
+  the model's K and mode.
+- **`games`:** paired openings — model A temp-samples 8 opening plies once
+  per pair; both color assignments play the identical opening with its real
+  history. Argmax thereafter, `claim_draw` adjudication, no hand repetition
+  guard (learned play only). Elo from Laplace-smoothed score (finite at
+  0/N and N/N); CI by bootstrap over opening pairs.
 
-- `55e2d86` history-aware searchless *inference* (server HA/HS protocol,
-  `scripts/david_match.py --history`, game-gate default): +34 Elo vs David
-  from the hand-coded repetition guard alone. The pilot asks whether the
-  net can learn equivalents end-to-end.
-- `6cb992f` game-gate (`scripts/game_gate.py`) — promotion decisions are
-  game-based. Pilot evals are Python-side because the history model has no
-  Rust export yet.
+## 6. Already landed earlier (context)
 
-## 7. Verification checklist for the reviewer
+- `55e2d86` history-aware searchless *inference* (server HA/HS protocol):
+  +34 Elo vs David from the hand-coded repetition guard alone. The pilot
+  asks what the net learns end-to-end. Python pilot games deliberately do
+  **not** use that guard.
+- `6cb992f` game-gate script — Rust-side promotion gate once a history
+  model has Rust parity (separate follow-up).
 
-Correctness risks, in rough priority order:
+## 7. Post-review verification status
 
-1. **STM-frame consistency end-to-end.** `encode_fen` flip semantics vs
-   `sq_uci_to_idx` (best_idx, hist) vs eval's `board_from_packed` inverse.
-   Test suggested: for random black-to-move FENs, packed→reconstructed board
-   legal indices == `legal_move_indices(board, flip)` mapped indices.
-2. **Rescorer label semantics.** Confirm `move` is NNUE-best (not played) and
-   `score`/`result` are side-to-move perspective on black-to-move rows
-   (spot-check a decisive game end-to-end).
-3. **History slot alignment.** Slot 0 = 1 ply ago, flipped by *current* row
-   flip (not the flip at the time the move was played). Off-by-one here
-   silently corrupts the experiment.
-4. **Played-move derivation.** `connecting_move` ignores ep/halfmove in the
-   match key — any castling/EP ambiguity? Whole-game drop on failure is the
-   safety net; check drop rate on full data (smoke: 3%).
-5. **Triton attention with T=80 and 64×64 bias.** Existing think tokens
-   already exercise T=68; confirm the triton kernel pads bias the same way
-   the SDPA path does (`F.pad(..., (0,T-64,0,T-64))`), or force SDPA in a
-   parity check (same weights, both paths, max logit diff).
-6. **Pooling slice change** (`xn[:,64:64+n_think]`): identical output for
-   K=0 vs old code? (Covered by `test_model.py` passing, but confirm the
-   think_concat branch too — pilot cfg has think_concat=False.)
-7. **Twin fairness (FIXED pre-handoff, re-verify):** hist modules are
-   created after `think` but before blocks/heads, so naive construction
-   would shift the RNG stream for shared weights between arms. Fixed by
-   wrapping hist init in `torch.random.fork_rng` + fixed seed 12345
-   (CPU only; modules are created on CPU). Verified 2026-12-18: with
-   `manual_seed(0)` both arms, all shared weights are bit-identical
-   (`twin_init_check.py` in the session log). Confirm the fork actually
-   covers every RNG consumer in the hist block (embedding/Linear creation
-   consume RNG at construction; `zero_init` after the fork is deterministic
-   anyway).
-8. **Loss masking:** CE over all 4096 slots (illegal included) matches pawn
-   training convention, but held-out *monitoring* acc is global-argmax while
-   reported acc is legal-gather — don't confuse the two in logs.
-9. **Underpromotion targets:** rescorer best move with promo letter →
-   queen-slot target; `best_promo` stored but unused in loss (by design).
-10. **Decontamination/split leakage:** transpositions across games can put
-    the same position in train and held-out (different games) — bounded,
-    accepted. Puzzle-key exclusion uses pos_key3 (no ep) — over-drops
-    slightly, safe direction.
-11. **`board_from_packed` castling/ep reconstruction** vs aux semantics
-    (castle bits STM-relative; ep rank-6 in STM frame). Covered by (1).
-12. **Games eval:** opening temp sampling RNG consumption order (both arms
-    share one RNG stream sequentially — deterministic given seed, but the
-    two arms' samples interleave; acceptable). `finished()` re-checked
-    before every push (the bug that crashed the first David driver).
-13. **Puzzles eval protocol** vs Rust `puzzles_fast --mode=s1` (DM exact
-    sequence, mate shortcut): index parity (`turn` starts 1, +=2) and the
-    "solution exhausted without mate ⇒ fail" branch.
-14. **GPU memory:** boards uint8 + hist int16 resident (≈1.4GB @10M) +
-    activations; aux/best cast to int64 resident (small). Confirm batch
-    casts (`.long()`) are the only materializations.
-15. **Prep speed:** `process_game` re-parses `chess.Board` per row and tries
-    all legal moves per link — ~90k games × ~118 rows; smoke (300 games)
-    completed in well under the time budget; extrapolate before full run.
+External review (2026-12-18) findings → disposition:
 
-Already-verified sanity (run 2026-12-18): `training/test_model.py` ALL
-PASSED; `training/test_v5.py` OK (1 pre-existing skip: missing
-`dump_distill` binary); history-forward smoke (shapes/params/finite,
-K=0 and K=12 on GPU); prep smoke (300 games → 32,801 train rows);
-trainer smoke both arms (8,192 positions, checkpoints saved);
-eval smoke (heldout paired / puzzles / 20-game match all execute).
-Two bugs found & fixed during smoke: prep row-count print (cosmetic) and
-`eval_seq.heldout` undefined `dev` variable; one pre-emptive fix:
-uint8/int16 GPU residency in trainer (§4).
+| Finding | Status |
+|---|---|
+| Black-move coordinates absolute in puzzles/games | **Fixed** — legal pairs everywhere; verifier BlackOracle passes; 20,139 legal round-trips re-verified |
+| Castling labels illegal (1.78%) | **Fixed** — normalize_castle_uci + legal-set validation, invalid rows dropped; check.py illegal count = 0 |
+| Teacher misdescribed as Stockfish NNUE | **Fixed** — docs corrected: Lc0 best_idx/best_q serialized to plain format; no SF inference |
+| Missing best move → slot 0; bad score → silent draw | **Fixed** — rows dropped and counted |
+| Unsuffixed knight promotions | **Fixed** — promo recovered from board state (best_promo=1) |
+| K=4 crash / K=16 silent truncation | **Fixed** — K slicing in all paths; K>12 rejected |
+| Monitoring forward 8,192 rows at once | **Fixed** — chunked 1024 |
+| Split depends on input ordering | **Fixed** — content-hash gid, stored per row, disjointness asserted |
+| Row-level McNemar overstates confidence | **Fixed** — game-bootstrap CI primary; paired-opening games + pair bootstrap |
+| Elo = +∞ on 0/N | **Fixed** — Laplace smoothing |
+| Puzzles denominator hard-coded 10,000 | **Fixed** — actual row count |
+| Conversion partial output = success | **Fixed** — publish only on rc=0 + terminal `e` |
+| RNG fork seeds accelerators | **Fixed** — CPU+CUDA state save/restore; twin shared init verified bit-identical |
+| Prep retains all games in memory; exclusion re-pickled | **Fixed** — per-file streaming, worker-global exclusion |
+| Head-dim/triton concern | Moot — head_dim 16 ⇒ SDPA path |
+| Prep link-search speed | Accepted as-is: verifier bench 23.11s/68.5k transitions single-thread ⇒ ≈4 min parallel at 10M (their 6.75× prototype not adopted; carried-board restructure already removes re-parsing) |
 
-## 8. Run plan (after verification sign-off)
+Still unverified (no CUDA in verifier session; our GPU smokes are tiny):
+10M-scale GPU memory/throughput and `torch.compile` behavior over a full
+run — first training arm doubles as the measurement; watch step-500
+monitoring and first-1000-step pos/s before committing all four arms.
+
+Regression suite: verifier's `target/v6-review/check.py` passes (Black
+oracle ✓, illegal labels 0, missing promo codes 0, 69,105 retained rows,
+rep-slice reference counts reproduced). `training/test_model.py` passes;
+`training/test_v5.py` OK (1 pre-existing skip). Note: check.py's
+`process_game` unpack now needs a `_flips` discard (return gained a field).
+
+## 8. Run plan
 
 ```
-# 1) downloads: 44 latest test91 tars -> /mnt/games/lily_v6seq/raw/  (running)
-# 2) convert:   /tmp/opencode/convert_tars.sh   -> plain/*.plain  (~4,800 pos/MB)
-# 3) prep:      python training/prep_seq.py plain/*.plain --out /mnt/games/lily_v6seq/data
-# 4) twins:     python training/train_seq.py --data .../data --history-moves 0  --out .../nohist.pt
-#               python training/train_seq.py --data .../data --history-moves 12 --out .../hist.pt
-# 5) evals:     eval_seq.py heldout hist.pt nohist.pt --cap 200000
-#               eval_seq.py puzzles hist.pt ; eval_seq.py puzzles nohist.pt
-#               eval_seq.py games hist.pt nohist.pt --games 500
+# 1) conversion (running): training/convert_lc0.sh  -> /mnt/games/lily_v6seq/plain/
+# 2) prep:  python training/prep_seq.py plain/*.plain --out /mnt/games/lily_v6seq/data
+#    expect ~10M rows (top up with test80 tars if stubs leave us short)
+# 3) arms (sequential, same seed 0):
+python training/train_seq.py --data .../data --history-moves 0  --out .../nohist.pt
+python training/train_seq.py --data .../data --history-moves 12 --history-mode constant --out .../k12const.pt
+python training/train_seq.py --data .../data --history-moves 12 --out .../k12real.pt
+python training/train_seq.py --data .../data --history-moves 4  --out .../k4real.pt
+# 4) evals:
+eval_seq.py heldout k12real.pt nohist.pt --cap 200000 --rep-slice   (and vs k12const)
+eval_seq.py puzzles <each arm>
+eval_seq.py games k12real.pt nohist.pt --games 1000                (and vs k12const)
 ```
 
-Top up with `test80/` tars if conversion yields <10M positions. If the
-pilot gates pass, follow-ups (separate projects): Rust parity for history
-tokens (export + `pawn_net.rs` + server move-list → tokens), Lc0-scale
-data (100M+, incl. MCTS visit targets parsed from chunks directly),
-restore pe2/MARSMuon/mirror-aug to match b1 recipe.
+## 9. Limitations / follow-ups
 
-## 9. Known limitations (accepted for the pilot)
-
-Python-only (no Rust export — games are Python-batched, not the Rust gate);
-single-best-move targets (no MultiPV soft distribution, no Q targets);
-rescorer NNUE scores are shallow-search labels (weaker than dump depth-20+
-labels — twins share them); pe2 input masks and mirror augmentation dropped;
-AdamW instead of MARSMuon; Lc0 test91 self-play distribution (engine games,
-not human). None of these differ between arms.
+Single-best-move hard targets (full Lc0 visit distribution + native Q are
+in the chunks — soft-distillation arm is the obvious next experiment);
+value calibration via cp-transform instead of native expected score;
+pe2/MARSMuon/mirror-aug dropped for pilot purity; Python-only eval (Rust
+parity is a follow-up project); Lc0 test91 self-play distribution only.

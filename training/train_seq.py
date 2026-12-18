@@ -31,7 +31,10 @@ def load_npz(path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", required=True, help="dir with train.npz/heldout.npz")
-    ap.add_argument("--history-moves", type=int, default=12)
+    ap.add_argument("--history-moves", type=int, default=12,
+                    help="K trailing-move tokens (0=none). Stored data has 12 slots; K>12 rejected")
+    ap.add_argument("--history-mode", choices=["real", "constant"], default="real",
+                    help="constant: every real slot replaced by placeholder a2a3 (capacity control)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--base-cfg", default="/mnt/games/lily_v5flash/runs/c-l8-ffn128/ema_final.pt")
     ap.add_argument("--positions", type=int, default=0, help="cap train rows (0=all)")
@@ -41,6 +44,10 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--no-compile", action="store_true")
     args = ap.parse_args()
+    if args.history_moves > 12:
+        sys.exit(f"--history-moves {args.history_moves} > 12 stored slots; rejected")
+    if args.history_moves == 0 and args.history_mode != "real":
+        sys.exit("--history-mode requires --history-moves > 0")
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -86,11 +93,21 @@ def main():
     aux = torch.from_numpy(tr["aux"][:n].astype(np.int64)).to(dev)
     best = torch.from_numpy(tr["best_idx"][:n].astype(np.int64)).to(dev)
     swp = torch.from_numpy(tr["score_wp"][:n]).to(dev)
-    hist_all = torch.from_numpy(tr["hist"][:n]).to(dev) if args.history_moves else None
+    def prep_hist(arr):
+        h = arr[:, :args.history_moves]  # slots are recent-first; keep newest K
+        if args.history_mode == "constant":
+            valid = h[:, :, 0] != 64
+            out = np.full(h.shape, 0, dtype=np.int16)
+            out[:, :, 0] = 64; out[:, :, 1] = 64
+            out[valid] = (8, 16, 0)  # constant placeholder a2a3, no promo
+            h = out
+        return torch.from_numpy(np.ascontiguousarray(h)).to(dev)
+
+    hist_all = prep_hist(tr["hist"][:n]) if args.history_moves else None
     ho_boards = torch.from_numpy(ho["boards"]).to(dev)
     ho_aux = torch.from_numpy(ho["aux"].astype(np.int64)).to(dev)
     ho_best = torch.from_numpy(ho["best_idx"].astype(np.int64)).to(dev)
-    ho_hist = torch.from_numpy(ho["hist"]).to(dev) if args.history_moves else None
+    ho_hist = prep_hist(ho["hist"]) if args.history_moves else None
 
     model.train()
     t0 = time.time()
@@ -115,10 +132,13 @@ def main():
             model.eval()
             with torch.no_grad():
                 m = min(8192, len(ho_best))
-                sel = torch.arange(m, device=dev)
-                o = model(ho_boards[sel].long(), ho_aux[sel],
-                          history=ho_hist[sel].long() if ho_hist is not None else None)
-                acc = (o["pol"][:, :4096].argmax(-1) == ho_best[sel]).float().mean()
+                n_ok = 0
+                for s0 in range(0, m, 1024):  # chunked: no 8192-row forward
+                    sel = torch.arange(s0, min(m, s0 + 1024), device=dev)
+                    o = model(ho_boards[sel].long(), ho_aux[sel],
+                              history=ho_hist[sel].long() if ho_hist is not None else None)
+                    n_ok += int((o["pol"][:, :4096].argmax(-1) == ho_best[sel]).sum())
+                acc = torch.tensor(n_ok / m)
             model.train()
             el = time.time() - t0
             print(f"step {step+1}/{steps_total} pos={(step+1)*args.batch:,} "
@@ -131,6 +151,7 @@ def main():
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     save_v3_checkpoint(raw.cpu(), args.out,
                        extra={"pilot": "seq-history" if args.history_moves else "seq-nohist",
+                              "history_mode": args.history_mode if args.history_moves else "none",
                               "train_rows": int(n)})
     print(f"saved {args.out} pauses={thermal.pause_events} total_pause_s={thermal.pause_seconds:.0f}", flush=True)
 

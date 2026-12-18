@@ -3,9 +3,17 @@
 
 Subcommands:
   heldout  paired legal-gather best-move accuracy on prep_seq heldout rows
-           for one or more checkpoints (McNemar-style discordant counts).
+           for one or more checkpoints (+ game-level bootstrap CI for 2,
+           + optional --rep-slice repetition-decision stats).
   puzzles  DM 10k puzzle solve rate (history = puzzle moves played so far).
-  games    searchless Python match between two checkpoints (temp 0.5 x8 plies).
+  games    searchless Python match between two checkpoints. Openings are
+           generated once per pair (temp 0.5, model A) and played with
+           colors reversed; Elo CI by resampling opening pairs.
+
+All move gathering goes through pawn_board.legal_move_indices(board, flip):
+the model consumes/produces STM-frame slots, so Black-to-move positions must
+flip squares (^56) both ways. (The pre-fix version gathered absolute slots
+for Black — every Black move evaluated was garbage.)
 """
 import argparse
 import csv
@@ -19,10 +27,11 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from model import PawnV3Config, PawnV3Transformer  # noqa: E402
-from pawn_board import encode_fen  # noqa: E402
+from pawn_board import encode_fen, legal_move_indices  # noqa: E402
 
 PROMO_CODE = {None: 0, chess.KNIGHT: 1, chess.BISHOP: 2, chess.ROOK: 3, chess.QUEEN: 4}
 REV_PROMO = "PNBRQK"
+CONST_MOVE = (8, 16, 0)  # a2a3 placeholder for constant-history arms
 
 
 def load_model(path, dev):
@@ -31,7 +40,9 @@ def load_model(path, dev):
             if k in PawnV3Config.__dataclass_fields__}
     m = PawnV3Transformer(PawnV3Config(**cfgd))
     m.load_state_dict(ck["sd"], strict=True)
-    return m.to(dev).eval(), cfgd
+    m = m.to(dev).eval()
+    m._hist_mode = ck.get("history_mode", "real")
+    return m, cfgd
 
 
 def board_from_packed(pieces, castle, ep):
@@ -58,6 +69,7 @@ def board_from_packed(pieces, castle, ep):
 
 
 def legal_idx(board):
+    """STM-frame legal slots for a board already in STM frame (own=White)."""
     out = []
     for mv in board.legal_moves:
         if mv.promotion and mv.promotion != chess.QUEEN:
@@ -66,68 +78,190 @@ def legal_idx(board):
     return out
 
 
+def absolute_board(pieces, castle, ep, flip):
+    """Reconstruct the absolute-frame board from STM-packed codes + flip."""
+    stm = board_from_packed(pieces, castle, ep)
+    if not flip:
+        return stm
+    # mirror squares ^56, swap case, black to move, castling/ep transformed
+    b = chess.Board.empty()
+    for sq in chess.SQUARES:
+        pt = stm.piece_type_at(sq)
+        if pt:
+            color = not stm.color_at(sq)
+            b.set_piece_at(sq ^ 56, chess.Piece(pt, color))
+    b.turn = chess.BLACK
+    c = ""
+    if castle & 1: c += "k"
+    if castle & 2: c += "q"
+    if castle & 4: c += "K"
+    if castle & 8: c += "Q"
+    # canonical KQkq order
+    cast = "".join(ch for ch in "KQkq" if ch in c) or "-"
+    b.set_castling_fen(cast)
+    if ep:
+        b.ep_square = chess.square(chess.square_file(stm.ep_square),
+                                     7 - chess.square_rank(stm.ep_square))
+    return b
+
+
+def prep_hist(arr, K, mode):
+    """Stored 12-slot hist -> model K slots (newest K), honoring constant mode."""
+    h = arr[:, :K].copy()
+    if mode == "constant":
+        valid = h[:, :, 0] != 64
+        out = np.zeros_like(h)
+        out[:, :, 0] = 64; out[:, :, 1] = 64
+        out[valid] = CONST_MOVE
+        h = out
+    return h
+
+
+def encode_state(board: chess.Board, played_moves, K=12, mode="real"):
+    """-> (pieces, aux, hist(K,3)) for one position (STM frame)."""
+    pieces, castle, ep, flip = encode_fen(board.fen())
+    hist = np.zeros((max(K, 0), 3), dtype=np.int64)
+    if K > 0:
+        hist[:, 0] = 64; hist[:, 1] = 64
+        for slot in range(K):
+            j = len(played_moves) - 1 - slot
+            if j < 0:
+                break
+            if mode == "constant":
+                hist[slot] = CONST_MOVE
+                continue
+            mv = played_moves[j]
+            f, t = mv.from_square, mv.to_square
+            if flip:
+                f ^= 56; t ^= 56
+            hist[slot] = (f, t, PROMO_CODE[mv.promotion])
+    return pieces, (castle, ep), hist
+
+
 @torch.no_grad()
 def heldout(models, data, cap, batch=1024):
     z = np.load(os.path.join(data, "heldout.npz"))
-    boards, aux, best = z["boards"], z["aux"], z["best_idx"]
-    hist = z["hist"]
+    boards, aux, best, hist = z["boards"], z["aux"], z["best_idx"], z["hist"]
     n = min(cap, len(best)) if cap else len(best)
     dev = next(models[0].parameters()).device
     correct = [np.zeros(n, dtype=bool) for _ in models]
+    picks = [np.zeros(n, dtype=np.int64) for _ in models]
     for s in range(0, n, batch):
         e = min(n, s + batch)
+        mask = np.zeros((e - s, 4096), dtype=bool)
+        for j in range(s, e):
+            bd = board_from_packed(boards[j], int(aux[j][0]), int(aux[j][1]))
+            mask[j - s, legal_idx(bd)] = True
         b = torch.from_numpy(boards[s:e].astype(np.int64)).to(dev)
         a = torch.from_numpy(aux[s:e].astype(np.int64)).to(dev)
-        h = torch.from_numpy(hist[s:e].astype(np.int64)).to(dev)
-        # legal masks per row (python-chess, STM frame)
-        legals = []
-        for i in range(s, e):
-            bd = board_from_packed(boards[i], int(aux[i][0]), int(aux[i][1]))
-            legals.append(legal_idx(bd))
+        mask_t = torch.from_numpy(mask).to(dev)
         for mi, m in enumerate(models):
-            pol = m(b, a, history=h if m.cfg.history_moves else None)["pol"][:, :4096]
-            pick = np.empty(e - s, dtype=np.int64)
-            for j, idxs in enumerate(legals):
-                pick[j] = idxs[int(torch.argmax(pol[j, idxs]).item())]
+            K = m.cfg.history_moves
+            h = None
+            if K > 0:
+                hh = prep_hist(hist[s:e], K, getattr(m, "_hist_mode", "real"))
+                h = torch.from_numpy(hh.astype(np.int64)).to(dev)
+            pol = m(b, a, history=h)["pol"][:, :4096]
+            pick = pol.masked_fill(~mask_t, -1e9).argmax(-1).cpu().numpy()
+            picks[mi][s:e] = pick
             correct[mi][s:e] = pick == best[s:e]
         if s % (batch * 20) == 0:
             print(f"  heldout {e}/{n} acc={[f'{c[:e].mean():.4f}' for c in correct]}", flush=True)
-    return correct
+    return correct, picks
 
 
-def encode_state(board: chess.Board, played_moves):
-    """-> (pieces, aux, hist(K=12,3)) tensors-ready arrays for one position."""
-    pieces, castle, ep, flip = encode_fen(board.fen())
-    K = 12
-    hist = np.zeros((K, 3), dtype=np.int64)
-    hist[:, 0] = 64; hist[:, 1] = 64
-    for slot in range(K):
-        j = len(played_moves) - 1 - slot
-        if j < 0:
-            break
-        mv = played_moves[j]
-        f, t = mv.from_square, mv.to_square
-        if flip:
-            f ^= 56; t ^= 56
-        hist[slot] = (f, t, PROMO_CODE[mv.promotion])
-    return pieces, (castle, ep), hist
+def game_bootstrap_ci(correct_a, correct_b, gid):
+    """CI for row-weighted accuracy delta resampling whole games."""
+    games = {}
+    for i, g in enumerate(gid):
+        games.setdefault(int(g), []).append(i)
+    per = []
+    for idxs in games.values():
+        idxs = np.array(idxs)
+        per.append((len(idxs), int(correct_a[idxs].sum()), int(correct_b[idxs].sum())))
+    per = np.array(per, dtype=np.float64)
+    rng = np.random.default_rng(0)
+    deltas = []
+    for _ in range(2000):
+        sel = per[rng.integers(0, len(per), len(per))]
+        deltas.append((sel[:, 1].sum() - sel[:, 2].sum()) / sel[:, 0].sum())
+    deltas = np.array(deltas)
+    return np.percentile(deltas, [2.5, 50, 97.5])
+
+
+def rep_slice(models, data, correct, picks, cap_rows):
+    """Repetition-decision stats on held-out games (needs flip+gid columns)."""
+    z = np.load(os.path.join(data, "heldout.npz"))
+    if "flip" not in z.files or "gid" not in z.files:
+        print("rep-slice: npz lacks flip/gid columns (pre-fix prep); skipping")
+        return
+    boards, aux, flip, gid = z["boards"], z["aux"], z["flip"], z["gid"]
+    best, swp = z["best_idx"], z["score_wp"]
+    n = min(cap_rows, len(best))
+    stats = {"slice": 0, "teacher_repeat": 0}
+    model_rep = [0] * len(models)
+    i = 0
+    while i < n:
+        j = i
+        while j < n and gid[j] == gid[i]:
+            j += 1
+        # one game: absolute boards in order
+        seen = {}
+        abs_boards = []
+        for k in range(i, j):
+            abs_boards.append(absolute_board(boards[k], int(aux[k][0]), int(aux[k][1]), bool(flip[k])))
+        hm = 0  # plies since last irreversible move (reconstructed boards lose the clock)
+        for t, k in enumerate(range(i, j)):
+            b = abs_boards[t]
+            key = b._transposition_key()
+            if t > 0:
+                prev = abs_boards[t - 1]
+                if prev.pawns.bit_count() != b.pawns.bit_count() or prev.occupied.bit_count() != b.occupied.bit_count():
+                    hm = 0
+                else:
+                    hm += 1
+            if 0 < t and hm >= 3 and swp[k] > 0.60:
+                pairs = legal_move_indices(b, bool(flip[k]))
+                idx2move = dict(pairs)
+                repeat_moves = {}
+                for mv in b.legal_moves:
+                    if mv.promotion and mv.promotion != chess.QUEEN:
+                        continue
+                    b.push(mv)
+                    if b._transposition_key() in seen:
+                        repeat_moves[mv] = seen[b._transposition_key()]
+                    b.pop()
+                if repeat_moves and len(repeat_moves) < len(pairs):
+                    stats["slice"] += 1
+                    teacher_mv = idx2move.get(int(best[k]))
+                    if teacher_mv in repeat_moves:
+                        stats["teacher_repeat"] += 1
+                    for mi in range(len(models)):
+                        pmv = idx2move.get(int(picks[mi][k]))
+                        if pmv in repeat_moves:
+                            model_rep[mi] += 1
+            seen[key] = t
+        i = j
+    print(f"rep-slice (wp>0.60, both options exist): n={stats['slice']} "
+          f"teacher repeats {stats['teacher_repeat']} "
+          f"models repeat {model_rep}")
 
 
 @torch.no_grad()
 def puzzles(model, path, batch=512):
     rows = list(csv.DictReader(open(path)))
     dev = next(model.parameters()).device
+    K = model.cfg.history_moves
+    mode = getattr(model, "_hist_mode", "real")
     solved = np.zeros(len(rows), dtype=bool)
-    # state per puzzle
     boards = [chess.Board(r["FEN"]) for r in rows]
     sol = [r["Moves"].split() for r in rows]
     played = [[] for _ in rows]
     alive = list(range(len(rows)))
-    # opponent first move
     for i in alive:
         mv = chess.Move.from_uci(sol[i][0])
         boards[i].push(mv); played[i].append(mv)
-    turn = 1  # index into sol for model moves (odd entries are opponent replies)
+    turn = 1  # sol index of the model's move
     while alive:
         nxt = []
         for s in range(0, len(alive), batch):
@@ -135,31 +269,27 @@ def puzzles(model, path, batch=512):
             B = len(grp)
             pieces = np.zeros((B, 64), dtype=np.int64)
             aux = np.zeros((B, 2), dtype=np.int64)
-            hist = np.zeros((B, 12, 3), dtype=np.int64)
-            legals = []
+            hist = np.zeros((B, max(K, 0), 3), dtype=np.int64)
+            pairs_list = []
             for j, i in enumerate(grp):
-                p, a, h = encode_state(boards[i], played[i])
-                pieces[j] = p; aux[j] = a; hist[j] = h
-                legals.append(legal_idx(boards[i]))
+                p, a, h = encode_state(boards[i], played[i], K, mode)
+                pieces[j] = p; aux[j] = a
+                if K:
+                    hist[j] = h
+                pairs_list.append(legal_move_indices(boards[i], boards[i].turn == chess.BLACK))
             pol = model(torch.from_numpy(pieces).to(dev), torch.from_numpy(aux).to(dev),
-                        history=torch.from_numpy(hist).to(dev)
-                        if model.cfg.history_moves else None)["pol"][:, :4096]
+                        history=torch.from_numpy(hist).to(dev) if K else None)["pol"][:, :4096]
             for j, i in enumerate(grp):
-                idxs = legals[j]
-                pick_idx = idxs[int(torch.argmax(pol[j, idxs]).item())]
-                # map idx back to legal move (queen frame; promo queen if any)
-                cand = [mv for mv in boards[i].legal_moves
-                        if mv.from_square * 64 + mv.to_square == pick_idx
-                        and mv.promotion in (None, chess.QUEEN)]
-                mv = cand[0]
+                pairs = pairs_list[j]
+                idxs = [idx for idx, _ in pairs]
+                mv = pairs[int(torch.argmax(pol[j, idxs]).item())][1]
                 boards[i].push(mv); played[i].append(mv)
                 if boards[i].is_checkmate():
                     solved[i] = True
                     continue
                 want = sol[i][turn] if turn < len(sol[i]) else None
                 if want is None or mv.uci() != want:
-                    continue  # failed (or beyond solution: treat as solved only if mate above)
-                # opponent reply
+                    continue  # failed
                 if turn + 1 < len(sol[i]):
                     omv = chess.Move.from_uci(sol[i][turn + 1])
                     boards[i].push(omv); played[i].append(omv)
@@ -174,44 +304,65 @@ def puzzles(model, path, batch=512):
 
 
 @torch.no_grad()
+def _model_moves(model, boards, played, idxs, temp, rng):
+    """Batch-pick moves for boards[idxs] from model. Returns list[Move]."""
+    dev = next(model.parameters()).device
+    K = model.cfg.history_moves
+    mode = getattr(model, "_hist_mode", "real")
+    B = len(idxs)
+    pieces = np.zeros((B, 64), dtype=np.int64)
+    aux = np.zeros((B, 2), dtype=np.int64)
+    hist = np.zeros((B, max(K, 0), 3), dtype=np.int64)
+    pairs_list = []
+    for j, i in enumerate(idxs):
+        p, a, h = encode_state(boards[i], played[i], K, mode)
+        pieces[j] = p; aux[j] = a
+        if K:
+            hist[j] = h
+        pairs_list.append(legal_move_indices(boards[i], boards[i].turn == chess.BLACK))
+    pol = model(torch.from_numpy(pieces).to(dev), torch.from_numpy(aux).to(dev),
+                history=torch.from_numpy(hist).to(dev) if K else None)["pol"][:, :4096].float()
+    out = []
+    for j in range(B):
+        pairs = pairs_list[j]
+        logits = pol[j, [idx for idx, _ in pairs]]
+        if temp and temp > 0:
+            p = torch.softmax(logits / temp, dim=0).cpu().numpy()
+            k = int(rng.choice(len(pairs), p=p))
+        else:
+            k = int(torch.argmax(logits).item())
+        out.append(pairs[k][1])
+    return out
+
+
 def games(ma, mb, n_games=500, seed=42, open_plies=8, temp=0.5):
+    """Paired-opening searchless match. Returns (w, d, l, pair_scores)."""
     rng = np.random.default_rng(seed)
-    dev = next(ma.parameters()).device
-    boards = [chess.Board() for _ in range(n_games)]
-    played = [[] for _ in range(n_games)]
-    a_white = [i % 2 == 0 for i in range(n_games)]
+    n_pairs = n_games // 2
+    # openings: model A temp-samples open_plies for every pair (batched by ply)
+    pair_boards = [chess.Board() for _ in range(n_pairs)]
+    pair_played = [[] for _ in range(n_pairs)]
+    for _ in range(open_plies):
+        mv_list = _model_moves(ma, pair_boards, pair_played,
+                               list(range(n_pairs)), temp, rng)
+        for p, mv in enumerate(mv_list):
+            pair_boards[p].push(mv); pair_played[p].append(mv)
+    boards, played, a_white = [], [], []
+    for p in range(n_pairs):
+        for aw in (True, False):
+            b = chess.Board()
+            for mv in pair_played[p]:
+                b.push(mv)
+            boards.append(b); played.append(list(pair_played[p])); a_white.append(aw)
+    if n_games % 2 == 1:
+        boards.append(chess.Board()); played.append([]); a_white.append(True)
+    n = len(boards)
 
     def finished(b):
         return b.is_game_over(claim_draw=True) or b.ply() >= 400
 
-    def model_moves(model, grp, t):
-        B = len(grp)
-        pieces = np.zeros((B, 64), dtype=np.int64)
-        aux = np.zeros((B, 2), dtype=np.int64)
-        hist = np.zeros((B, 12, 3), dtype=np.int64)
-        legals = []
-        for j, i in enumerate(grp):
-            p, a, h = encode_state(boards[i], played[i])
-            pieces[j] = p; aux[j] = a; hist[j] = h
-            legals.append([mv for mv in boards[i].legal_moves
-                           if mv.promotion in (None, chess.QUEEN)])
-        pol = model(torch.from_numpy(pieces).to(dev), torch.from_numpy(aux).to(dev),
-                    history=torch.from_numpy(hist).to(dev)
-                    if model.cfg.history_moves else None)["pol"][:, :4096].float()
-        out = []
-        for j, i in enumerate(grp):
-            idxs = [mv.from_square * 64 + mv.to_square for mv in legals[j]]
-            logits = pol[j, idxs]
-            if t and t > 0:
-                p = torch.softmax(logits / t, dim=0).cpu().numpy()
-                k = int(rng.choice(len(idxs), p=p))
-            else:
-                k = int(torch.argmax(logits).item())
-            out.append(legals[j][k])
-        return out
-
     while True:
-        live = [i for i in range(n_games) if not finished(boards[i])]
+        live = [i for i in range(n) if not finished(boards[i])]
         if not live:
             break
         for is_a in (True, False):
@@ -221,24 +372,25 @@ def games(ma, mb, n_games=500, seed=42, open_plies=8, temp=0.5):
             if not grp:
                 continue
             model = ma if is_a else mb
-            t = temp if boards[grp[0]].ply() < open_plies else 0.0
-            opening = [i for i in grp if boards[i].ply() < open_plies]
-            rest = [i for i in grp if i not in set(opening)]
-            for sub, tt in ((opening, temp), (rest, 0.0)):
-                if not sub:
-                    continue
-                for i, mv in zip(sub, model_moves(model, sub, tt)):
-                    boards[i].push(mv); played[i].append(mv)
+            for i, mv in zip(grp, _model_moves(model, boards, played, grp, 0.0, rng)):
+                boards[i].push(mv); played[i].append(mv)
     w = d = l = 0
+    scores = np.zeros(n)
     for i, b in enumerate(boards):
         out = b.outcome(claim_draw=True)
         if out is None or out.winner is None:
-            d += 1
+            d += 1; scores[i] = 0.5
         elif (out.winner == chess.WHITE) == a_white[i]:
-            w += 1
+            w += 1; scores[i] = 1.0
         else:
             l += 1
-    return w, d, l
+    pair_scores = scores[:2 * n_pairs].reshape(n_pairs, 2)
+    return w, d, l, pair_scores, scores
+
+
+def elo_from_score(s):
+    s = min(max(s, 1e-9), 1 - 1e-9)
+    return 400 * np.log10(s / (1 - s))
 
 
 def main():
@@ -248,6 +400,7 @@ def main():
     p.add_argument("ckpts", nargs="+")
     p.add_argument("--data", required=True)
     p.add_argument("--cap", type=int, default=200000)
+    p.add_argument("--rep-slice", action="store_true")
     p = sub.add_parser("puzzles")
     p.add_argument("ckpt")
     p.add_argument("--csv", default="/mnt/games/linn-trackb/data/puzzles.csv")
@@ -260,7 +413,7 @@ def main():
 
     if args.cmd == "heldout":
         models = [load_model(c, dev)[0] for c in args.ckpts]
-        correct = heldout(models, args.data, args.cap)
+        correct, picks = heldout(models, args.data, args.cap)
         for c, corr in zip(args.ckpts, correct):
             print(f"{c}: heldout legal acc = {corr.mean():.4f} (n={len(corr)})")
         if len(models) == 2:
@@ -270,23 +423,39 @@ def main():
             import math
             z = (ao - bo) / math.sqrt(ao + bo) if ao + bo else 0.0
             print(f"paired: both={both} A-only={ao} B-only={bo} neither={neither} "
-                  f"delta={(ao-bo)/len(a)*100:+.3f}pp z={z:+.2f}")
+                  f"delta={(ao-bo)/len(a)*100:+.3f}pp McNemar z={z:+.2f} (rows correlated within games; see bootstrap)")
+            zdata = np.load(os.path.join(args.data, "heldout.npz"))
+            if "gid" in zdata.files:
+                lo, med, hi = game_bootstrap_ci(a, b, zdata["gid"][:len(a)])
+                print(f"game-bootstrap delta CI95: [{lo*100:+.3f}pp, {hi*100:+.3f}pp] (median {med*100:+.3f}pp)")
+        if args.rep_slice:
+            rep_slice(models, args.data, correct, picks, args.cap)
     elif args.cmd == "puzzles":
         m, _ = load_model(args.ckpt, dev)
         t0 = time.time()
         solved = puzzles(m, args.csv)
-        print(f"{args.ckpt}: puzzles solved {int(solved.sum())}/10000 "
+        print(f"{args.ckpt}: puzzles solved {int(solved.sum())}/{len(solved)} "
               f"({solved.mean()*100:.2f}%) in {time.time()-t0:.0f}s")
     elif args.cmd == "games":
         ma, _ = load_model(args.ckpt_a, dev)
         mb, _ = load_model(args.ckpt_b, dev)
         t0 = time.time()
-        w, d, l = games(ma, mb, args.games, args.seed)
+        w, d, l, pair_scores, scores = games(ma, mb, args.games, args.seed)
         n = w + d + l
         score = (w + 0.5 * d) / n
-        elo = 400 * np.log10(score / (1 - score)) if 0 < score < 1 else float("inf")
-        print(f"A vs B searchless (Python): +{w} ={d} -{l} score={score:.3f} "
-              f"Elo(A-B)={elo:+.0f} in {time.time()-t0:.0f}s")
+        # Laplace-smoothed Elo (finite even for 0/N or N/N)
+        p_smooth = (w + 0.5 * d + 0.5) / (n + 1)
+        elo = elo_from_score(p_smooth)
+        # pair bootstrap CI
+        rng = np.random.default_rng(0)
+        pair_sums = pair_scores.sum(axis=1)
+        boots = []
+        for _ in range(2000):
+            sel = pair_sums[rng.integers(0, len(pair_sums), len(pair_sums))]
+            boots.append(elo_from_score((sel.sum() + 0.5) / (2 * len(sel) + 1)))
+        lo, hi = np.percentile(boots, [2.5, 97.5])
+        print(f"A vs B searchless (Python, paired openings): +{w} ={d} -{l} score={score:.3f} "
+              f"Elo(A-B)={elo:+.0f} pair-bootstrap CI95 [{lo:+.0f}, {hi:+.0f}] in {time.time()-t0:.0f}s")
         print(f"  A={args.ckpt_a}\n  B={args.ckpt_b}")
 
 

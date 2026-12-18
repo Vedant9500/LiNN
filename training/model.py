@@ -268,17 +268,22 @@ class PawnV3Transformer(nn.Module):
         # the no-history twin; age embeddings break slot symmetry.
         if cfg.history_moves > 0:
             hd = d // 2
-            # Fork RNG so hist init does not shift the shared-module init
-            # stream (twin arms must share identical init for common weights).
-            with torch.random.fork_rng(devices=[]):
-                torch.manual_seed(12345)
-                self.hist_from = nn.Embedding(65, hd)  # 64 = pad
-                self.hist_to = nn.Embedding(65, hd)
-                self.hist_proj = nn.Linear(d, d)
-                self.hist_promo = nn.Embedding(5, d)  # 0 none, 1 N, 2 B, 3 R, 4 Q
-                self.hist_age = nn.Embedding(cfg.history_moves, d)
-                for emb in (self.hist_from, self.hist_to, self.hist_promo, self.hist_age):
-                    nn.init.normal_(emb.weight, std=0.02)
+            # Save/restore RNG state (CPU + CUDA) around hist construction so
+            # it cannot shift the shared-module init stream: twin arms must
+            # share bit-identical init for common weights.
+            _cpu_state = torch.get_rng_state()
+            _cuda_state = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+            torch.manual_seed(12345)
+            self.hist_from = nn.Embedding(65, hd)  # 64 = pad
+            self.hist_to = nn.Embedding(65, hd)
+            self.hist_proj = nn.Linear(d, d)
+            self.hist_promo = nn.Embedding(5, d)  # 0 none, 1 N, 2 B, 3 R, 4 Q
+            self.hist_age = nn.Embedding(cfg.history_moves, d)
+            for emb in (self.hist_from, self.hist_to, self.hist_promo, self.hist_age):
+                nn.init.normal_(emb.weight, std=0.02)
+            torch.set_rng_state(_cpu_state)
+            if _cuda_state is not None:
+                torch.cuda.set_rng_state_all(_cuda_state)
             nn.init.zeros_(self.hist_proj.weight)
             nn.init.zeros_(self.hist_proj.bias)
         else:

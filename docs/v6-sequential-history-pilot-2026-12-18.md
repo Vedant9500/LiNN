@@ -37,8 +37,10 @@ accuracy CI excluding 0 **and** match lower bound ≥ −10.
 
 **Status:** external review completed 2026-12-18 (findings in
 `target/v6-review/report.md`, probe scripts `check.py`/`bench.py`); all
-critical/high findings fixed and regression-verified (§7). Training not yet
-launched; tar conversion running.
+critical/high findings fixed and regression-verified (§7). **Pilot run
+2026-12-18: complete — see §10.** Headline: real history improves held-out
+teacher agreement vs both controls, but dummy-constant tokens dominate
+Python greedy games; history-on-own-moves feedback appears harmful in play.
 
 ---
 
@@ -257,3 +259,68 @@ in the chunks — soft-distillation arm is the obvious next experiment);
 value calibration via cp-transform instead of native expected score;
 pe2/MARSMuon/mirror-aug dropped for pilot purity; Python-only eval (Rust
 parity is a follow-up project); Lc0 test91 self-play distribution only.
+
+## 10. Results (2026-12-18, all four arms trained)
+
+Setup: seed 0, single epoch over 9,350,559 train rows (batch 1024, AdamW
+3e-3 cosine), ~7.1–7.9k pos/s/arm, zero thermal pauses except the resumed
+tail of k4real. Mid-run checkpoints every 2,000 steps (`train_seq`
+`--ckpt-every`/`--resume`, commit `3c67189`) let k4real survive a manual
+pause at step ~4,200 and resume exactly at step 4,000. Checkpoints:
+`/mnt/games/lily_v6seq/runs/{nohist,k12const,k12real,k4real}.pt`.
+
+### Held-out legal-gather accuracy (196,085 rows, game-bootstrap CI95)
+
+| Arm | Accuracy | Δ vs nohist | Δ vs k12const |
+|---|---:|---:|---:|
+| K=0 | 45.80% | — | −0.14pp |
+| K=12 const | 45.94% | +0.14pp | — |
+| K=4 real | 46.12% | **+0.320pp [+0.150, +0.484]** | — |
+| K=12 real | 46.25% | **+0.447pp [+0.270, +0.614]** | **+0.302pp [+0.134, +0.470]** |
+
+K4 vs K12 real: −0.127pp [−0.291, +0.034] (inconclusive, K12 nominally
+ahead; K4 captures most of the gain). **Real history information improves
+teacher agreement beyond the capacity control** — accuracy leg passes
+against both baselines. Repetition slice (n=2,538, teacher repeats 210):
+k12real repeats 384, nohist 319 — the history model does repeat more,
+overshooting the teacher.
+
+### Puzzles (DM-10k, Python batched solver)
+
+nohist 44.07% · k12const 39.43% · k12real 45.86% · k4real 47.28%.
+(Secondary metric; absolute levels are low because pilot arms train from
+scratch on 9.35M rows for one epoch. Constant arm is distribution-
+sensitive here: puzzle histories start near-empty, unlike training.)
+
+### Paired-opening Python games (1,000 games, argmax, claim_draw)
+
+| Match (A vs B) | W–D–L (A) | Elo | CI95 |
+|---|---:|---:|---|
+| k12real vs nohist | 9–973–18 | −3 | [−7, +0] |
+| k4real vs nohist | 19–890–91 | −25 | [−32, −18] |
+| k12real vs k12const | 76–502–422 | −125 | [−138, −113] |
+| k12const vs nohist | 424–568–8 | +154 | [+146, +161] |
+
+Replications (swapped sides / seed 777): const beats nohist by +143…+144
+and k12real by +118 — the constant arm's games dominance is robust to
+side and seed. Note the primary pair is draw-saturated (973/1000 draws,
+27 decisive games): its CI lower bound (−7 ≥ −10) passes the literal
+rule but carries little information.
+
+### Verdict
+
+- **Prediction:** supported. History tokens carry real teacher signal
+  (+0.30pp over an identical-capacity constant control, CI excludes 0).
+- **Gameplay:** refuted under this harness. Dummy constant tokens beat
+  real history by ~120 Elo in greedy play; real-history vs baseline is
+  draw-saturated parity, K4 loses to baseline (−25). Working hypothesis:
+  conditioning on *own* greedy move histories is out-of-distribution
+  (training histories are Lc0's) and feeds back into repetition/drawish
+  loops, while constant tokens are feedback-immune and act as registers.
+- **Decision:** the literal doc rule (accuracy CI excludes 0 AND primary
+  match LB ≥ −10) passes for k12real, but the vs-control match failure
+  and draw saturation mean **Rust parity is not justified** on this
+  evidence. The constant-token games anomaly is the follow-up worth
+  chasing (register/dummy tokens in the production net need Rust
+  80-token support; alternatively train history models with noisy/
+  own-move histories — scheduled sampling — to fix the feedback shift).

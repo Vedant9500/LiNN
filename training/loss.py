@@ -64,6 +64,12 @@ class LossV3Config:
     neg_pol_max_margin: float = 2.8
     neg_pol_beta: float = 0.5
     aux_sq_loss: bool = True
+    # Optional v5 policy experiment. Leave the original target bit-identical at zero.
+    policy_cp_mix: float = 0.0
+
+    def __post_init__(self):
+        if not 0.0 <= self.policy_cp_mix <= 1.0:
+            raise ValueError("policy_cp_mix must be in [0, 1]")
 
 
 def unpack_raw_records_v2_gpu(raw: torch.Tensor):
@@ -245,6 +251,28 @@ def aux_mask_targets(masks_u8: torch.Tensor) -> torch.Tensor:
     return ((masks_i64.unsqueeze(-1) >> shifts) & 1).transpose(1, 2).float()  # (B, 64, 4)
 
 
+def close_policy_rows(q_cp, material, num_pvs, pv_mask, scored_mask, q_mask):
+    """Only ordinary, near-equal MultiPV positions with substantial material."""
+    gap = q_cp[:, 0] - q_cp[:, 1]
+    return (
+        (material >= 48) & (num_pvs >= 2) & (q_cp[:, 0].abs() <= 30)
+        & (gap >= 0) & (gap < 100) & ((q_mask & 3) == 0)
+        & (~pv_mask | scored_mask).all(1)
+        & (~scored_mask | (q_cp.abs() <= 4000)).all(1)
+    )
+
+
+def mix_policy_targets(base, q_cp, material, num_pvs, pv_mask, scored_mask, q_mask, slots, mix):
+    """Redistribute only PV mass, keeping hard negatives and non-PV slots fixed."""
+    eligible = close_policy_rows(q_cp, material, num_pvs, pv_mask, scored_mask, q_mask)
+    pv = pv_mask & scored_mask & (((q_mask[:, None] >> slots) & 1) == 0)
+    cp_logits = torch.sigmoid(0.00368208 * q_cp.float()) / 0.02
+    # Finite sentinel keeps even empty (value-only) rows safe.
+    cp_probs = F.softmax(cp_logits.masked_fill(~pv, -1e9), dim=1)
+    mass = (base * pv).sum(1, keepdim=True)
+    return torch.where(eligible[:, None] & pv, torch.lerp(base, cp_probs * mass, mix), base)
+
+
 def compute_losses_v3(
     model,
     raw_batch: torch.Tensor,
@@ -299,6 +327,10 @@ def compute_losses_v3(
     pol_mask = scored_mask if cfg.pol_include_negs else pv_mask
     s_pv = s_q.masked_fill(~pol_mask, -1e9)
     pol_p = F.softmax(s_pv / cfg.tau_pol, dim=1) * pol_mask.float()
+    if cfg.policy_cp_mix:
+        pol_p = mix_policy_targets(
+            pol_p, q_cp, material, num_pvs, pv_mask, scored_mask, q_mask, slots, cfg.policy_cp_mix,
+        )
     pol_slots = q_idx_to_policy_slot(q_idx.masked_fill(q_idx == IDX_PAD, 0)).long()
     logp = F.log_softmax(pol.float(), dim=-1)
     per_pol = -(logp.gather(1, pol_slots) * pol_p).sum(1)

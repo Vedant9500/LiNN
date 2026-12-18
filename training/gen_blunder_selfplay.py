@@ -11,9 +11,11 @@ import argparse
 import json
 import multiprocessing as mp
 import random
+import shutil
 import subprocess
 import time
 from collections import defaultdict
+from pathlib import Path
 
 import chess
 
@@ -21,9 +23,11 @@ SF_DEFAULT = "/home/vedant/sf-src/src/stockfish"
 
 
 class SFWorker:
-    def __init__(self, sf_path: str):
+    def __init__(self, sf_path: str, hash_mb: int = 32):
+        engine = Path(shutil.which(sf_path) or sf_path).resolve()
         self.p = subprocess.Popen(
-            [sf_path],
+            [str(engine)],
+            cwd=engine.parent,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -33,7 +37,7 @@ class SFWorker:
         self._cmd("uci")
         self._wait("uciok")
         self._cmd("setoption name Threads value 1")
-        self._cmd("setoption name Hash value 32")
+        self._cmd(f"setoption name Hash value {hash_mb}")
         self._cmd("isready")
         self._wait("readyok")
 
@@ -44,19 +48,23 @@ class SFWorker:
     def _wait(self, tok: str):
         while True:
             line = self.p.stdout.readline()
-            if not line or tok in line:
+            if not line:
+                raise RuntimeError(f"Stockfish exited waiting for {tok}")
+            if tok in line:
                 return
 
-    def multipv(self, moves_uci: list[str], multipv: int, nodes: int, turn_white: bool):
+    def multipv(self, moves_uci: list[str], multipv: int, nodes: int, turn_white: bool,
+                *, only_move=None, complete=False):
         self._cmd(f"setoption name MultiPV value {multipv}")
         pos = "position startpos" + (" moves " + " ".join(moves_uci) if moves_uci else "")
         self._cmd(pos)
-        self._cmd(f"go nodes {nodes}")
+        self._cmd(f"go nodes {nodes}" + (f" searchmoves {only_move}" if only_move else ""))
         pvs: dict[int, dict] = {}
+        depths = {}
         while True:
             line = self.p.stdout.readline()
             if not line:
-                break
+                raise RuntimeError("Stockfish exited during MultiPV search")
             if line.startswith("info ") and " pv " in line and (" score cp " in line or " score mate " in line):
                 if "upperbound" in line or "lowerbound" in line:
                     continue
@@ -74,14 +82,28 @@ class SFWorker:
                 pv_i = toks.index("pv") + 1
                 pv_moves = toks[pv_i:]
                 if pv_moves:
-                    pvs[mpv] = {
+                    entry = {
                         "first": pv_moves[0],
                         "second": pv_moves[1] if len(pv_moves) > 1 else "",
                         "cp": cp_white,
                         "mate": mate_white,
                     }
+                    if complete:
+                        depth = int(toks[toks.index("depth") + 1])
+                        entry["depth"] = depth
+                        depths.setdefault(depth, {})[mpv] = entry
+                    else:
+                        pvs[mpv] = entry
             elif line.startswith("bestmove "):
                 break
+        if complete:
+            # A stopped iteration can report PV 1 at depth D and PV 2 at D-1.
+            # Don't join these into a ranking, even if all scores are exact.
+            for depth in sorted(depths, reverse=True):
+                group = depths[depth]
+                if len(group) == multipv and len({v["first"] for v in group.values()}) == multipv:
+                    return [group[k] for k in sorted(group)]
+            return []
         return [pvs[k] for k in sorted(pvs.keys())]
 
     def score_move(self, moves_uci: list[str], uci: str, nodes: int, turn_white: bool) -> int | None:

@@ -52,11 +52,15 @@ def export_state_dict(model: PawnV3Transformer) -> dict[str, torch.Tensor]:
     return out
 
 
-def export_model_to_pawn(model: PawnV3Transformer, out_path: str, int8: bool = False, stage1: bool = False):
+def export_model_to_pawn(model: PawnV3Transformer, out_path: str, int8: bool = False, stage1: bool = False,
+                         bf16_rest: bool = False):
+    """Export PAWN1 (fp32) or PAWN2 (int8 block weights). With `bf16_rest`,
+    non-INT8 tensors in PAWN2 are stored as bf16 (tag 2) instead of fp32
+    (tag 0); the Rust loader converts them back to fp32 at load."""
     sd = export_state_dict(model)
     magic = b"PAWN2" if int8 else b"PAWN1"
     total = sum(v.numel() for v in sd.values())
-    n_q = n_f32 = 0
+    n_q = n_f32 = n_bf16 = 0
     with open(out_path, "wb") as f:
         f.write(magic)
         f.write(struct.pack("<I", len(sd)))
@@ -77,13 +81,17 @@ def export_model_to_pawn(model: PawnV3Transformer, out_path: str, int8: bool = F
                 f.write(struct.pack("<I", scales.numel()))
                 f.write(scales.numpy().tobytes())
                 n_q += 1
+            elif int8 and bf16_rest:
+                f.write(struct.pack("B", 2))
+                f.write(v.to(torch.bfloat16).view(torch.uint16).contiguous().numpy().tobytes())
+                n_bf16 += 1
             else:
                 if int8:
                     f.write(struct.pack("B", 0))
                 f.write(v.float().numpy().tobytes())
                 n_f32 += 1
     mb = os.path.getsize(out_path) / 1e6
-    return len(sd), n_q, n_f32, total, mb
+    return len(sd), n_q, n_f32, total, mb, n_bf16
 
 
 def main():
@@ -91,6 +99,7 @@ def main():
     ap.add_argument("inp")
     ap.add_argument("out")
     ap.add_argument("--int8", action="store_true")
+    ap.add_argument("--bf16-rest", action="store_true", help="With --int8: store non-INT8 tensors as bf16 (tag 2) instead of fp32")
     ap.add_argument("--stage1", action="store_true")
     args = ap.parse_args()
 
@@ -122,13 +131,13 @@ def main():
         model.strip_aux_heads()
     model.eval()
 
-    n_t, n_q, n_f32, total, mb = export_model_to_pawn(
-        model, args.out, int8=args.int8, stage1=args.stage1,
+    n_t, n_q, n_f32, total, mb, n_bf16 = export_model_to_pawn(
+        model, args.out, int8=args.int8, stage1=args.stage1, bf16_rest=args.bf16_rest,
     )
     magic = "PAWN2" if args.int8 else "PAWN1"
     print(
         f"export {args.inp} -> {args.out} ({magic}, stage={'1' if args.stage1 else '0'}): "
-        f"{n_t} tensors ({n_q} int8, {n_f32} fp32), {total:,} params, {mb:.2f} MB"
+        f"{n_t} tensors ({n_q} int8, {n_f32} fp32, {n_bf16} bf16), {total:,} params, {mb:.2f} MB"
     )
 
 

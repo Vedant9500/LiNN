@@ -647,6 +647,19 @@ impl PawnNet {
                         }
                         data
                     }
+                    2 => {
+                        // BF16 payload (u16 LE per element), converted to fp32:
+                        // compute paths are unchanged, only storage/rounding differ.
+                        let nbytes = num.checked_mul(2)
+                            .ok_or_else(|| format!("PAWN tensor {name} size overflow"))?;
+                        let raw = take(&mut off, nbytes)?;
+                        let mut data = Vec::with_capacity(num);
+                        for w in raw.chunks_exact(2) {
+                            let bits = u16::from_le_bytes(w.try_into().unwrap());
+                            data.push(f32::from_bits((bits as u32) << 16));
+                        }
+                        data
+                    }
                     other => return Err(format!("unknown PAWN2 tensor tag {other}")),
                 }
             } else {

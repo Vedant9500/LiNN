@@ -51,8 +51,12 @@ assert DISTILL_REC_DT.itemsize == 640
 @dataclass
 class DistillLossConfig:
     target_mode: str = "forward"      # "forward", "visit_prop", "search_q"
-    trunc_mode: str = "renorm"        # "renorm", "residual" (forward mode only)
+    trunc_mode: str = "residual"      # "renorm", "residual" (residual suppresses illegal logits)
     search_q_temp: float = 0.05       # temperature in wp units for search_q mode
+    search_prior_mix: float = 0.15    # blend of teacher_prob in visit_prop/search_q to calibrate 0-visit moves
+    fallback_forward: bool = False    # per-row fallback to forward renorm when search flag is absent (mixed shards)
+    sf_hl_mix: float = 0.50           # blend of hard SF HL-Gauss target into v_sf_bins when sf_v_cp is present
+    err_use_sf: bool = True           # train err_head against sf_v_cp when present (avoids teacher-error blindspot)
     w_v_scalar: float = 0.50
     w_v_sf: float = 0.50
     w_v_wdl: float = 0.50
@@ -62,6 +66,12 @@ class DistillLossConfig:
     w_hard_v: float = 0.0             # masked hard SF WDL/HL-Gauss weight
     mirror_aug: bool = True
     aux_sq_loss: bool = True
+
+    def __post_init__(self):
+        if not 0.0 <= self.search_prior_mix <= 1.0:
+            raise ValueError("search_prior_mix must be in [0, 1]")
+        if not 0.0 <= self.sf_hl_mix <= 1.0:
+            raise ValueError("sf_hl_mix must be in [0, 1]")
 
 
 def unpack_distill_records_gpu(raw: torch.Tensor):
@@ -133,7 +143,7 @@ def compute_losses_distill(
 ):
     """Compute student distillation + optional masked hard-label losses from `(B, 640)` records."""
     (
-        boards, masks_u8, aux, _n_legal, n_stored, _n_visited, _flags,
+        boards, masks_u8, aux, n_legal, n_stored, _n_visited, flags,
         move_idx, teacher_prob, teacher_q_wp, visit_count,
         teacher_wdl, teacher_wp_sf, retained_mass, sf_v_cp, sf_best_idx,
     ) = unpack_distill_records_gpu(raw_batch)
@@ -174,9 +184,15 @@ def compute_losses_distill(
             all_logp = F.log_softmax(pol.float(), dim=-1)
             stored_logp = all_logp.gather(1, pol_slots)
             stored_p = (stored_logp.exp() * stored_m.float()).sum(dim=1)
-            res_t = (1.0 - retained_mass.clamp(0.0, 1.0)).clamp_min(0.0)
+            full_legal = n_stored >= n_legal
+            res_t = torch.where(
+                full_legal,
+                torch.zeros_like(retained_mass, dtype=torch.float32),
+                (1.0 - retained_mass.float().clamp(0.0, 1.0)).clamp_min(0.0),
+            )
             res_s = (1.0 - stored_p).clamp_min(1e-7)
-            per_pol = -((t_raw * stored_logp) * stored_m.float()).sum(dim=1) - res_t * torch.log(res_s)
+            t_f = torch.where(full_legal.unsqueeze(1), t_raw / t_raw.sum(dim=1, keepdim=True).clamp_min(1e-7), t_raw)
+            per_pol = -((t_f * stored_logp) * stored_m.float()).sum(dim=1) - res_t * torch.log(res_s)
         else:
             raise ValueError(f"unknown trunc_mode {cfg.trunc_mode!r}")
         q_mask = stored_m & torch.isfinite(teacher_q_wp)
@@ -184,19 +200,64 @@ def compute_losses_distill(
     elif cfg.target_mode in ("visit_prop", "search_q"):
         visited_m = stored_m & (visit_count > 0)
         # Mode C §16.2: exclude rows with fewer than two visited moves from policy KL.
-        has_pol = (visited_m.sum(dim=1) >= 2).float()
+        has_search_pol = (visited_m.sum(dim=1) >= 2).float()
         if cfg.target_mode == "visit_prop":
             vc = visit_count.float() * visited_m.float()
-            t_dist = vc / vc.sum(dim=1, keepdim=True).clamp_min(1.0)
+            search_dist = vc / vc.sum(dim=1, keepdim=True).clamp_min(1.0)
+            search_flag_bit = DISTILL_FLAG_HAS_SEARCH_VISITS
         else:
             q_valid = visited_m & torch.isfinite(teacher_q_wp)
             q_safe = torch.where(q_valid, teacher_q_wp.float().clamp(0.0, 1.0), torch.full_like(teacher_q_wp, -1e9, dtype=torch.float32))
-            t_dist = F.softmax(q_safe / cfg.search_q_temp, dim=-1) * q_valid.float()
-            has_pol = (q_valid.sum(dim=1) >= 2).float()
-        s_logits = pol.float().gather(1, pol_slots).masked_fill(~visited_m, -1e9)
-        s_logp = F.log_softmax(s_logits, dim=-1)
-        per_pol = -((t_dist * s_logp) * visited_m.float()).sum(dim=1)
-        q_mask = visited_m & torch.isfinite(teacher_q_wp)
+            search_dist = F.softmax(q_safe / cfg.search_q_temp, dim=-1) * q_valid.float()
+            has_search_pol = (q_valid.sum(dim=1) >= 2).float()
+            search_flag_bit = DISTILL_FLAG_HAS_SEARCH_Q
+        fwd_raw = teacher_prob.float().clamp_min(0.0) * stored_m.float()
+        fwd_sum = fwd_raw.sum(dim=1, keepdim=True)
+        fwd_dist = fwd_raw / fwd_sum.clamp_min(1e-7)
+        if cfg.search_prior_mix > 0.0:
+            alpha = torch.where(
+                fwd_sum > 1e-6,
+                torch.full_like(fwd_sum, cfg.search_prior_mix),
+                torch.zeros_like(fwd_sum),
+            )
+            t_search = (1.0 - alpha) * search_dist + alpha * fwd_dist
+        else:
+            t_search = search_dist
+        q_search_mask = visited_m & torch.isfinite(teacher_q_wp)
+        if cfg.fallback_forward:
+            is_search_row = (flags.to(torch.int32) & search_flag_bit) != 0
+            t_dist = torch.where(is_search_row.unsqueeze(1), t_search, fwd_dist)
+            has_fwd_pol = (n_stored >= 1).float() * (fwd_sum.squeeze(1) > 1e-6).float()
+            has_pol = torch.where(is_search_row, has_search_pol, has_fwd_pol)
+            q_mask = torch.where(is_search_row.unsqueeze(1), q_search_mask, stored_m & torch.isfinite(teacher_q_wp))
+        else:
+            t_dist = t_search
+            has_pol = has_search_pol
+            q_mask = q_search_mask
+        if cfg.trunc_mode == "renorm":
+            s_logits = pol.float().gather(1, pol_slots).masked_fill(~stored_m, -1e9)
+            s_logp = F.log_softmax(s_logits, dim=-1)
+            per_pol = -((t_dist * s_logp) * stored_m.float()).sum(dim=1)
+        elif cfg.trunc_mode == "residual":
+            all_logp = F.log_softmax(pol.float(), dim=-1)
+            stored_logp = all_logp.gather(1, pol_slots)
+            stored_p = (stored_logp.exp() * stored_m.float()).sum(dim=1)
+            full_legal = n_stored >= n_legal
+            res_t = torch.where(
+                full_legal,
+                torch.zeros_like(retained_mass, dtype=torch.float32),
+                (1.0 - retained_mass.float().clamp(0.0, 1.0)).clamp_min(0.0),
+            )
+            res_s = (1.0 - stored_p).clamp_min(1e-7)
+            if cfg.fallback_forward:
+                fwd_t = torch.where(full_legal.unsqueeze(1), fwd_dist, fwd_raw)
+                fwd_ce = -((fwd_t * stored_logp) * stored_m.float()).sum(dim=1) - res_t * torch.log(res_s)
+                search_ce = -((t_search * stored_logp) * stored_m.float()).sum(dim=1) - res_t * torch.log(res_s)
+                per_pol = torch.where(is_search_row, search_ce, fwd_ce)
+            else:
+                per_pol = -((t_dist * stored_logp) * stored_m.float()).sum(dim=1) - res_t * torch.log(res_s)
+        else:
+            raise ValueError(f"unknown trunc_mode {cfg.trunc_mode!r}")
         target_best_slot = pol_slots.gather(1, t_dist.argmax(dim=1, keepdim=True)).squeeze(1)
     else:
         raise ValueError(f"unknown target_mode {cfg.target_mode!r}")
@@ -207,16 +268,42 @@ def compute_losses_distill(
     wdl_t = teacher_wdl.float().clamp(0.0, 1.0)
     wdl_t = wdl_t / wdl_t.sum(dim=-1, keepdim=True).clamp_min(1e-7)
     wp_t = teacher_wp_sf.float().clamp(0.0, 1.0)
-    l_v_wdl = -(F.log_softmax(v_wdl.float(), dim=-1) * wdl_t).sum(dim=-1).mean()
-    hl_t = hl_gauss_targets(wp_t, tables.edges, tables.sigma)
+    has_hv_bool = sf_v_cp > CP_PAD
+    need_sf_v = (cfg.w_hard_v > 0.0) or (cfg.sf_hl_mix > 0.0) or cfg.err_use_sf
+    if need_sf_v:
+        mat = material_from_boards(boards, tables.mat_weights)
+        _, w_sf, d_sf, l_sf, wp_sf = scores_to_s_and_wdl(sf_v_cp, mat)
+        hl_sf = hl_gauss_targets(wp_sf, tables.edges, tables.sigma)
+        wdl_sf = torch.stack([w_sf, d_sf, l_sf], dim=-1)
+    else:
+        wp_sf = wdl_sf = hl_sf = None
+
+    # dump_distill --mode modec writes placeholder binary WDL [root_wp, 0, 1-root_wp]
+    # (no 3-way WDL head in Stage-1 bins); mask those from 3-way KL so they don't
+    # force D -> 0 against real 3-way forward-distilled shards.
+    has_search_flag = (flags.to(torch.int32) & (DISTILL_FLAG_HAS_SEARCH_VISITS | DISTILL_FLAG_HAS_SEARCH_Q)) != 0
+    has_real_wdl = (~(has_search_flag & (wdl_t[:, 1] <= 1e-6))).float()
+    per_v_wdl = -(F.log_softmax(v_wdl.float(), dim=-1) * wdl_t).sum(dim=-1)
+    l_v_wdl = (per_v_wdl * has_real_wdl).sum() / has_real_wdl.sum().clamp_min(1.0)
+
+    hl_teacher = hl_gauss_targets(wp_t, tables.edges, tables.sigma)
+    if hl_sf is not None and cfg.sf_hl_mix > 0.0:
+        hl_mix = (1.0 - cfg.sf_hl_mix) * hl_teacher + cfg.sf_hl_mix * hl_sf
+        hl_t = torch.where(has_hv_bool.unsqueeze(1), hl_mix, hl_teacher)
+    else:
+        hl_t = hl_teacher
     l_v_sf = -(F.log_softmax(v_sf_bins.float(), dim=-1) * hl_t).sum(dim=-1).mean()
 
     l_v_scalar = torch.zeros((), device=pol.device, dtype=torch.float32)
     if cfg.w_v_scalar > 0.0:
-        wp_wdl_t = (wdl_t[:, 0] + 0.5 * wdl_t[:, 1]).clamp(0.0, 1.0)
-        l_v_scalar = F.binary_cross_entropy_with_logits(val.float(), wp_wdl_t)
+        wp_wdl_target = (wdl_t[:, 0] + 0.5 * wdl_t[:, 1]).clamp(0.0, 1.0)
+        l_v_scalar = F.binary_cross_entropy_with_logits(val.float(), wp_wdl_target)
 
-    err_target = (2.0 * (wp_t - wp_sf_hat.detach()).abs()).clamp(0.0, 1.0)
+    if wp_sf is not None and cfg.err_use_sf:
+        err_ref_wp = torch.where(has_hv_bool, wp_sf, wp_t)
+    else:
+        err_ref_wp = wp_t
+    err_target = (2.0 * (err_ref_wp - wp_sf_hat.detach()).abs()).clamp(0.0, 1.0)
     l_err = F.smooth_l1_loss(torch.sigmoid(err_logit.float()), err_target, beta=0.05)
 
     # 3. Masked Action-Q distillation (strictly over q_mask, avoiding unvisited NaNs)
@@ -237,12 +324,8 @@ def compute_losses_distill(
 
     l_hard_v = torch.zeros((), device=pol.device, dtype=torch.float32)
     if cfg.w_hard_v > 0.0:
-        has_hv = (sf_v_cp > CP_PAD).float()
+        has_hv = has_hv_bool.float()
         hv_denom = has_hv.sum().clamp_min(1.0)
-        mat = material_from_boards(boards, tables.mat_weights)
-        _, w_sf, d_sf, l_sf, wp_sf = scores_to_s_and_wdl(sf_v_cp, mat)
-        wdl_sf = torch.stack([w_sf, d_sf, l_sf], dim=-1)
-        hl_sf = hl_gauss_targets(wp_sf, tables.edges, tables.sigma)
         lv_s = (-(F.log_softmax(v_sf_bins.float(), dim=-1) * hl_sf).sum(dim=-1) * has_hv).sum() / hv_denom
         lv_w = (-(F.log_softmax(v_wdl.float(), dim=-1) * wdl_sf).sum(dim=-1) * has_hv).sum() / hv_denom
         l_hard_v = 0.5 * (lv_s + lv_w)
@@ -267,7 +350,9 @@ def compute_losses_distill(
 
     if compute_acc:
         acc_m = has_pol > 0.5
-        acc = ((pol.argmax(1) == target_best_slot) & acc_m).float().sum() / acc_m.float().sum().clamp_min(1.0)
+        s_acc_logits = pol.float().gather(1, pol_slots).masked_fill(~stored_m, -1e9)
+        pred_slot = pol_slots.gather(1, s_acc_logits.argmax(1, keepdim=True)).squeeze(1)
+        acc = ((pred_slot == target_best_slot) & acc_m).float().sum() / acc_m.float().sum().clamp_min(1.0)
     else:
         acc = torch.zeros((), device=pol.device, dtype=torch.float32)
 

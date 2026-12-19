@@ -21,8 +21,11 @@ from geometry import (
     INPUT_MASK_NAMES,
     GeometryTables,
     build_rel_gab_index,
+    compute_attack_counts,
     compute_geo_maps,
+    compute_isolated_pawns,
     compute_king_rel_indices,
+    compute_passed_pawns,
     unpack_masks_to_sq,
 )
 from pawn_board import N_CASTLE, N_EP, N_PIECE
@@ -68,6 +71,9 @@ class PawnV3Config:
     # Sequential/history pilot: K trailing-move tokens appended after think
     # tokens (slot j = move played j+1 plies ago). 0 = legacy behavior.
     history_moves: int = 0
+    # In-forward ply-0 bitboard embeddings (I5 pawn structure + attack counts).
+    use_pawn_struct: bool = False
+    use_attack_counts: bool = False
 
     def __post_init__(self):
         self.attn_skip_layers = tuple(sorted({int(i) for i in self.attn_skip_layers}))
@@ -317,9 +323,33 @@ class PawnV3Transformer(nn.Module):
             self.kr_opp_r = None
             self.kr_opp_f = None
 
+        # I5: In-forward pawn structure (passed + isolated) embeddings
+        if cfg.use_pawn_struct:
+            self.ps_own_passed = nn.Embedding(2, d)
+            self.ps_opp_passed = nn.Embedding(2, d)
+            self.ps_own_iso = nn.Embedding(2, d)
+            self.ps_opp_iso = nn.Embedding(2, d)
+            for emb in (self.ps_own_passed, self.ps_opp_passed, self.ps_own_iso, self.ps_opp_iso):
+                nn.init.zeros_(emb.weight)
+        else:
+            self.ps_own_passed = None
+            self.ps_opp_passed = None
+            self.ps_own_iso = None
+            self.ps_opp_iso = None
+
+        # Attack/defense counts per square (own/opp geometric attackers, clamped 0..7)
+        if cfg.use_attack_counts:
+            self.ac_own = nn.Embedding(8, d)
+            self.ac_opp = nn.Embedding(8, d)
+            nn.init.zeros_(self.ac_own.weight)
+            nn.init.zeros_(self.ac_opp.weight)
+        else:
+            self.ac_own = None
+            self.ac_opp = None
+
         # Geometry lookup tables (non-persistent buffers when needed)
         self.geo_channels = GEO_PACKS[cfg.geo_pack]
-        if self.geo_channels or cfg.use_king_rel:
+        if self.geo_channels or cfg.use_king_rel or cfg.use_attack_counts:
             self.geo_tables = GeometryTables()
         else:
             self.geo_tables = None
@@ -422,7 +452,13 @@ class PawnV3Transformer(nn.Module):
         self.cfg.use_v3_heads = False
         self.cfg.split_vh = False
 
-    def _embed_inputs(self, boards: torch.Tensor, aux: torch.Tensor, masks: torch.Tensor | None = None):
+    def _embed_inputs(
+        self,
+        boards: torch.Tensor,
+        aux: torch.Tensor,
+        masks: torch.Tensor | None = None,
+        att_map: torch.Tensor | None = None,
+    ):
         x = self.piece(boards)
         if self.square is not None:
             x = x + self.square
@@ -435,6 +471,21 @@ class PawnV3Transformer(nn.Module):
                 + self.kr_opp_r(dr_opp)
                 + self.kr_opp_f(df_opp)
             )
+        if self.ps_own_passed is not None:
+            own_p, opp_p = compute_passed_pawns(boards)
+            own_i, opp_i = compute_isolated_pawns(boards)
+            x = (
+                x
+                + self.ps_own_passed(own_p)
+                + self.ps_opp_passed(opp_p)
+                + self.ps_own_iso(own_i)
+                + self.ps_opp_iso(opp_i)
+            )
+        if self.ac_own is not None:
+            if att_map is None:
+                att_map = compute_geo_maps(boards, ("att",), self.geo_tables, dtype=torch.bool)[:, 0]
+            n_own, n_opp = compute_attack_counts(boards, att_map)
+            x = x + self.ac_own(n_own) + self.ac_opp(n_opp)
         if self.input_mask_idx:
             if masks is None:
                 raise ValueError(f"masks required when input_masks={self.cfg.input_masks!r}")
@@ -454,19 +505,21 @@ class PawnV3Transformer(nn.Module):
 
     def forward_backbone(self, boards, aux, masks=None, return_skips: bool = False, history=None):
         B = boards.shape[0]
-        x = self._embed_inputs(boards, aux, masks=masks)
+        use_bf16 = self.cfg.backbone_bf16 and boards.device.type == "cuda"
+        geo_maps_4d = compute_geo_maps(
+            boards, self.geo_channels, self.geo_tables,
+            dtype=torch.bfloat16 if use_bf16 else torch.float32,
+        ) if self.geo_channels else None
+        att_map = None
+        if self.ac_own is not None and geo_maps_4d is not None and "att" in self.geo_channels:
+            att_map = geo_maps_4d[:, self.geo_channels.index("att")]
+        x = self._embed_inputs(boards, aux, masks=masks, att_map=att_map)
         x = torch.cat([x, self.think.unsqueeze(0).expand(B, -1, -1)], dim=1)
         if self.cfg.history_moves > 0:
             if history is None:
                 raise ValueError("history required when history_moves > 0")
             x = torch.cat([x, self._embed_history(history)], dim=1)
-        use_bf16 = self.cfg.backbone_bf16 and x.device.type == "cuda"
-        geo_maps = compute_geo_maps(
-            boards, self.geo_channels, self.geo_tables,
-            dtype=torch.bfloat16 if use_bf16 else torch.float32,
-        ) if self.geo_channels else None
-        if geo_maps is not None:
-            geo_maps = geo_maps.reshape(B, len(self.geo_channels), 64 * 64)
+        geo_maps = geo_maps_4d.reshape(B, len(self.geo_channels), 64 * 64) if geo_maps_4d is not None else None
         tpl_wb = (self.templates.weight[self.rel_idx], self.templates.bias[self.rel_idx]) \
             if (self.templates is not None and self.rel_idx is not None) else None
 

@@ -479,7 +479,11 @@ class DistillationTests(unittest.TestCase):
         arr["sf_best_idx"][:] = IDX_PAD
 
         raw = torch.from_numpy(arr.view("u1").reshape(4, 640))
-        for mode, trunc in (("forward", "renorm"), ("forward", "residual"), ("visit_prop", "renorm"), ("search_q", "renorm")):
+        for mode, trunc in (
+            ("forward", "renorm"), ("forward", "residual"),
+            ("visit_prop", "renorm"), ("visit_prop", "residual"),
+            ("search_q", "renorm"), ("search_q", "residual"),
+        ):
             m.zero_grad(set_to_none=True)
             dcfg = DistillLossConfig(
                 target_mode=mode, trunc_mode=trunc, mirror_aug=False,
@@ -489,6 +493,285 @@ class DistillationTests(unittest.TestCase):
             self.assertTrue(torch.isfinite(tot), f"non-finite loss for {mode}/{trunc}")
             self.assertEqual(float(met["rep"]), 0.0)  # unlabeled SF terms must stay 0
             tot.backward()
+
+    def test_distill_modec_calibrates_unvisited_tail(self):
+        torch.manual_seed(0)
+        cfg = PawnV3Config(dim=32, heads=2, layers=1, gab=False, policy_dim=16, q_dim=16, backbone_bf16=False)
+        m = PawnV3Transformer(cfg, use_triton_attn=False)
+        tables = LossHelperTables("cpu", cfg.n_hl_bins, cfg.hl_sigma_bins)
+
+        arr = np.zeros(1, dtype=DISTILL_REC_DT)
+        arr["boards"][0, 4] = 6; arr["boards"][0, 60] = 12; arr["boards"][0, 12] = 1
+        arr["move_idx"][:] = IDX_PAD
+        slots = [12 * 64 + 28, 12 * 64 + 20, 4 * 64 + 5, 4 * 64 + 3]
+        for i, mv in enumerate(slots):
+            arr["move_idx"][0, i] = mv
+        arr["n_legal"][0] = 4
+        arr["n_stored"][0] = 4
+        arr["visit_count"][0, :4] = [30, 10, 0, 0]
+        arr["teacher_q_wp"][:] = np.nan
+        arr["teacher_q_wp"][0, 0] = 0.70
+        arr["teacher_q_wp"][0, 1] = 0.55
+        # Unvisited slot 2 has meaningful prior (0.14), slot 3 is blunder-tier (0.01)
+        arr["teacher_prob"][0, :4] = [0.55, 0.30, 0.14, 0.01]
+        arr["retained_mass"][0] = 1.0
+        arr["teacher_wdl"][0] = [0.6, 0.3, 0.1]
+        arr["teacher_wp_sf"][0] = 0.75
+        arr["sf_v_cp"][0] = CP_PAD
+        arr["sf_best_idx"][0] = IDX_PAD
+        raw = torch.from_numpy(arr.view("u1").reshape(1, 640))
+
+        with self.assertRaises(ValueError):
+            DistillLossConfig(search_prior_mix=-0.1)
+        with self.assertRaises(ValueError):
+            DistillLossConfig(search_prior_mix=1.1)
+
+        # Unvisited slots must receive non-zero policy gradient even when search_prior_mix=0.0,
+        # and search_prior_mix>0 must distinguish slot 2 (0.14) from slot 3 (0.01).
+        for mode in ("visit_prop", "search_q"):
+            for mix in (0.0, 0.15):
+                m.zero_grad(set_to_none=True)
+                dcfg = DistillLossConfig(target_mode=mode, search_prior_mix=mix, mirror_aug=False)
+                tot, _ = compute_losses_distill(m, raw, dcfg, tables, aux_w=0.0)
+                tot.backward()
+                grad_norm = sum(p.grad.abs().sum().item() for p in (m.pq.weight, m.pk.weight) if p.grad is not None)
+                self.assertGreater(grad_norm, 0.0)
+
+        # Direct logit-gradient check on unvisited slots (slot 2 prior=0.14 vs slot 3 prior=0.01)
+        class _LogitStub(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.pol = torch.nn.Parameter(torch.zeros(1, 4288))
+                self.cfg = cfg
+
+            def forward(self, boards, aux, return_aux=False, q_idx=None, masks=None):
+                B = boards.shape[0]
+                return {
+                    "pol": self.pol.expand(B, -1),
+                    "val": torch.zeros(B),
+                    "v_sf_bins": torch.zeros(B, cfg.n_hl_bins),
+                    "v_wdl": torch.zeros(B, 3),
+                    "err": torch.zeros(B),
+                    "q_logits": torch.zeros(B, K_DISTILL),
+                    "wp_sf_hat": torch.full((B,), 0.5),
+                }
+
+        stub = _LogitStub()
+        for mode in ("visit_prop", "search_q"):
+            # Even with mix=0.0, unvisited legal slots must have positive dL/dpol (pushed down by softmax over stored_m)
+            stub.zero_grad(set_to_none=True)
+            dcfg0 = DistillLossConfig(target_mode=mode, search_prior_mix=0.0, mirror_aug=False,
+                                      w_v_scalar=0.0, w_v_sf=0.0, w_v_wdl=0.0, w_q=0.0, w_err=0.0)
+            tot0, _ = compute_losses_distill(stub, raw, dcfg0, tables, aux_w=0.0)
+            tot0.backward()
+            self.assertGreater(float(stub.pol.grad[0, slots[2]]), 0.0)
+            self.assertAlmostEqual(float(stub.pol.grad[0, slots[2]]), float(stub.pol.grad[0, slots[3]]), places=6)
+
+            # With mix=0.15, slot 2 (prior 0.14) gets stronger upward pull (smaller dL/dpol) than slot 3 (prior 0.01)
+            stub.zero_grad(set_to_none=True)
+            dcfg1 = DistillLossConfig(target_mode=mode, search_prior_mix=0.15, mirror_aug=False,
+                                      w_v_scalar=0.0, w_v_sf=0.0, w_v_wdl=0.0, w_q=0.0, w_err=0.0)
+            tot1, _ = compute_losses_distill(stub, raw, dcfg1, tables, aux_w=0.0)
+            tot1.backward()
+            g2 = float(stub.pol.grad[0, slots[2]])
+            g3 = float(stub.pol.grad[0, slots[3]])
+            self.assertLess(g2, g3, f"mode={mode}: unvisited higher-prior slot should get stronger upward pull")
+
+    def test_distill_mixed_batch_fallback_forward(self):
+        from distill import DISTILL_FLAG_HAS_SEARCH_Q, DISTILL_FLAG_HAS_SEARCH_VISITS
+        cfg = PawnV3Config(dim=32, heads=2, layers=1, gab=False, policy_dim=16, q_dim=16, backbone_bf16=False)
+        tables = LossHelperTables("cpu", cfg.n_hl_bins, cfg.hl_sigma_bins)
+
+        arr = np.zeros(2, dtype=DISTILL_REC_DT)
+        arr["boards"][:, 4] = 6; arr["boards"][:, 60] = 12; arr["boards"][:, 12] = 1
+        arr["move_idx"][:] = IDX_PAD
+        slots = [12 * 64 + 28, 12 * 64 + 20, 4 * 64 + 5]
+        for i, mv in enumerate(slots):
+            arr["move_idx"][:, i] = mv
+        arr["n_legal"][:] = 3
+        arr["n_stored"][:] = 3
+        arr["teacher_prob"][:, :3] = [0.2, 0.7, 0.1]  # forward prefers slot 1
+        arr["retained_mass"][:] = 1.0
+        arr["teacher_q_wp"][:] = np.nan
+        arr["teacher_q_wp"][:, :3] = [0.80, 0.50, 0.40]  # search prefers slot 0
+        arr["teacher_wdl"][:] = [0.6, 0.3, 0.1]
+        arr["teacher_wp_sf"][:] = 0.75
+        arr["sf_v_cp"][:] = CP_PAD
+        arr["sf_best_idx"][:] = IDX_PAD
+
+        # Row 0: Mode-C row with search flags (prefers slot 0)
+        arr["flags"][0] = DISTILL_FLAG_HAS_SEARCH_VISITS | DISTILL_FLAG_HAS_SEARCH_Q
+        arr["visit_count"][0, :3] = [50, 10, 0]
+        # Row 1: forward-only row (0 visits, no search flags -> must fall back to forward, prefers slot 1)
+        arr["flags"][1] = 0
+        arr["visit_count"][1, :3] = [0, 0, 0]
+        raw = torch.from_numpy(arr.view("u1").reshape(2, 640))
+
+        class _PerRowStub(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.pol = torch.nn.Parameter(torch.zeros(2, 4288))
+                self.cfg = cfg
+
+            def forward(self, boards, aux, return_aux=False, q_idx=None, masks=None):
+                B = boards.shape[0]
+                return {
+                    "pol": self.pol,
+                    "val": torch.zeros(B),
+                    "v_sf_bins": torch.zeros(B, cfg.n_hl_bins),
+                    "v_wdl": torch.zeros(B, 3),
+                    "err": torch.zeros(B),
+                    "q_logits": torch.zeros(B, K_DISTILL),
+                    "wp_sf_hat": torch.full((B,), 0.5),
+                }
+
+        for mode in ("visit_prop", "search_q"):
+            stub = _PerRowStub()
+            dcfg = DistillLossConfig(
+                target_mode=mode, search_prior_mix=0.0, fallback_forward=True,
+                mirror_aug=False, w_v_scalar=0.0, w_v_sf=0.0, w_v_wdl=0.0, w_q=0.0, w_err=0.0,
+            )
+            tot, _ = compute_losses_distill(stub, raw, dcfg, tables, aux_w=0.0)
+            tot.backward()
+            # Row 0 uses search target (slot 0 > slot 1)
+            self.assertLess(float(stub.pol.grad[0, slots[0]]), float(stub.pol.grad[0, slots[1]]))
+            # Row 1 falls back to forward target (slot 1 > slot 0)
+            self.assertLess(float(stub.pol.grad[1, slots[1]]), float(stub.pol.grad[1, slots[0]]))
+
+            # Without fallback_forward, row 1 must have zero policy gradient
+            stub_nf = _PerRowStub()
+            dcfg_nf = DistillLossConfig(
+                target_mode=mode, search_prior_mix=0.0, fallback_forward=False,
+                mirror_aug=False, w_v_scalar=0.0, w_v_sf=0.0, w_v_wdl=0.0, w_q=0.0, w_err=0.0,
+            )
+            tot_nf, _ = compute_losses_distill(stub_nf, raw, dcfg_nf, tables, aux_w=0.0)
+            tot_nf.backward()
+            self.assertEqual(float(stub_nf.pol.grad[1].abs().sum()), 0.0)
+
+        # Placeholder binary WDL [root_wp, 0, 1-root_wp] on Mode-C row 0 must have zero v_wdl grad,
+        # while forward row 1 (even if D>0 or D=0) still trains v_wdl.
+        class _WdlStub(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.v_wdl = torch.nn.Parameter(torch.zeros(2, 3))
+                self.cfg = cfg
+
+            def forward(self, boards, aux, return_aux=False, q_idx=None, masks=None):
+                B = boards.shape[0]
+                return {
+                    "pol": torch.zeros(B, 4288),
+                    "val": torch.zeros(B),
+                    "v_sf_bins": torch.zeros(B, cfg.n_hl_bins),
+                    "v_wdl": self.v_wdl,
+                    "err": torch.zeros(B),
+                    "q_logits": torch.zeros(B, K_DISTILL),
+                    "wp_sf_hat": torch.full((B,), 0.5),
+                }
+
+        arr_w = arr.copy()
+        arr_w["teacher_wdl"][0] = [0.6, 0.0, 0.4]  # Mode-C placeholder D=0
+        arr_w["teacher_wdl"][1] = [0.3, 0.5, 0.2]  # Forward real 3-way
+        raw_w = torch.from_numpy(arr_w.view("u1").reshape(2, 640))
+        wstub = _WdlStub()
+        dcfg_w = DistillLossConfig(
+            target_mode="visit_prop", fallback_forward=True, mirror_aug=False,
+            w_v_scalar=0.0, w_v_sf=0.0, w_v_wdl=1.0, w_q=0.0, w_err=0.0,
+        )
+        tot_w, _ = compute_losses_distill(wstub, raw_w, dcfg_w, tables, aux_w=0.0)
+        tot_w.backward()
+        self.assertEqual(float(wstub.v_wdl.grad[0].abs().sum()), 0.0)
+        self.assertGreater(float(wstub.v_wdl.grad[1].abs().sum()), 0.0)
+
+    def test_distill_calibration_fixes(self):
+        from distill import DISTILL_FLAG_HAS_SEARCH_Q, DISTILL_FLAG_HAS_SEARCH_VISITS
+        from loss import hl_gauss_targets, material_from_boards, scores_to_s_and_wdl
+        cfg = PawnV3Config(dim=32, heads=2, layers=1, gab=False, policy_dim=16, q_dim=16, backbone_bf16=False)
+        tables = LossHelperTables("cpu", cfg.n_hl_bins, cfg.hl_sigma_bins)
+
+        arr = np.zeros(2, dtype=DISTILL_REC_DT)
+        arr["boards"][:, 4] = 6; arr["boards"][:, 60] = 12; arr["boards"][:, 12] = 1
+        arr["move_idx"][:] = IDX_PAD
+        slots = [12 * 64 + 28, 12 * 64 + 20, 4 * 64 + 5]
+        for i, mv in enumerate(slots):
+            arr["move_idx"][:, i] = mv
+        arr["n_legal"][:] = 3
+        arr["n_stored"][:] = 3
+        arr["teacher_prob"][:, :3] = [0.7, 0.2, 0.1]
+        arr["retained_mass"][:] = 1.0
+        arr["visit_count"][:, :3] = [30, 10, 0]
+        arr["teacher_q_wp"][:] = np.nan
+        arr["teacher_q_wp"][:, :2] = [0.75, 0.50]
+        arr["flags"][:] = DISTILL_FLAG_HAS_SEARCH_VISITS | DISTILL_FLAG_HAS_SEARCH_Q
+        arr["teacher_wdl"][:] = [0.5, 0.3, 0.2]
+        arr["teacher_wp_sf"][:] = 0.50
+        # Row 0 has real SF label far from teacher_wp_sf; row 1 is unlabeled (CP_PAD)
+        arr["sf_v_cp"][0] = 400
+        arr["sf_v_cp"][1] = CP_PAD
+        arr["sf_best_idx"][:] = IDX_PAD
+        raw = torch.from_numpy(arr.view("u1").reshape(2, 640))
+
+        class _CalStub(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                pol_init = torch.zeros(2, 4288)
+                pol_init[:, 0] = 100.0        # illegal slot far above all legal moves
+                pol_init[:, slots[0]] = 2.0   # best legal move
+                self.pol = torch.nn.Parameter(pol_init)
+                self.v_sf = torch.nn.Parameter(torch.zeros(2, cfg.n_hl_bins))
+                self.err = torch.nn.Parameter(torch.full((2,), -2.0))
+                self.cfg = cfg
+
+            def forward(self, boards, aux, return_aux=False, q_idx=None, masks=None):
+                B = boards.shape[0]
+                return {
+                    "pol": self.pol,
+                    "val": torch.zeros(B),
+                    "v_sf_bins": self.v_sf,
+                    "v_wdl": torch.zeros(B, 3),
+                    "err": self.err,
+                    "q_logits": torch.zeros(B, K_DISTILL),
+                    "wp_sf_hat": torch.full((B,), 0.5),
+                }
+
+        # 1. Legal-masked compute_acc ignores illegal slot 0, and residual suppresses illegal slot 0
+        for mode in ("forward", "visit_prop", "search_q"):
+            stub_res = _CalStub()
+            dcfg_res = DistillLossConfig(target_mode=mode, trunc_mode="residual", mirror_aug=False)
+            tot, met = compute_losses_distill(stub_res, raw, dcfg_res, tables, aux_w=0.0)
+            self.assertEqual(float(met["acc"]), 1.0, f"legal acc failed for {mode}/residual")
+            tot.backward()
+            self.assertGreater(float(stub_res.pol.grad[0, 0]), 0.0, f"illegal logit not suppressed for {mode}/residual")
+
+            stub_ren = _CalStub()
+            dcfg_ren = DistillLossConfig(target_mode=mode, trunc_mode="renorm", mirror_aug=False)
+            tot2, met2 = compute_losses_distill(stub_ren, raw, dcfg_ren, tables, aux_w=0.0)
+            self.assertEqual(float(met2["acc"]), 1.0, f"legal acc failed for {mode}/renorm")
+            tot2.backward()
+            self.assertEqual(float(stub_ren.pol.grad[0, 0]), 0.0)
+
+        # 2. err_head uses sf_v_cp on row 0 (wp_sf != 0.5 == wp_sf_hat -> nonzero target > err_hat -> negative grad)
+        #    and stays on teacher_wp_sf=0.5 on unlabeled row 1 (target=0 -> positive grad pulling err down).
+        stub_e = _CalStub()
+        dcfg_e = DistillLossConfig(target_mode="forward", mirror_aug=False, w_err=1.0, w_v_scalar=0.0, w_v_sf=0.0, w_v_wdl=0.0, w_q=0.0)
+        tot_e, _ = compute_losses_distill(stub_e, raw, dcfg_e, tables, aux_w=0.0)
+        tot_e.backward()
+        self.assertLess(float(stub_e.err.grad[0]), 0.0)
+        self.assertGreater(float(stub_e.err.grad[1]), 0.0)
+
+        # 3. v_sf_bins blends sf_hl_mix=0.5 on SF-labeled row 0 and stays pure teacher on unlabeled row 1.
+        stub_v = _CalStub()
+        dcfg_v = DistillLossConfig(target_mode="forward", mirror_aug=False, sf_hl_mix=0.5, w_v_sf=1.0, w_v_scalar=0.0, w_v_wdl=0.0, w_q=0.0, w_err=0.0)
+        tot_v, _ = compute_losses_distill(stub_v, raw, dcfg_v, tables, aux_w=0.0)
+        tot_v.backward()
+        boards_t = torch.from_numpy(arr["boards"]).long()
+        mat = material_from_boards(boards_t, tables.mat_weights)
+        wp_sf = scores_to_s_and_wdl(torch.from_numpy(arr["sf_v_cp"]).to(torch.int32), mat)[4]
+        hl_t = hl_gauss_targets(torch.from_numpy(arr["teacher_wp_sf"]).float(), tables.edges, tables.sigma)
+        hl_s = hl_gauss_targets(wp_sf, tables.edges, tables.sigma)
+        expected_r0 = (torch.full((cfg.n_hl_bins,), 1.0 / cfg.n_hl_bins) - (0.5 * hl_t[0] + 0.5 * hl_s[0])) / 2.0
+        expected_r1 = (torch.full((cfg.n_hl_bins,), 1.0 / cfg.n_hl_bins) - hl_t[1]) / 2.0
+        self.assertTrue(torch.allclose(stub_v.v_sf.grad[0], expected_r0, atol=1e-5))
+        self.assertTrue(torch.allclose(stub_v.v_sf.grad[1], expected_r1, atol=1e-5))
 
     def test_end_to_end_dump_distill_and_label(self):
         dump_bin = Path(__file__).resolve().parent.parent / "target" / "release" / "dump_distill"
@@ -668,6 +951,157 @@ class GeoPopcountTests(unittest.TestCase):
         )
         self.assertEqual(got_bf16.dtype, torch.bfloat16)
         self.assertTrue(torch.equal(got_bf16.float(), got))
+
+
+class TestPawnStructAndAttackCounts(unittest.TestCase):
+    def test_passed_isolated_and_attack_counts_match_reference(self):
+        from geometry import (
+            compute_attack_counts,
+            compute_geo_maps,
+            compute_isolated_pawns,
+            compute_passed_pawns,
+        )
+
+        rng = np.random.default_rng(123)
+        boards_np = rng.integers(0, 13, size=(6, 64))
+        # Ensure some edge cases: rank 0/7 pawns, passed pawn on file 0, isolated pawn on file 7.
+        boards_np[0] = 0
+        boards_np[0, 6 * 8 + 0] = 1  # own passed & isolated on a7
+        boards_np[0, 1 * 8 + 7] = 7  # opp passed & isolated on h2
+        boards_np[0, 3 * 8 + 3] = 1  # own d4 blocked by opp e5 (not passed)
+        boards_np[0, 4 * 8 + 4] = 7  # opp e5
+        boards_np[0, 2 * 8 + 2] = 1  # own c3 protects d4 (not isolated)
+        boards_np[0, 0 * 8 + 4] = 6
+        boards_np[0, 7 * 8 + 4] = 12
+        # Star-attacked square d4 with >7 own attackers to verify clamping at 7.
+        boards_np[1] = 0
+        for sq in (3 * 8 + 0, 3 * 8 + 1, 3 * 8 + 2, 0 * 8 + 3, 1 * 8 + 3, 2 * 8 + 3,
+                   1 * 8 + 1, 2 * 8 + 2, 2 * 8 + 4, 1 * 8 + 5):
+            boards_np[1, sq] = 5  # own queens
+        boards_np[1, 0 * 8 + 7] = 6
+        boards_np[1, 7 * 8 + 7] = 12
+
+        boards = torch.from_numpy(boards_np)
+        own_p, opp_p = compute_passed_pawns(boards)
+        own_i, opp_i = compute_isolated_pawns(boards)
+        tables = GeometryTables()
+        att_f = compute_geo_maps(boards, ("att",), tables, dtype=torch.float32)[:, 0]
+        att_b = compute_geo_maps(boards, ("att",), tables, dtype=torch.bool)[:, 0]
+        n_own_f, n_opp_f = compute_attack_counts(boards, att_f)
+        n_own_b, n_opp_b = compute_attack_counts(boards, att_b)
+        self.assertTrue(torch.equal(n_own_f, n_own_b))
+        self.assertTrue(torch.equal(n_opp_f, n_opp_b))
+
+        for b in range(boards_np.shape[0]):
+            g = boards_np[b].reshape(8, 8)
+            for s in range(64):
+                r, f = divmod(s, 8)
+                exp_op = int(
+                    g[r, f] == 1
+                    and not any(
+                        g[rr, ff] == 7
+                        for rr in range(r + 1, 8)
+                        for ff in (f - 1, f, f + 1)
+                        if 0 <= ff < 8
+                    )
+                )
+                exp_ep = int(
+                    g[r, f] == 7
+                    and not any(
+                        g[rr, ff] == 1
+                        for rr in range(0, r)
+                        for ff in (f - 1, f, f + 1)
+                        if 0 <= ff < 8
+                    )
+                )
+                exp_oi = int(
+                    g[r, f] == 1
+                    and not any(
+                        g[rr, ff] == 1
+                        for rr in range(8)
+                        for ff in (f - 1, f + 1)
+                        if 0 <= ff < 8
+                    )
+                )
+                exp_ei = int(
+                    g[r, f] == 7
+                    and not any(
+                        g[rr, ff] == 7
+                        for rr in range(8)
+                        for ff in (f - 1, f + 1)
+                        if 0 <= ff < 8
+                    )
+                )
+                self.assertEqual(int(own_p[b, s]), exp_op)
+                self.assertEqual(int(opp_p[b, s]), exp_ep)
+                self.assertEqual(int(own_i[b, s]), exp_oi)
+                self.assertEqual(int(opp_i[b, s]), exp_ei)
+
+                exp_no = min(7, int(sum(att_b[b, i, s].item() for i in range(64) if 1 <= boards_np[b, i] <= 6)))
+                exp_ne = min(7, int(sum(att_b[b, i, s].item() for i in range(64) if boards_np[b, i] >= 7)))
+                self.assertEqual(int(n_own_b[b, s]), exp_no)
+                self.assertEqual(int(n_opp_b[b, s]), exp_ne)
+
+        # Mirror equivariance.
+        mir = boards.reshape(-1, 8, 8).flip(2).reshape(-1, 64)
+        mp_o, mp_e = compute_passed_pawns(mir)
+        mi_o, mi_e = compute_isolated_pawns(mir)
+        self.assertTrue(torch.equal(mp_o, own_p.reshape(-1, 8, 8).flip(2).reshape(-1, 64)))
+        self.assertTrue(torch.equal(mp_e, opp_p.reshape(-1, 8, 8).flip(2).reshape(-1, 64)))
+        self.assertTrue(torch.equal(mi_o, own_i.reshape(-1, 8, 8).flip(2).reshape(-1, 64)))
+        self.assertTrue(torch.equal(mi_e, opp_i.reshape(-1, 8, 8).flip(2).reshape(-1, 64)))
+
+    def test_zero_init_parity_and_grads(self):
+        torch.manual_seed(0)
+        base_cfg = PawnV3Config(
+            dim=32, layers=2, heads=4, mlp_hid=48, rel_gab=True,
+            geo_pack="los4_att2", geo_mode="decoupled", input_masks="pe2",
+            use_v3_heads=True, use_aux=False, backbone_bf16=False,
+        )
+        m_base = PawnV3Transformer(base_cfg, use_triton_attn=False)
+        feat_cfg = PawnV3Config(
+            **{**base_cfg.__dict__, "use_pawn_struct": True, "use_attack_counts": True}
+        )
+        m_feat = PawnV3Transformer(feat_cfg, use_triton_attn=False)
+        m_feat.load_state_dict(m_base.state_dict(), strict=False)
+
+        boards = torch.zeros((4, 64), dtype=torch.long)
+        boards[:, 4] = 6
+        boards[:, 60] = 12
+        boards[:, 8] = 1
+        boards[:, 48] = 7
+        boards[:, 12] = 1
+        boards[:, 19] = 4
+        aux = torch.zeros((4, 2), dtype=torch.long)
+        masks = torch.zeros((4, 4, 8), dtype=torch.uint8)
+
+        with torch.no_grad():
+            x0 = m_base.forward_backbone(boards, aux, masks=masks)
+            x1 = m_feat.forward_backbone(boards, aux, masks=masks)
+        self.assertTrue(torch.equal(x0, x1))
+
+        # Check grad flows into all 6 new embedding tables.
+        out = m_feat.forward_backbone(boards, aux, masks=masks)
+        out.sum().backward()
+        for name in ("ps_own_passed", "ps_opp_passed", "ps_own_iso", "ps_opp_iso", "ac_own", "ac_opp"):
+            emb = getattr(m_feat, name)
+            self.assertIsNotNone(emb.weight.grad, name)
+            self.assertGreater(float(emb.weight.grad.abs().sum()), 0.0, name)
+
+        # Also verify fallback att_map path when geo_pack="none".
+        none_cfg = PawnV3Config(
+            dim=32, layers=1, heads=4, mlp_hid=48, geo_pack="none",
+            use_v3_heads=False, use_aux=False, backbone_bf16=False,
+            use_pawn_struct=True, use_attack_counts=True,
+        )
+        m_none = PawnV3Transformer(none_cfg, use_triton_attn=False)
+        m_none.ac_own.weight.data.normal_(0, 0.1)
+        m_none.ac_opp.weight.data.normal_(0, 0.1)
+        from geometry import compute_geo_maps
+        e_auto = m_none._embed_inputs(boards, aux, att_map=None)
+        att_e = compute_geo_maps(boards, ("att",), m_none.geo_tables, dtype=torch.bool)[:, 0]
+        e_pass = m_none._embed_inputs(boards, aux, att_map=att_e)
+        self.assertTrue(torch.equal(e_auto, e_pass))
 
 
 if __name__ == "__main__":

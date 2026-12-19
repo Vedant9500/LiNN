@@ -254,6 +254,87 @@ fn compute_geo_maps_board(toks: &[usize; SQ], channels: &[GeoChannel], out: &mut
     }
 }
 
+/// Compute STM-canonical `(own_passed, opp_passed, own_iso, opp_iso)` flags per square,
+/// matching `training/geometry.py::{compute_passed_pawns,compute_isolated_pawns}` bit-for-bit.
+fn compute_pawn_struct(toks: &[usize; SQ]) -> ([u8; SQ], [u8; SQ], [u8; SQ], [u8; SQ]) {
+    let mut own_file = [false; 8];
+    let mut opp_file = [false; 8];
+    let mut opp_max_r = [-1i32; 8];
+    let mut own_min_r = [8i32; 8];
+    for sq in 0..SQ {
+        let r = (sq / 8) as i32;
+        let f = sq % 8;
+        match toks[sq] {
+            1 => {
+                own_file[f] = true;
+                if r < own_min_r[f] { own_min_r[f] = r; }
+            }
+            7 => {
+                opp_file[f] = true;
+                if r > opp_max_r[f] { opp_max_r[f] = r; }
+            }
+            _ => {}
+        }
+    }
+    let mut own_p = [0u8; SQ];
+    let mut opp_p = [0u8; SQ];
+    let mut own_i = [0u8; SQ];
+    let mut opp_i = [0u8; SQ];
+    for sq in 0..SQ {
+        let r = (sq / 8) as i32;
+        let f = sq % 8;
+        match toks[sq] {
+            1 => {
+                let mut blocked = false;
+                for ff in f.saturating_sub(1)..=(f + 1).min(7) {
+                    if opp_max_r[ff] > r {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if !blocked { own_p[sq] = 1; }
+                let adj = (f > 0 && own_file[f - 1]) || (f < 7 && own_file[f + 1]);
+                if !adj { own_i[sq] = 1; }
+            }
+            7 => {
+                let mut blocked = false;
+                for ff in f.saturating_sub(1)..=(f + 1).min(7) {
+                    if own_min_r[ff] < r {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if !blocked { opp_p[sq] = 1; }
+                let adj = (f > 0 && opp_file[f - 1]) || (f < 7 && opp_file[f + 1]);
+                if !adj { opp_i[sq] = 1; }
+            }
+            _ => {}
+        }
+    }
+    (own_p, opp_p, own_i, opp_i)
+}
+
+/// Count geometric attackers per target square `(n_own, n_opp)`, clamped to `[0..7]`.
+/// Matches `training/geometry.py::compute_attack_counts` bit-for-bit.
+fn compute_attack_counts_from_att(toks: &[usize; SQ], att: &[f32]) -> ([u8; SQ], [u8; SQ]) {
+    let mut n_own = [0u8; SQ];
+    let mut n_opp = [0u8; SQ];
+    for i in 0..SQ {
+        let t = toks[i];
+        if t == 0 {
+            continue;
+        }
+        let row = &att[i * SQ..(i + 1) * SQ];
+        let dst = if t <= 6 { &mut n_own } else { &mut n_opp };
+        for j in 0..SQ {
+            if row[j] > 0.0 && dst[j] < 7 {
+                dst[j] += 1;
+            }
+        }
+    }
+    (n_own, n_opp)
+}
+
 struct AttnSkipTap<'a> {
     w_pol_fwd: f32,
     w_pol_rev: f32,
@@ -515,6 +596,12 @@ pub struct PawnNet {
     kr_own_f: Option<Vec<f32>>,
     kr_opp_r: Option<Vec<f32>>,
     kr_opp_f: Option<Vec<f32>>,
+    ps_own_passed: Option<Vec<f32>>,
+    ps_opp_passed: Option<Vec<f32>>,
+    ps_own_iso: Option<Vec<f32>>,
+    ps_opp_iso: Option<Vec<f32>>,
+    ac_own: Option<Vec<f32>>,
+    ac_opp: Option<Vec<f32>>,
     input_mask_mode: InputMaskMode,
     mask_gives_check: Option<Vec<f32>>,
     mask_pinned: Option<Vec<f32>>,
@@ -732,6 +819,31 @@ impl PawnNet {
             match (has_gc, has_pin, has_esc, has_uc) {
                 (false, false, false, false) | (false, true, true, false) | (true, true, true, true) => {}
                 _ => return Err("PAWN net: unsupported input mask combination".to_string()),
+            }
+            let ps_keys = [
+                "ps_own_passed.weight",
+                "ps_opp_passed.weight",
+                "ps_own_iso.weight",
+                "ps_opp_iso.weight",
+            ];
+            let ps_present: Vec<bool> = ps_keys.iter().map(|k| map.contains_key(*k)).collect();
+            if ps_present.iter().any(|&b| b) {
+                if !ps_present.iter().all(|&b| b) {
+                    return Err("PAWN net: incomplete pawn-structure embeddings".to_string());
+                }
+                for k in &ps_keys {
+                    expect_dims(&map, k, &[2, vdim])?;
+                }
+            }
+            let ac_keys = ["ac_own.weight", "ac_opp.weight"];
+            let ac_present: Vec<bool> = ac_keys.iter().map(|k| map.contains_key(*k)).collect();
+            if ac_present.iter().any(|&b| b) {
+                if !ac_present.iter().all(|&b| b) {
+                    return Err("PAWN net: incomplete attack-count embeddings".to_string());
+                }
+                for k in &ac_keys {
+                    expect_dims(&map, k, &[8, vdim])?;
+                }
             }
             expect_dims(&map, "castle.weight", &[16, vdim])?;
             expect_dims(&map, "ep.weight", &[9, vdim])?;
@@ -991,6 +1103,12 @@ impl PawnNet {
         let kr_own_f = map.remove("kr_own_f.weight").map(|t| t.data);
         let kr_opp_r = map.remove("kr_opp_r.weight").map(|t| t.data);
         let kr_opp_f = map.remove("kr_opp_f.weight").map(|t| t.data);
+        let ps_own_passed = map.remove("ps_own_passed.weight").map(|t| t.data);
+        let ps_opp_passed = map.remove("ps_opp_passed.weight").map(|t| t.data);
+        let ps_own_iso = map.remove("ps_own_iso.weight").map(|t| t.data);
+        let ps_opp_iso = map.remove("ps_opp_iso.weight").map(|t| t.data);
+        let ac_own = map.remove("ac_own.weight").map(|t| t.data);
+        let ac_opp = map.remove("ac_opp.weight").map(|t| t.data);
         let mask_gives_check = map.remove("mask_gives_check.weight").map(|t| t.data);
         let mask_pinned = map.remove("mask_pinned.weight").map(|t| t.data);
         let mask_escape = map.remove("mask_escape.weight").map(|t| t.data);
@@ -1312,6 +1430,8 @@ impl PawnNet {
             gab_pool, gab_hidden, gab_templates,
             piece: piece.data, square,
             kr_own_r, kr_own_f, kr_opp_r, kr_opp_f,
+            ps_own_passed, ps_opp_passed, ps_own_iso, ps_opp_iso,
+            ac_own, ac_opp,
             input_mask_mode, mask_gives_check, mask_pinned, mask_escape, mask_unsafe_check,
             castle, ep, think,
             rel_gab, geo_mode, geo_channels, think_concat, loop_block, loop_step,
@@ -1384,6 +1504,10 @@ impl PawnNet {
         let n_geo = self.geo_channels.len();
         let mut geo_maps = if n_geo > 0 { vec![0.0f32; bs * n_geo * SQ * SQ] } else { Vec::new() };
         let has_kr = self.kr_own_r.is_some();
+        let has_ps = self.ps_own_passed.is_some();
+        let has_ac = self.ac_own.is_some();
+        let att_geo_idx = self.geo_channels.iter().position(|&c| c == GeoChannel::Att);
+        let mut att_tmp = if has_ac && att_geo_idx.is_none() { vec![0.0f32; SQ * SQ] } else { Vec::new() };
 
         for (bi, board) in boards.iter().enumerate() {
             let (toks, castle, ep, flip) = encode_board(board);
@@ -1391,6 +1515,23 @@ impl PawnNet {
             if n_geo > 0 {
                 compute_geo_maps_board(&toks, &self.geo_channels, &mut geo_maps[bi * n_geo * SQ * SQ..(bi + 1) * n_geo * SQ * SQ]);
             }
+            let (own_p, opp_p, own_i, opp_i) = if has_ps {
+                compute_pawn_struct(&toks)
+            } else {
+                ([0u8; SQ], [0u8; SQ], [0u8; SQ], [0u8; SQ])
+            };
+            let (n_att_own, n_att_opp) = if has_ac {
+                let att_slice = if let Some(ci) = att_geo_idx {
+                    let off = (bi * n_geo + ci) * SQ * SQ;
+                    &geo_maps[off..off + SQ * SQ]
+                } else {
+                    compute_geo_maps_board(&toks, &[GeoChannel::Att], &mut att_tmp);
+                    &att_tmp[..]
+                };
+                compute_attack_counts_from_att(&toks, att_slice)
+            } else {
+                ([0u8; SQ], [0u8; SQ])
+            };
             let (own_kr, own_kf, opp_kr, opp_kf) = if has_kr {
                 let own_ksq = toks.iter().position(|&t| t == 6).unwrap_or(0);
                 let opp_ksq = toks.iter().position(|&t| t == 12).unwrap_or(0);
@@ -1430,6 +1571,22 @@ impl PawnNet {
                     let e_ef = &self.kr_opp_f.as_ref().unwrap()[(f + 7 - opp_kf) * d..];
                     for k in 0..d {
                         row[k] += e_or[k] + e_of[k] + e_er[k] + e_ef[k];
+                    }
+                }
+                if has_ps {
+                    let e_op = &self.ps_own_passed.as_ref().unwrap()[own_p[sq] as usize * d..];
+                    let e_ep = &self.ps_opp_passed.as_ref().unwrap()[opp_p[sq] as usize * d..];
+                    let e_oi = &self.ps_own_iso.as_ref().unwrap()[own_i[sq] as usize * d..];
+                    let e_ei = &self.ps_opp_iso.as_ref().unwrap()[opp_i[sq] as usize * d..];
+                    for k in 0..d {
+                        row[k] += e_op[k] + e_ep[k] + e_oi[k] + e_ei[k];
+                    }
+                }
+                if has_ac {
+                    let e_ao = &self.ac_own.as_ref().unwrap()[n_att_own[sq] as usize * d..];
+                    let e_ae = &self.ac_opp.as_ref().unwrap()[n_att_opp[sq] as usize * d..];
+                    for k in 0..d {
+                        row[k] += e_ao[k] + e_ae[k];
                     }
                 }
                 match self.input_mask_mode {
@@ -4385,5 +4542,52 @@ mod tests {
         assert!(load_from("badskip", base(&[
             ("blocks.0.skip_pol_fwd", &[2], &z(2)),
         ])).is_err());
+        // 5. Partial pawn-structure embeddings
+        assert!(load_from("badps", base(&[
+            ("ps_own_passed.weight", &[2, 4], &z(8)),
+        ])).is_err());
+        // 6. Partial attack-count embeddings
+        assert!(load_from("badac", base(&[
+            ("ac_own.weight", &[8, 4], &z(32)),
+        ])).is_err());
+    }
+
+    #[test]
+    fn pawn_struct_and_attack_counts_edge_cases() {
+        let mut toks = [0usize; SQ];
+        toks[6 * 8 + 0] = 1; // a7 own passed & isolated
+        toks[1 * 8 + 7] = 7; // h2 opp passed & isolated
+        toks[3 * 8 + 3] = 1; // d4 own blocked by opp e5 (not passed), supported by c3 (not iso)
+        toks[4 * 8 + 4] = 7; // e5 opp blocked by own d4 (not passed), isolated
+        toks[2 * 8 + 2] = 1; // c3 own passed (no opp on b/c/d > rank 2) & not iso (d4 adj)
+        toks[0 * 8 + 4] = 6;
+        toks[7 * 8 + 4] = 12;
+        let (op, ep, oi, ei) = compute_pawn_struct(&toks);
+        assert_eq!(op[6 * 8 + 0], 1);
+        assert_eq!(oi[6 * 8 + 0], 1);
+        assert_eq!(ep[1 * 8 + 7], 1);
+        assert_eq!(ei[1 * 8 + 7], 1);
+        assert_eq!(op[3 * 8 + 3], 0);
+        assert_eq!(oi[3 * 8 + 3], 0);
+        assert_eq!(ep[4 * 8 + 4], 0);
+        assert_eq!(ei[4 * 8 + 4], 1);
+        assert_eq!(op[2 * 8 + 2], 1); // opp e5 is on file 4, not b/c/d -> c3 IS passed
+        assert_eq!(oi[2 * 8 + 2], 0);
+
+        // Star-attacked d4 (8 own knights attacking d4 -> clamped to 7)
+        let mut t2 = [0usize; SQ];
+        for sq in [
+            2 * 8 + 1, 1 * 8 + 2, 1 * 8 + 4, 2 * 8 + 5,
+            4 * 8 + 5, 5 * 8 + 4, 5 * 8 + 2, 4 * 8 + 1,
+        ] {
+            t2[sq] = 2; // own knight
+        }
+        t2[0 * 8 + 7] = 6;
+        t2[7 * 8 + 7] = 12;
+        let mut att = vec![0.0f32; SQ * SQ];
+        compute_geo_maps_board(&t2, &[GeoChannel::Att], &mut att);
+        let (no, ne) = compute_attack_counts_from_att(&t2, &att);
+        assert_eq!(no[3 * 8 + 3], 7);
+        assert_eq!(ne[3 * 8 + 3], 0);
     }
 }

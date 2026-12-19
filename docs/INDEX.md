@@ -12,6 +12,9 @@ Dated filenames are kept: they are records of runs as they happened.
   and follow the [pilot queue](v5-tactical-geometry-2026-12-15.md#7-pilot-queue).
 - [v5-pilots-2026-12-15.md](v5-pilots-2026-12-15.md) — v5 implementation
   summary, Python↔Rust parity/throughput gates, and 10M pilot results (T2).
+- [v5-calibration-swa-i5-2026-12-19.md](v5-calibration-swa-i5-2026-12-19.md) —
+  calibration audit + Mode C `policy_temp` sweep, distill calibration fixes,
+  post-hoc SWA/soup averaging, and `I5` pawn-struct + attack-count 10M pilot.
 
 ## Current-model records (v4 generation)
 

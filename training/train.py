@@ -502,6 +502,8 @@ def main():
     ap.add_argument("--input-masks", default="none", choices=tuple(INPUT_MASK_INDICES))
     ap.add_argument("--no-square", action="store_true", help="Disable absolute square embedding (I4)")
     ap.add_argument("--king-rel", action="store_true", help="Enable king-relative (dr,df) embeddings (I4)")
+    ap.add_argument("--pawn-struct", action="store_true", help="Enable in-forward passed/isolated pawn embeddings (I5)")
+    ap.add_argument("--attack-counts", action="store_true", help="Enable in-forward own/opp geometric attack-count embeddings")
     ap.add_argument("--think-concat", action="store_true", help="Concat think tokens for value heads (T1)")
     ap.add_argument("--loop-block", type=int, default=-1, help="Execute this block index twice (S4)")
     ap.add_argument("--muon-lr", type=float, default=0.012)
@@ -541,8 +543,12 @@ def main():
     ap.add_argument("--distill", action="store_true", help="Train on 640-byte DISTILL_REC_V1 shards")
     ap.add_argument("--distill-val", default=None, help="Validation REC_DT_V2 val.bin path when using --distill")
     ap.add_argument("--distill-target", default="forward", choices=("forward", "visit_prop", "search_q"))
-    ap.add_argument("--distill-trunc", default="renorm", choices=("renorm", "residual"))
+    ap.add_argument("--distill-trunc", default="residual", choices=("renorm", "residual"))
     ap.add_argument("--distill-q-temp", type=float, default=0.05)
+    ap.add_argument("--distill-prior-mix", type=float, default=0.15, help="Blend of full-legal teacher_prob in visit_prop/search_q")
+    ap.add_argument("--distill-fallback-forward", action="store_true", help="Per-row fallback to forward renorm when search flag is absent")
+    ap.add_argument("--distill-sf-hl-mix", type=float, default=0.50, help="Blend of hard SF HL-Gauss target into v_sf_bins when sf_v_cp is present")
+    ap.add_argument("--distill-err-teacher", action="store_true", help="Train err_head against teacher_wp_sf instead of sf_v_cp")
     ap.add_argument("--w-hard-pol", type=float, default=0.0)
     ap.add_argument("--w-hard-v", type=float, default=0.0)
     args = ap.parse_args()
@@ -623,6 +629,8 @@ def main():
         input_masks=args.input_masks,
         use_square=not args.no_square,
         use_king_rel=args.king_rel,
+        use_pawn_struct=args.pawn_struct,
+        use_attack_counts=args.attack_counts,
         think_concat=args.think_concat,
         loop_block=args.loop_block,
     )
@@ -713,6 +721,10 @@ def main():
         target_mode=args.distill_target,
         trunc_mode=args.distill_trunc,
         search_q_temp=args.distill_q_temp,
+        search_prior_mix=args.distill_prior_mix,
+        fallback_forward=args.distill_fallback_forward,
+        sf_hl_mix=args.distill_sf_hl_mix,
+        err_use_sf=not args.distill_err_teacher,
         w_v_scalar=args.w_v_scalar,
         w_hard_pol=args.w_hard_pol,
         w_hard_v=args.w_hard_v,

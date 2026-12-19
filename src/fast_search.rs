@@ -1909,17 +1909,29 @@ fn apply_nn_expansion_c(tree: &mut CTree, idx: usize, ev: &EvalOut, opts: &Searc
 }
 
 /// Temper a policy distribution: `p^(1/T)` renormalised (= softmax(logits/T)).
-/// T=1 (or non-positive, or all-zero input) is the identity. Monotonic, so
+/// Supports both sharpening (`0 < T < 1`) and flattening (`T > 1`).
+/// T=1 (or non-positive/NaN, or all-zero input) is the identity. Monotonic, so
 /// prior ranks are unchanged; only UCB mass is redistributed.
 fn temper_probs(probs: &[f32], temp: f32) -> Vec<f32> {
-    if !(temp > 1.0) {
+    if !(temp > 0.0 && temp.is_finite()) || (temp - 1.0).abs() < 1e-6 {
         return probs.to_vec();
     }
-    let inv = 1.0 / temp;
-    let w: Vec<f32> = probs.iter().map(|p| p.powf(inv)).collect();
-    let s: f32 = w.iter().sum();
+    let p_max = probs.iter().copied().fold(0.0f32, f32::max);
+    if !(p_max > 0.0 && p_max.is_finite()) {
+        return probs.to_vec();
+    }
+    let inv = 1.0f64 / temp as f64;
+    let inv_max = 1.0f64 / p_max as f64;
+    let w: Vec<f64> = probs.iter().map(|&p| {
+        if p > 0.0 {
+            (p as f64 * inv_max).powf(inv)
+        } else {
+            0.0
+        }
+    }).collect();
+    let s: f64 = w.iter().sum();
     if s > 0.0 && s.is_finite() {
-        w.iter().map(|x| x / s).collect()
+        w.iter().map(|&x| (x / s) as f32).collect()
     } else {
         probs.to_vec()
     }
@@ -5459,19 +5471,26 @@ mod tests {
         assert!(!move_allows_mate1(&b2, mv("b1a3"), 2000), "no mate in 1 available");
     }
 
-    /// Opponent-exploration helpers (2026-12-12): temperature lifts tiny
-    /// priors (the Qh1 0.0018 pathology) without changing ranks; log
-    /// c_puct is flat at 0 visits / factor 0 and grows with parent visits.
+    /// Opponent-exploration helpers (2026-12-12): temperature flattens (T>1) or
+    /// sharpens (0<T<1) priors without changing ranks; log c_puct is flat at
+    /// 0 visits / factor 0 and grows with parent visits.
     #[test]
     fn temper_probs_and_cpuct_log_helpers() {
         let p = vec![0.64f32, 0.25, 0.09, 0.0018];
         assert_eq!(temper_probs(&p, 1.0), p, "T=1 identity");
-        assert_eq!(temper_probs(&p, 0.9), p, "T<1 treated as identity (only flattening supported)");
+        assert_eq!(temper_probs(&p, 0.0), p, "T=0 identity");
+        assert_eq!(temper_probs(&p, -0.5), p, "T<0 identity");
+        assert_eq!(temper_probs(&p, f32::NAN), p, "T=NaN identity");
+        let s = temper_probs(&p, 0.7);
+        assert!((s.iter().sum::<f32>() - 1.0).abs() < 1e-6, "sharpened renormalised");
+        assert!(s[0] > p[0] && s[3] < p[3], "top mass sharpened: {} vs {}", s[0], p[0]);
+        assert!(s[0] > s[1] && s[1] > s[2] && s[2] > s[3], "sharpened order preserved");
         let t = temper_probs(&p, 2.0);
         assert!((t.iter().sum::<f32>() - 1.0).abs() < 1e-6, "renormalised");
         assert!(t[3] > p[3] * 2.0, "tiny prior lifted: {} vs {}", t[3], p[3]);
         assert!(t[0] < p[0] && t[0] > t[1] && t[1] > t[2] && t[2] > t[3], "order preserved");
         assert_eq!(temper_probs(&[0.0, 0.0], 2.0), vec![0.0, 0.0], "all-zero stays (no panic/NaN)");
+        assert_eq!(temper_probs(&[0.0, 0.0], 0.5), vec![0.0, 0.0], "all-zero sharpened stays");
 
         assert_eq!(cpuct_at(1.5, 0, 0.0), 1.5);
         assert_eq!(cpuct_at(1.5, 2919, 0.0), 1.5, "factor 0 disables");

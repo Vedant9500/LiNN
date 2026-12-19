@@ -282,12 +282,28 @@ def compute_passed_pawns(boards: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
     return own_passed, opp_passed
 
 
+def compute_isolated_pawns(boards: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return `(own_iso, opp_iso)` `(B, 64)` long (`0` or `1`)."""
+    grid = boards.reshape(-1, 8, 8)
+    own_f = (grid == 1).any(dim=1).int()  # (B, 8)
+    pad_own = torch.nn.functional.pad(own_f, (1, 1))
+    has_adj_own = (pad_own[:, :-2] + pad_own[:, 2:]) > 0
+    own_iso = ((grid == 1) & ~has_adj_own.unsqueeze(1)).reshape(-1, 64).long()
+
+    opp_f = (grid == 7).any(dim=1).int()  # (B, 8)
+    pad_opp = torch.nn.functional.pad(opp_f, (1, 1))
+    has_adj_opp = (pad_opp[:, :-2] + pad_opp[:, 2:]) > 0
+    opp_iso = ((grid == 7) & ~has_adj_opp.unsqueeze(1)).reshape(-1, 64).long()
+    return own_iso, opp_iso
+
+
 def compute_attack_counts(boards: torch.Tensor, att: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Return `(n_own, n_opp)` `(B, 64)` long clamped to `[0..7]`."""
-    own = ((boards >= 1) & (boards <= 6)).float()
-    opp = (boards >= 7).float()
-    n_own = torch.einsum("bi,bij->bj", own, att).long().clamp(0, 7)
-    n_opp = torch.einsum("bi,bij->bj", opp, att).long().clamp(0, 7)
+    att_b = att if att.dtype == torch.bool else (att > 0)
+    own = ((boards >= 1) & (boards <= 6)).unsqueeze(-1)
+    opp = (boards >= 7).unsqueeze(-1)
+    n_own = (att_b & own).sum(dim=1).clamp(0, 7)
+    n_opp = (att_b & opp).sum(dim=1).clamp(0, 7)
     return n_own, n_opp
 
 

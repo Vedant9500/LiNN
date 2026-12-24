@@ -20,8 +20,10 @@
   `nets/lily_v4_flash.bin.sha256`, verified identical on download).
   Anyone can fetch it there instead of training; select via UCI `Net` /
   `LINN_NET` / `--net=nets/lily_v4_flash.bin`.
-- **v5 Flash net (default v5)**: `nets/lily_v5_flash.bin` (gitignored,
-  local-only; SHA256 + provenance in `nets/lily_v5_flash.bin.{sha256,provenance.txt}`).
+- **v5 Flash net (default v5, published)**: `nets/lily_v5_flash.bin`
+  (gitignored) is public at https://huggingface.co/vedant95/lily-v5-flash
+  (MIT; SHA256 in `nets/lily_v5_flash.bin.sha256`, verified identical on
+  download 2026-12-24; provenance in `nets/lily_v5_flash.bin.provenance.txt`).
   Stage-1 INT8 export of the 250M+10M b1-recipe tail fine-tuned on 50k
   SF-labelled self-play games (last block + heads, 512 steps). It is the
   canonical v5 Flash net and the game-gate anchor

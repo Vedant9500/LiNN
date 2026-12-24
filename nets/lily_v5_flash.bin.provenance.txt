@@ -11,8 +11,10 @@ Source: /mnt/games/lily_v5flash/runs/v5-selfplay50k-sf20-lastblock/final.pt
 Config: dim96 L8 H6 mlp_hid128 rel_gab, geo los4_att2 decoupled, pe2
 input masks, eps_adv=0.05.
 Export: training/export.py --stage1 --int8 (strict load + eps_adv assert).
-SHA256 in lily_v5_flash.bin.sha256. nets/*.bin is gitignored in this repo
-(local-only file). Select via UCI Net option / LINN_NET /
+SHA256 in lily_v5_flash.bin.sha256. nets/*.bin is gitignored in this repo;
+this exact file (same SHA256, verified identical on download 2026-12-24) is
+published at https://huggingface.co/vedant95/lily-v5-flash (MIT).
+Select via UCI Net option / LINN_NET /
 --net=nets/lily_v5_flash.bin. NOT the UCI default (v2 remains champion);
 this is the canonical/default v5 Flash net (game-gate anchor).
 

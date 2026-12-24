@@ -93,15 +93,17 @@ So **Lily Flash v5 (0.74M, 77.99%)** is currently the strongest sub-1M model on 
 
 [![How one Lily token is built](docs/img/tokens.svg)](docs/img/tokens.svg)
 
-[![Geometric attention bias](docs/img/gab.svg)](docs/img/gab.svg)
+[![Relative geometric attention bias (rel-GAB)](docs/img/gab.svg)](docs/img/gab.svg)
+
+[![Line-of-sight and attack geometry (los4_att2)](docs/img/los-att.svg)](docs/img/los-att.svg)
 
 **Mode C search** is a persistent, batch-of-one PUCT search. The tree survives across moves (BFS-compacted above 200k nodes), transpositions are linked, and solver proofs propagate with mate distance. It adds shared-tree `Threads` SMP, reuse-aware smooth time management, and `root_mode=1` visit-impossibility smart pruning; the root move is picked by robust-Q with recursive-mean backup.
 
-[![Mode C persistent tree](docs/img/mode-c.svg)](docs/img/mode-c.svg)
+**Fine-tuned on its own games.** The current Flash v5 was not retrained from scratch: its base net played 50,000 searchless games against itself, Stockfish labelled 366,572 sampled positions, and only the last block + heads were updated (512 steps, half of each batch replay). The checkpoint was picked by the game gate (+51 Elo vs Flash v4; −36 vs David, improved from −56) — a 2,048-step variant overfit self-play style (−119 vs David) despite better self-play metrics.
+
+[![Self-play fine-tune (sp512)](docs/img/selfplay-ft.svg)](docs/img/selfplay-ft.svg)
 
 **The engine is guarded and fast in pure Rust.** `cozy-chess` is ground truth for legality, with explicit repetition and fifty-move handling. Forward passes run on hand-tuned AVX-512 VNNI INT8 and BF16 kernels (~0.51 ms/eval for Flash, ~1.42 ms/eval for v2/v3), with AVX2/scalar fallbacks.
-
-[![Lily speed-ups](docs/img/speed.svg)](docs/img/speed.svg)
 
 ## The nets
 

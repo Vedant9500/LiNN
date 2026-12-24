@@ -4,8 +4,8 @@ Run: python3 docs/img/make_figures.py
 
 Style follows the tinypawn lineage (warm card, one idea per figure,
 generated not hand-edited) with Lily's own palette and subjects:
-absolute GAB, the persistent Mode C tree, and laptop-CPU speed.
-Shading in the GAB figure is schematic, not measured values.
+relative GAB, los4_att2 geometry, and the self-play fine-tune pipeline.
+Shading in the geometry figures is schematic, not measured values.
 """
 import math
 import os
@@ -128,7 +128,7 @@ def fig_architecture():
     W, H = 1000, 430
     b = []
     head(b, "One board in, a move (and a search) out",
-         "Flash: dim 96 × 7 blocks · v2/v3: dim 192 × 8. Same recipe, different size.")
+         "Flash v5: dim 96 × 8 blocks, FFN 128 · v2/v3: dim 192 × 8. Same recipe, different size.")
     pos = fen_pos(ITALIAN)
     b.append(board(46, 100, 25, pos))
     b.append(text(146, 344, "the position", 15, 700, INK, "middle"))
@@ -149,19 +149,19 @@ def fig_architecture():
     bx, by, bw, bh = 530, 100, 232, 220
     b.append(rect(bx, by, bw, bh, "#FFFFFF", 14, INK, 2.5))
     b.append(text(bx + bw / 2, by - 12, "transformer block", 15, 800, INK, "middle"))
-    rows = [("RMSNorm", "#EFEAE0", INK, 26), ("attention + GAB bias", LAV, "#FFFFFF", 66),
-            ("RMSNorm", "#EFEAE0", INK, 26), ("SwiGLU feed-forward", TEAL, "#FFFFFF", 34)]
+    rows = [("RMSNorm", "#EFEAE0", INK, 26), ("attention + rel-GAB bias", LAV, "#FFFFFF", 66),
+            ("RMSNorm", "#EFEAE0", INK, 26), ("SwiGLU FFN · hidden 128", TEAL, "#FFFFFF", 34)]
     yy = by + 14
     for name, fill, col, hh in rows:
         b.append(rect(bx + 16, yy, bw - 32, hh, fill, 8))
         if name.startswith("attention"):
             b.append(text(bx + bw / 2, yy + 26, name, 15, 700, col, "middle"))
             b.append(rect(bx + 28, yy + 36, bw - 56, 20, AMBER, 6))
-            b.append(text(bx + bw / 2, yy + 50, "+ learned 64×64 bias", 12, 800, INK, "middle"))
+            b.append(text(bx + bw / 2, yy + 50, "+ relative-offset bias", 12, 800, INK, "middle"))
         else:
             b.append(text(bx + bw / 2, yy + hh / 2 + 5, name, 14, 700, col, "middle"))
         yy += hh + 8
-    b.append(text(bx + bw / 2, by + bh + 24, "×7 for Flash, ×8 for v2/v3", 13, 500, MUTED, "middle"))
+    b.append(text(bx + bw / 2, by + bh + 24, "×8 for Flash v5 and v2/v3", 13, 500, MUTED, "middle"))
     # heads
     hx = 828
     b.append(arrow(bx + bw + 6, by + 60, hx - 6, 142))
@@ -182,38 +182,39 @@ def fig_architecture():
 
 # ---------------------------------------------------------------- tokens
 def fig_tokens():
-    W, H = 1000, 390
+    W, H = 1000, 470
     b = []
     head(b, "How one Lily token is built",
-         "A sum of learned vectors, same recipe on every square, empty ones included.")
+         "A sum of learned vectors, same recipe on every square — v5 adds pinned/escape masks.")
     pos = fen_pos(ITALIAN)
     b.append(board(46, 100, 22, pos, marks={(4, 3): (AMBER, 0.9)}))
     b.append(text(132, 322, "one square: e4", 15, 700, INK, "middle"))
     b.append(text(132, 341, "(any square works the same)", 13, 400, MUTED, "middle"))
-    # three ingredient bars converging
+    # five ingredient bars converging (pe2 masks are the v5 addition)
     labels = [("piece on this square", TEAL, 1.0), ("which square it is", SKY, 4.2),
-              ("castling + en-passant code", AMBER, 2.4)]
-    yy = 112
+              ("pinned? (pe2 mask)", CORAL, 2.9), ("escape square? (pe2)", AMBER, 3.7),
+              ("castling + en-passant code", LAV, 2.4)]
+    yy = 104
     for name, col, seed in labels:
         b.append(text(280, yy + 4, name, 15, 700, INK))
         b.append(vecbar(280, yy + 12, 300, 18, col, seed))
-        yy += 62
-    b.append(text(280, yy + 2, "castle / EP are broadcast to all 64 tokens", 13, 400, MUTED))
-    b.append(text(280, yy + 22, "each bar is a learned vector of size d", 13, 400, MUTED))
+        yy += 50
+    b.append(text(280, yy + 6, "pinned/escape: exact per-position masks (pe2), side-to-move mirrored", 13, 400, MUTED))
+    b.append(text(280, yy + 26, "each bar is a learned vector of size d; castle/EP broadcast to all 64", 13, 400, MUTED))
     # plus signs and plain converging lines into one sum node
-    # (arrowheads on all three would stack into a blob at the junction)
-    for y0 in [128, 190, 252]:
+    # (arrowheads on all five would stack into a blob at the junction)
+    for y0 in [127, 177, 227, 277, 327]:
         b.append(text(598, y0 + 6, "+", 22, 800, MUTED, "middle"))
-        b.append(f'<line x1="612" y1="{y0 - 4}" x2="652" y2="176" stroke="{INK}" '
+        b.append(f'<line x1="612" y1="{y0 - 4}" x2="652" y2="227" stroke="{INK}" '
                  f'stroke-width="2.5" stroke-linecap="round"/>')
-    b.append(f'<circle cx="656" cy="176" r="4.5" fill="{INK}"/>')
-    b.append(vecbar(664, 164, 220, 13, LAV, 0.7))
-    b.append(text(664, 152, "token (dim d)", 16, 800, LAV))
-    b.append(rect(664, 196, 250, 46, "#FFFFFF", 10, INK, 2))
-    b.append(text(789, 224, "× 64 squares  +  think tokens", 15, 700, INK, "middle"))
-    b.append(rect(280, 306, 634, 44, INK, 10))
-    b.append(text(597, 334, "token = piece[square] + square[square] + castle[aux] + ep[aux]",
-                  16, 600, "#FFFFFF", "middle", MONO))
+    b.append(f'<circle cx="656" cy="227" r="4.5" fill="{INK}"/>')
+    b.append(vecbar(664, 216, 220, 13, LAV, 0.7))
+    b.append(text(664, 204, "token (dim d)", 16, 800, LAV))
+    b.append(rect(664, 248, 250, 46, "#FFFFFF", 10, INK, 2))
+    b.append(text(789, 276, "× 64 squares  +  think tokens", 15, 700, INK, "middle"))
+    b.append(rect(280, 396, 634, 44, INK, 10))
+    b.append(text(597, 424, "token = piece + square + pinned + escape + castle + ep",
+                  15, 600, "#FFFFFF", "middle", MONO))
     return canvas(W, H, "".join(b), "How one Lily token is built")
 
 
@@ -221,26 +222,25 @@ def fig_tokens():
 def fig_gab():
     W, H = 1000, 450
     b = []
-    head(b, "Geometric attention bias: geometry, learned per head",
-         "Flash ships absolute GAB, a bias for every square pair. Shading below is schematic.")
-    # white knight on d4 (solid white fill + ink outline via board());
-    # kings dropped, they were just noise.
-    pos = fen_pos("8/8/3p4/4p3/3Np3/8/8/8 w - - 0 1")
-    cx, cy = 3, 3  # d4 (0-indexed file/rank)
-
-    def ring(f, r):
-        d = max(abs(f - cx), abs(r - cy))
-        return {0: (LAV, 0.80), 1: ("#8F7FC4", 0.62),
-                2: ("#B9AEDD", 0.46), 3: ("#DCD6EE", 0.28)}.get(d)
-    marks = {(f, r): ring(f, r) for f in range(8) for r in range(8) if ring(f, r)}
+    head(b, "Relative GAB: bias by offset, not by square",
+         "Flash v5 ships rel-GAB: the same (Δrank, Δfile) offset shares one bias entry anywhere. Schematic.")
+    # white knights on d4 and g1: identical relative offsets, one shared entry.
+    pos = fen_pos("8/8/3p4/4p3/3Np3/8/6N1/8 w - - 0 1")
+    marks = {}
+    for f0, r0 in [(3, 3), (6, 0)]:
+        for df, dr in [(1, 2), (2, 1), (-1, 2), (-2, 1), (1, -2), (2, -1), (-1, -2), (-2, -1)]:
+            f, r = f0 + df, r0 + dr
+            if 0 <= f < 8 and 0 <= r < 8:
+                marks[(f, r)] = (LAV, 0.55)
+        marks[(f0, r0)] = (AMBER, 0.9)
     b.append(board(52, 104, 34, pos, marks=marks))
-    b.append(text(188, 420, "attention from d4, by square distance", 14, 700, INK, "middle"))
+    b.append(text(188, 420, "knight offsets from d4 and g1 share one entry", 14, 700, INK, "middle"))
     b.append(arrow(336, 240, 376, 240))
     # flow boxes
     fy = 118
     for label, sub, col in [("pooled board", "one vector for the position", SKY),
-                            ("mix per head", "MLP → template weights", TEAL),
-                            ("16 templates", "each a full 64×64 bias map", LAV)]:
+                            ("mix per head", "16 template weights", TEAL),
+                            ("225 offset templates", "Δrank, Δfile ∈ −7…+7", LAV)]:
         b.append(rect(384, fy, 196, 58, "#FFFFFF", 12, INK, 2))
         b.append(rect(394, fy + 10, 8, 38, col, 4))  # inset capsule, flush inside
         b.append(text(414, fy + 24, label, 15, 700, INK))
@@ -249,114 +249,103 @@ def fig_gab():
         if fy < 340:
             b.append(arrow(482, fy - 18, 482, fy - 2))
     b.append(arrow(588, 240, 626, 240))
-    # 64x64 schematic heat
+    # 15x15 relative-offset schematic heat (knight offsets lit)
     def heat(c, r):
-        v = abs(math.sin(c * 0.55) * math.cos(r * 0.45))
-        return LAV if v > 0.66 else ("#B9AEDD" if v > 0.4 else "#E4E0F2")
-    b.append(heatgrid(634, 104, 22, 11, heat))
-    b.append(rect(634, 104, 242, 242, "none", 4, INK, 2))
-    b.append(rect(700, 152, 110, 58, "#FFFFFF", 8, extra='opacity="0.82"'))
-    b.append(text(755, 178, "64×64", 22, 800, INK, "middle"))
-    b.append(text(755, 200, "bias map", 15, 700, INK, "middle"))
-    b.append(text(755, 372, "one map per head,", 14, 700, INK, "middle"))
-    b.append(text(755, 392, "added to QK logits before softmax", 13, 400, MUTED, "middle"))
-    b.append(rect(384, 356, 238, 62, "#FFFFFF", 12, CORAL, 2))
-    b.append(text(503, 382, "~9% of Flash Stage-1", 15, 800, CORAL, "middle"))
-    b.append(text(503, 402, "69,632 of 742,795 params", 12, 500, MUTED, "middle"))
-    return canvas(W, H, "".join(b), "Lily geometric attention bias")
+        dc, dr = abs(c - 7), abs(r - 7)
+        return CORAL if (dc, dr) in [(1, 2), (2, 1)] else ("#DCD6EE" if max(dc, dr) <= 2 else "#E4E0F2")
+    b.append(heatgrid(634, 104, 15, 16, heat))
+    b.append(rect(634, 104, 240, 240, "none", 4, INK, 2))
+    b.append(rect(684, 118, 140, 58, "#FFFFFF", 8, extra='opacity="0.82"'))
+    b.append(text(754, 144, "15×15", 22, 800, INK, "middle"))
+    b.append(text(754, 166, "offset templates", 14, 700, INK, "middle"))
+    b.append(text(768, 372, "one gathered 64×64 bias per head,", 14, 700, INK, "middle"))
+    b.append(text(768, 392, "added to QK logits before softmax", 13, 400, MUTED, "middle"))
+    b.append(rect(366, 356, 260, 62, "#FFFFFF", 12, CORAL, 2))
+    b.append(text(504, 382, "funded block #8 + FFN 128", 14, 800, CORAL, "middle"))
+    b.append(text(504, 402, "16×225 vs 16×4,096 templates/block", 12, 500, MUTED, "middle"))
+    return canvas(W, H, "".join(b), "Lily relative geometric attention bias")
 
 
-# ---------------------------------------------------------------- Mode C tree
-def node(x, y, r, fill, stroke=INK):
-    return f'<circle cx="{x}" cy="{y}" r="{r}" fill="{fill}" stroke="{stroke}" stroke-width="2"/>'
-
-
-def tree_panel(b, ox, title, kept):
-    """kept: set of child indices kept (warm subtree); each kept child
-    gets two grandchildren, dropped children get none."""
-    cx, ry = ox + 110, 168
-    kids = [(ox + 30, 258), (ox + 88, 258), (ox + 140, 258), (ox + 196, 258)]
-    b.append(text(ox + 110, ry - 52, title, 16, 800, INK, "middle"))
-    for kx, ky in kids:
-        b.append(f'<line x1="{cx}" y1="{ry + 18}" x2="{kx}" y2="{ky - 16}" '
-                 f'stroke="#C9CFC9" stroke-width="3" stroke-linecap="round"/>')
-    for i, (kx, ky) in enumerate(kids):
-        on = i in kept
-        if on:  # recolor the kept branch teal
-            b.append(f'<line x1="{cx}" y1="{ry + 18}" x2="{kx}" y2="{ky - 16}" '
-                     f'stroke="{TEAL}" stroke-width="3" stroke-linecap="round"/>')
-        b.append(node(kx, ky, 16, TEAL if on else "#EFF1EE", "#9AA39B" if not on else INK))
-        if on:
-            for gx in (kx - 26, kx + 26):
-                b.append(f'<line x1="{kx}" y1="{ky + 16}" x2="{gx}" y2="324" '
-                         f'stroke="{TEAL}" stroke-width="3" stroke-linecap="round"/>')
-                b.append(node(gx, 338, 13, TEAL, INK))
-    b.append(node(cx, ry, 20, AMBER))
-    b.append(text(cx, ry + 5, "root", 11, 800, INK, "middle"))
-    return b
-
-
-def fig_modec():
+# ---------------------------------------------------------------- los4_att2 geometry
+def fig_los():
     W, H = 1000, 470
     b = []
-    head(b, "Mode C: the tree survives the move",
-         "Persistent PUCT, batch-of-one leaves. A played move re-roots the tree, so search starts warm.")
-    tree_panel(b, 30, "your move: grow the tree", {1, 2})
-    b.append(arrow(272, 240, 322, 240, CORAL, 3.5))
-    b.append(text(297, 224, "play it", 13, 800, CORAL, "middle"))
-    tree_panel(b, 330, "opponent replies", {2})
-    b.append(arrow(572, 240, 622, 240, CORAL, 3.5))
-    b.append(text(597, 224, "again", 13, 800, CORAL, "middle"))
-    tree_panel(b, 630, "next move: warm start", {0, 2})
-    b.append(text(740, 404, "kept subtree (teal) stays searched · siblings are dropped", 13, 500, MUTED, "middle"))
-    # bottom strip: threads + features
-    b.append(rect(34, 420, 932, 36, INK, 10))
-    dots = "".join(node(58 + i * 26, 438, 8, AMBER, "none") for i in range(4))
-    b.append(dots)
-    b.append(text(172, 443, "Threads = 4: four B=1 leaf evals in flight, NN outside the tree lock",
-                  14, 600, "#FFFFFF"))
-    b.append(text(966, 443, "solver proofs · transpositions", 13, 500, "#FFFFFF", "end"))
-    return canvas(W, H, "".join(b), "Mode C persistent tree")
+    head(b, "los4_att2: rays, blockers, and attacks",
+         "Six exact geometry maps per position, mixed decoupled per head. Shading schematic.")
+    # Rook d4 + bishop f4 both bearing on pawn d6: clear rays vs 1-blocker x-rays.
+    pos = fen_pos("8/8/3p4/8/3R1B2/8/8/8 w - - 0 1")
+    marks = {}
+    for sq in [(0, 3), (1, 3), (2, 3), (4, 3), (5, 3), (3, 4), (3, 5), (3, 2), (3, 1), (3, 0)]:
+        marks[sq] = (TEAL, 0.70)   # orth, 0 blockers
+    for sq in [(6, 3), (7, 3), (3, 6), (3, 7)]:
+        marks[sq] = (TEAL, 0.38)   # orth, 1 blocker (x-ray)
+    for sq in [(4, 4), (3, 5), (6, 4), (7, 5), (4, 2), (3, 1), (2, 0), (6, 2), (7, 1)]:
+        marks[sq] = (LAV, 0.70)    # diag, 0 blockers
+    for sq in [(2, 6), (1, 7)]:
+        marks[sq] = (LAV, 0.38)    # diag, 1 blocker (x-ray)
+    marks[(3, 3)] = (AMBER, 0.9)
+    marks[(5, 3)] = (AMBER, 0.9)
+    b.append(board(52, 104, 34, pos, marks=marks))
+    b.append(text(188, 420, "clear ray (0 blockers) vs x-ray (1 blocker)", 13, 700, INK, "middle"))
+    b.append(arrow(336, 240, 376, 240))
+    # six channel cards
+    fy = 104
+    for label, sub, col in [("los · orth 0", "same rank/file, clear", TEAL),
+                            ("los · diag 0", "same diagonal, clear", LAV),
+                            ("los · orth 1", "x-ray through 1 piece", SKY),
+                            ("los · diag 1", "x-ray through 1 piece", "#B9AEDD"),
+                            ("attacks", "piece i aims at square j", CORAL),
+                            ("attacked-by", "attacks, transposed", AMBER)]:
+        b.append(rect(384, fy, 204, 46, "#FFFFFF", 10, INK, 2))
+        b.append(rect(394, fy + 8, 8, 30, col, 4))
+        b.append(text(412, fy + 20, label, 14, 700, INK))
+        b.append(text(412, fy + 38, sub, 11, 400, MUTED))
+        fy += 56
+    b.append(arrow(594, 240, 630, 240))
+
+    def heat(c, r):
+        v = abs(math.sin(c * 0.5) * math.cos(r * 0.42))
+        return TEAL if v > 0.66 else ("#B9AEDD" if v > 0.4 else "#E4E0F2")
+    b.append(heatgrid(638, 104, 16, 15, heat))
+    b.append(rect(638, 104, 240, 240, "none", 4, INK, 2))
+    b.append(rect(688, 196, 140, 58, "#FFFFFF", 8, extra='opacity="0.85"'))
+    b.append(text(758, 222, "bias add", 17, 800, INK, "middle"))
+    b.append(text(758, 244, "Σc w_c · map_c", 13, 600, MUTED, "middle", MONO))
+    b.append(text(758, 372, "per-head weights from the pooled board", 13, 700, INK, "middle"))
+    b.append(text(758, 392, "separate zero-init mixer (decoupled)", 12, 400, MUTED, "middle"))
+    return canvas(W, H, "".join(b), "Lily los4_att2 geometry")
 
 
-# ---------------------------------------------------------------- speed
-def fig_speed():
-    W, H = 1000, 470
+# ---------------------------------------------------------------- self-play fine-tune
+def fig_selfplay():
+    W, H = 1000, 430
     b = []
-    head(b, "Faster, without changing a move",
-         "Milliseconds per eval, seq B=1, Ryzen 7 7840HS (AVX-512). Every net got the same kernels.")
-    rows = [("Flash v4 (0.74M)", 0.82, 0.52, TEAL, "0.52 ms · ~1,950/s · ~7,100/s @4T"),
-            ("v3 (3.16M)", 1.82, 1.42, SKY, "1.42 ms · ~700/s"),
-            ("v2 (3.16M, champion)", 1.78, 1.42, LAV, "1.42 ms · ~700/s")]
-    x0, scale = 250, 300  # px per ms, max 2.2 ms
-    y = 118
-    for name, before, after, col, note in rows:
-        b.append(text(x0 - 14, y + 21, name, 16, 700, INK, "end"))
-        b.append(rect(x0, y, before * scale, 30, "#CFC6B4", 6))
-        b.append(text(x0 + before * scale + 10, y + 21, f"{before:.2f}", 14, 700, MUTED))
-        b.append(text(x0 + 10, y + 20, "before", 12, 700, "#FFFFFF"))
-        b.append(rect(x0, y + 36, after * scale, 30, col, 6))
-        b.append(text(x0 + after * scale + 10, y + 57, note, 15, 800, INK))
-        b.append(text(x0 + 10, y + 56, "after", 12, 700, "#FFFFFF"))
-        y += 86
-    # proper axis under the bars so the tick labels belong to the scale
-    ay = y + 2
-    b.append(f'<line x1="{x0}" y1="{ay}" x2="{x0 + 2 * scale}" y2="{ay}" stroke="{MUTED}" stroke-width="1.5"/>')
-    for t in (0, 1, 2):
-        b.append(f'<line x1="{x0 + t * scale}" y1="{ay - 5}" x2="{x0 + t * scale}" y2="{ay + 5}" stroke="{MUTED}" stroke-width="1.5"/>')
-        b.append(text(x0 + t * scale, ay - 10, f"{t} ms", 12, 500, MUTED, "middle"))
-    # kernel chips
-    chips = [("BF16 attention", "QK^T and P·V in BF16", SKY),
-             ("INT8 VNNI", "linears, GAB + heads on AVX-512", TEAL),
-             ("leaner resident", "3.95 → 0.96 MB, fp32 copies freed", AMBER)]
-    x = 34
-    for t1, t2, col in chips:
-        b.append(rect(x, 402, 300, 54, "#FFFFFF", 12, INK, 2))
-        b.append(rect(x + 10, 414, 8, 30, col, 4))  # inset capsule, flush inside
-        b.append(text(x + 28, 426, t1, 15, 800, INK))
-        b.append(text(x + 28, 446, t2, 12, 500, MUTED))
-        x += 316
-    return canvas(W, H, "".join(b), "Lily speed-ups")
+    head(b, "Fine-tuned on its own games (sp512)",
+         "50k searchless self-play games → Stockfish labels → last block + heads only (512 steps).")
+    stages = [
+        ("1 · Self-play", TEAL, ["50,000 games", "base v5 tail both sides",
+                                 "temp 0.65 × 12 plies", "searchless, repetition guard"]),
+        ("2 · Label", SKY, ["366,572 positions", "Stockfish dev-20261213",
+                            "MultiPV3 @ 20k nodes", "deep recheck @ 100k"]),
+        ("3 · Fine-tune", CORAL, ["last block + heads only", "512 steps, rest frozen",
+                                  "half of each batch", "is replay of base data"]),
+        ("4 · Game gate", LAV, ["export Stage-1 INT8", "+51 Elo vs Flash v4",
+                                "−36 vs David (was −56)", "77.99% searchless puzzles"]),
+    ]
+    x, y, w, h = 34, 108, 222, 178
+    for i, (title, col, lines) in enumerate(stages):
+        b.append(rect(x, y, w, h, "#FFFFFF", 12, INK, 2))
+        b.append(rect(x + 12, y + 12, 8, 40, col, 4))
+        b.append(text(x + 30, y + 34, title, 16, 800, INK))
+        for j, ln in enumerate(lines):
+            b.append(text(x + 30, y + 72 + j * 26, ln, 13, 500, INK))
+        if i < 3:
+            b.append(arrow(x + w + 4, y + h // 2, x + w + 24, y + h // 2))
+        x += 242
+    b.append(rect(34, 322, 932, 58, CORAL, 12))
+    b.append(text(60, 358, "2,048 steps → −119 vs David: self-play overfit", 15, 800, "#FFFFFF"))
+    b.append(text(940, 358, "checkpoint picked by games, not puzzles", 13, 600, "#FFFFFF", "end"))
+    return canvas(W, H, "".join(b), "Lily self-play fine-tune (sp512)")
 
 
 # ---------------------------------------------------------------- puzzles scatter
@@ -405,8 +394,8 @@ def fig_puzzles():
     return canvas(W, H, "".join(b), "Searchless puzzles vs parameters")
 
 
-FIGS = [fig_architecture, fig_tokens, fig_gab, fig_modec, fig_speed, fig_puzzles]
-NAMES = ["architecture.svg", "tokens.svg", "gab.svg", "mode-c.svg", "speed.svg", "puzzles.svg"]
+FIGS = [fig_architecture, fig_tokens, fig_gab, fig_los, fig_selfplay, fig_puzzles]
+NAMES = ["architecture.svg", "tokens.svg", "gab.svg", "los-att.svg", "selfplay-ft.svg", "puzzles.svg"]
 
 if __name__ == "__main__":
     for fn, name in zip(FIGS, NAMES):

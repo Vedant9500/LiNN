@@ -1,5 +1,13 @@
 # Lily v5 — tactical-geometry attention pack (2026-12-15)
 
+**Status note (2026-12-24):** design/proposal doc. The §7 pilot queue was
+executed (see [v5-pilots-2026-12-15.md](v5-pilots-2026-12-15.md)); the
+shipped v5 Flash is the Stage-C winner (L8/FFN128 + `los4_att2` decoupled
++ rel-GAB + pe2) scaled to 250M+10M, then fine-tuned (`sp512`) — see
+`nets/lily_v5_flash.bin.provenance.txt`. §1 competitor figures are as
+measured 2026-12-15; for current David comparisons see README Numbers
+(Flash v5 leads on searchless puzzles, trails David by 36 Elo in games).
+
 **The [filtered 10M control](#22-a0-results) is complete.** The unchanged
 Flash architecture scored **65.87% INT8** and **66.04% FP32** on DeepMind
 10k. Start with T2 in [the pilot queue](#7-pilot-queue). The holdout index,

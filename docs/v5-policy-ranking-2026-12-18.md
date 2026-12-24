@@ -1,5 +1,12 @@
 # v5 Flash policy ranking pilot · 18 December 2026
 
+**Status note (2026-12-24):** completed pilot; both variants were rejected
+and the then-default (pre-FT v5 tail, the "original" below) retained *at
+that time*. The default v5 Flash has since changed to the `sp512`
+fine-tune (`nets/lily_v5_flash.bin`, public at
+https://huggingface.co/vedant95/lily-v5-flash) — see its provenance.
+Measurements below are unchanged historical results vs the pre-FT tail.
+
 The original v5 Flash tail model scored 42.0% against TinyPawn David in 1,000 searchless games with history. I tested whether giving the better move more weight in near-equal positions could improve game play while keeping a single inference per turn. The most accurate variant gained 65 first choices on 25,037 held-out positions. Keep the existing model as the default until a game test establishes a gain.
 
 ## Training

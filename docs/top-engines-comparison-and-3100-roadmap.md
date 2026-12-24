@@ -1,5 +1,14 @@
 # Lily vs. the top engines — comparison, bug audit, and the road to 3100–3200
 
+**Status note (2026-12-24):** snapshot written against the 2026-12-10/11
+v2-era tree. §2 ("Lily today") and its latency/Elo figures no longer
+describe current code or nets — current records are
+`docs/v4-flashlite-2026-12-13.md` (Flash v4), `docs/v5-pilots-2026-12-15.md`
++ `docs/v5-calibration-swa-i5-2026-12-19.md` (Flash v5), and README
+Numbers. Retained as the historical audit/roadmap record; individual bug
+items may since have been fixed — check code/git history before acting
+on them.
+
 **Date:** 2026-12-10
 **Subject code:** Lily / LiNN at `/mnt/data/LiNN` (Rust, HEAD `f197705`)
 **Comparison engines (all local):**

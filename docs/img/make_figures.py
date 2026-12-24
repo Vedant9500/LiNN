@@ -389,6 +389,7 @@ def fig_puzzles():
            ("Lily v2 (champion)", 3.16, 80.4, INK, 18, 28, 10, "start"),
            ("TinyPawn Goliath", 6.2, 83.6, MUTED, 16, -26, -34, "end"),
            ("DeepMind", 9.0, 85.5, MUTED, 16, -26, -34, "end"),
+           ("Lily Flash v5", 0.74, 77.99, TEAL, 26, 0, -42, "middle"),
            ("Lily Flash v4", 0.74, 74.34, TEAL, 26, 0, 58, "middle")]
     for name, p, v, col, r, dx, dy, anch in pts:
         cx, cy = X(p), Y(v)

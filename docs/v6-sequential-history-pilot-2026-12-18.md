@@ -235,7 +235,7 @@ rep-slice reference counts reproduced). `training/test_model.py` passes;
 `training/test_v5.py` OK (1 pre-existing skip). Note: check.py's
 `process_game` unpack now needs a `_flips` discard (return gained a field).
 
-## 8. Run plan
+## 8. Run plan (executed 2026-12-18; results in §10)
 
 ```
 # 1) conversion (running): training/convert_lc0.sh  -> /mnt/games/lily_v6seq/plain/

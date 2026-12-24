@@ -1,5 +1,10 @@
 # Searchless Elo (measured 2026-12-14)
 
+**Status note (2026-12-24):** snapshot of the v4-generation nets only;
+Flash v5 is not on this SF ladder. For v5 searchless head-to-heads see
+`nets/lily_v5_flash.bin.provenance.txt` (+51 Elo vs Flash v4 pooled
+1,000g; −36 vs TinyPawn David pooled 1,000g, history-aware).
+
 First game-strength measurement of Lily's searchless mode (1 PAWN forward
 pass per move, policy argmax). Until now searchless play was only measured
 on puzzles (Flash 74.34%, v3 77.7%, v2 80.4% on DeepMind 10k).

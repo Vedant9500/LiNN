@@ -1,6 +1,10 @@
 # Searching deeper in limited time — brainstorm & Mode D design
 
-**Date:** 2026-12-10
+**Date:** 2026-12-10  
+**Status note (2026-12-24):** the Mode D design below was implemented in
+placeholder form (`search_d` in `src/fast_search.rs`, material+PST student
+eval; trained mini-student via `LINN_D_STUDENT=1`) — see AGENTS.md
+"Mode D". Mode C remains the default/champion search.
 **Question:** Mode C is good but not good enough; SF does millions of nps, Lily
 ~550 evals/s. Find a search that lets Lily search *as deeply as possible in
 limited time*.

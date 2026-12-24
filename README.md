@@ -51,8 +51,8 @@ All puzzle scores are on DeepMind's 10,000-puzzle benchmark: exact-sequence matc
 
 | Net | Params | Searchless (10k) | Mode C @400 | Hard-miss (263) | Speed (1T, B=1) | Elo / games |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **Flash v4** | **0.74M** | 74.34% *(74.51% FP32)* | **96.8%** *(968 / 1,000)* | 90 | **~0.51 ms** (~1,950/s; ~7,100/s @4T) | ≈2,680 *(anchored)* |
 | **Flash v5** | **0.74M** | **77.99%** | — *(Mode C gates pending)* | — | — | **+51 vs Flash v4** searchless (1,000g); −36 vs TinyPawn David |
+| **Flash v4** | **0.74M** | 74.34% *(74.51% FP32)* | **96.8%** *(968 / 1,000)* | 90 | **~0.51 ms** (~1,950/s; ~7,100/s @4T) | ≈2,680 *(anchored)* |
 | **v2 (champion)** | 3.16M | **80.40%** *(80.6% FP32)* | **97.4%** *(9,737 / 10,000)* | 110–111 | ~1.42 ms (~700/s) | **65.1% vs Blunder 8.5.5**, 10+0.1 (86g) |
 | **v3 (experimental)** | 3.16M | 77.73% *(77.8% FP32)* | **97.6%** *(976 / 1,000)* | 25 | ~1.42 ms (~700/s) | ≈2,770 *(anchored)* |
 | **v4-full (candidate)** | 2.75M | **81.69%** | **98.1%** *(981 / 1,000)* | **116** | ~1.26 ms (~790/s) | Searchless MLE 2157; Mode C gates pending |
@@ -61,8 +61,8 @@ All puzzle scores are on DeepMind's 10,000-puzzle benchmark: exact-sequence matc
 
 | Model | Params | Searchless (10k) | With search | Notes |
 | --- | ---: | ---: | ---: | --- |
-| **Lily Flash v4** | **0.74M (743K)** | **74.34%** *(74.51% FP32)* | **96.8%** *(Mode C @400)* | 917 KiB INT8, ~0.51 ms/eval (1T), ~2,680 Elo |
 | **Lily Flash v5** | **0.74M (740K)** | **77.99%** | gates pending | 917,179-byte INT8; +51 Elo vs Flash v4 (searchless, 1,000g); −36 vs David |
+| **Lily Flash v4** | **0.74M (743K)** | **74.34%** *(74.51% FP32)* | **96.8%** *(Mode C @400)* | 917 KiB INT8, ~0.51 ms/eval (1T), ~2,680 Elo |
 | [TinyPawn David](https://github.com/Xtardy/tinypawn) | 0.88M | 77.5% *(77.1% INT8)* | none (searchless) | d96 × 8L + line-of-sight/x-ray masks, distilled from Goliath; runs on ESP8266 |
 | [Pawn](https://github.com/d3xvn/pawn) | 0.94M (942K) | 74.6% | 95.0% *(PUCT @256)* | 8 layers × dim 96, MLX |
 | [Chessformer GAB-2.5M](https://arxiv.org/abs/2605.19091) | 2.5M | 61.5% | none | Geometric Attention Bias reference |

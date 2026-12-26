@@ -2,7 +2,7 @@
 
 [![Searchless puzzles vs parameter count](docs/img/puzzles.svg)](docs/img/puzzles.svg)
 
-Lily plays chess with a small transformer over the 64 squares. Its headline model, **Lily Flash v4**, has **742,795 parameters (0.74M)** in **917 KiB**, 21% smaller than [Pawn](https://github.com/d3xvn/pawn) (0.94M), and solves **74.34%** of DeepMind's 10,000 puzzles from a single forward pass, with no search. With Mode C search that rises to **96.8%** on a 1,000-puzzle subset (~2,680 Elo). The newer **Lily Flash v5** (740,061 parameters, same 0.74M class) solves **77.99%** searchless and beats Flash v4 by **+51 Elo** in direct searchless matches (pooled 1,000 games); it stays a candidate until its Mode C game gates pass.
+Lily plays chess with a small transformer over the 64 squares. Its smallest model, **Lily Flash v5**, has **740,061 parameters (0.74M)** in **917,179 bytes** of INT8 weights and solves **77.99%** of DeepMind's 10,000 puzzles from a single forward pass, with no search. It beats the previous Flash v4 (74.34% searchless) by **+51 Elo** in direct searchless matches (pooled 1,000 games). Flash v5 stays a candidate until its Mode C game gates pass; Flash v4 with Mode C search reached **96.8%** on a 1,000-puzzle subset (~2,680 Elo).
 
 To our knowledge, Flash v5 (740,061 parameters) is the smallest non-weight-shared chess transformer to exceed 74% searchless accuracy on that benchmark, and the strongest sub-1M model there by puzzles — though TinyPawn David still leads it by 36 Elo in searchless games.
 
@@ -10,7 +10,7 @@ The champion default, **Lily v2 (3.16M)**, solves **80.4%** of the 10k puzzles s
 
 ## Play it
 
-- **[Play Lily Flash in your browser](https://colossen.com/work/linn/)** (runs locally on your device).
+- **[Play Lily Flash v5 in your browser](https://colossen.com/work/linn/)** (runs locally on your device).
 - **[Lily Flash v4 weights (MIT)](https://huggingface.co/vedant95/lily-v4-flash)**
 - **[Lily Flash v5 weights (MIT)](https://huggingface.co/vedant95/lily-v5-flash)**
 - **[Default v2 + candidate v4-full weights](https://github.com/Vedant9500/LiNN/releases/tag/nets-2026-12-15)**
@@ -23,7 +23,7 @@ The champion default, **Lily v2 (3.16M)**, solves **80.4%** of the 10k puzzles s
 cargo build --release --bin uci
 ./target/release/uci                              # defaults to champion v2 (3.16M)
 ./target/release/uci --net=nets/lily_v4_flash.bin # 0.74M Flash v4
-./target/release/uci --net=nets/lily_v5_flash.bin # 0.74M Flash v5 (current default v5 Flash)
+./target/release/uci --net=nets/lily_v5_flash.bin # 0.74M Flash v5 candidate
 ./target/release/uci --net=nets/lily_v4.bin       # 2.75M v4-full candidate
 ```
 
@@ -141,7 +141,7 @@ Two open fronts:
 - `nets/lily_v2.bin`: 3.16M champion net, UCI default; gitignored in-repo, published at [huggingface.co/vedant95/lily-v2](https://huggingface.co/vedant95/lily-v2), see `nets/lily_v2.bin.provenance.txt`
 - `nets/lily_v3.bin`: 3.16M experimental v3 net, local-only, see `nets/lily_v3.bin.provenance.txt`
 - `nets/lily_v4_flash.bin`: 0.74M (742,795-param) Flash v4 net; gitignored locally and published at [huggingface.co/vedant95/lily-v4-flash](https://huggingface.co/vedant95/lily-v4-flash), see `nets/lily_v4_flash.bin.provenance.txt`
-- `nets/lily_v5_flash.bin`: 0.74M (740,061-param) Flash v5 net (current default v5 Flash, game-gate anchor); gitignored locally and published at [huggingface.co/vedant95/lily-v5-flash](https://huggingface.co/vedant95/lily-v5-flash), see `nets/lily_v5_flash.bin.provenance.txt`
+- `nets/lily_v5_flash.bin`: 0.74M (740,061-param) Flash v5 candidate net (game-gate anchor; UCI still defaults to v2); gitignored locally and published at [huggingface.co/vedant95/lily-v5-flash](https://huggingface.co/vedant95/lily-v5-flash), see `nets/lily_v5_flash.bin.provenance.txt`
 - `nets/lily_v4.bin`: 2.75M v4-full candidate net; gitignored in-repo, published at [huggingface.co/vedant95/lily-v4-full](https://huggingface.co/vedant95/lily-v4-full), see `nets/lily_v4.bin.provenance.txt`
 
 </details>
